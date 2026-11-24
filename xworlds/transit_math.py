@@ -1,0 +1,347 @@
+# =====================================================================
+# FILE: transit_math.py
+# WHAT IT IS: Exoplanet transit algorithms and statistical vetting module
+# WHAT IT DOES: Normalizes flux, detrends time series, and runs BLS & vetting checks
+# HOW IT HELPS: Accurately identifies planetary signals and rejects eclipsing binaries
+# =====================================================================
+
+import math
+import numpy as np
+
+try:
+    from xworlds import config
+except ImportError:
+    import config
+
+
+# ---------------------------------------------------------------------
+# NAME: Median Flux Normalization
+# FORMULA: norm_f = f / median_f
+# WHAT IT DOES: Divides flux values by the median flux value of the star
+# HOW IT HELPS: Standardizes baseline stellar brightness to 1.0
+# QUANTITIES:
+#   f        : Raw observed flux array (NumPy 1D array of float64, e-/s)
+#   median_f : Median flux of the observation (float64, e-/s)
+#   norm_f   : Rescaled dimensionless flux array (NumPy 1D array of float64)
+# ---------------------------------------------------------------------
+def normalize_flux(f):
+    # Step 1: Safety check on input array size
+    n = len(f)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+
+    # Step 2: Compute the median flux
+    median_f = float(np.median(f))
+
+    # Step 3: Check for division by zero before dividing
+    if abs(median_f) < config.TOLERANCE_ZERO:
+        print("Warning: Median flux is near zero")
+        norm_f = np.copy(f)
+    else:
+        norm_f = (f / median_f)
+
+    return norm_f
+
+
+# ---------------------------------------------------------------------
+# NAME: Running Median Detrending
+# FORMULA: detrended_f = (norm_f - trend_f) + 1.0
+# WHAT IT DOES: Calculates a sliding median trend and subtracts it from flux
+# HOW IT HELPS: Flattens stellar variability and instrumental drifts
+# QUANTITIES:
+#   t           : Time array in days (NumPy 1D array of float64, days)
+#   norm_f      : Normalized flux array (NumPy 1D array of float64)
+#   window_days : Duration of the sliding median window in days (float64, days)
+#   trend_f     : Smoothed trend array (NumPy 1D array of float64)
+#   detrended_f : Residual detrended flux array (NumPy 1D array of float64)
+# ---------------------------------------------------------------------
+def median_filter_detrend(t, norm_f, window_days):
+    # Step 1: Initialize output trend array
+    n = len(t)
+    trend_f = np.ones(n, dtype=np.float64)
+    half_w = (window_days / 2.0)
+
+    # Step 2: Slide window across each timestamp
+    for i in range(n):
+        t_cur = t[i]
+        t_low = (t_cur - half_w)
+        t_high = (t_cur + half_w)
+
+        # Step 3: Find points inside the local time window
+        mask = (t >= t_low) & (t <= t_high)
+        window_points = norm_f[mask]
+
+        if len(window_points) > 0:
+            local_med = float(np.median(window_points))
+            trend_f[i] = local_med
+        else:
+            trend_f[i] = norm_f[i]
+
+    # Step 4: Subtract trend and restore baseline to 1.0
+    detrended_f = (norm_f - trend_f) + 1.0
+    return detrended_f
+
+
+# ---------------------------------------------------------------------
+# NAME: Box Least Squares (BLS) Search
+# FORMULA: sde = (best_power - mean_power) / std_power
+# WHAT IT DOES: Searches grid of orbital periods to find periodic transit dips
+# HOW IT HELPS: Detects planetary transit periods, epochs, and signal strength
+# QUANTITIES:
+#   t          : Time array (NumPy 1D array of float64, days)
+#   f          : Detrended flux array (NumPy 1D array of float64)
+#   p_min      : Minimum trial period (float64, days)
+#   p_max      : Maximum trial period (float64, days)
+#   best_p     : Best detected orbital period (float64, days)
+#   best_t0    : Best detected epoch time (float64, days)
+#   best_depth : Best detected transit depth (float64)
+#   best_dur   : Best detected transit duration (float64, days)
+#   best_sde   : Signal Detection Efficiency score (float64)
+# ---------------------------------------------------------------------
+def box_least_squares_search(t, f, p_min, p_max):
+    # Step 1: Check minimum points required
+    n = len(t)
+    if n < config.MIN_POINTS_REQUIRED:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+
+    # Step 2: Establish period grid
+    baseline = float(t[-1] - t[0])
+    if baseline <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+
+    if p_max > (baseline / 2.0):
+        p_max_eff = (baseline / 2.0)
+    else:
+        p_max_eff = p_max
+
+    if p_max_eff <= p_min:
+        p_max_eff = (p_min + 1.0)
+
+    # 100 trial periods distributed linearly in frequency
+    f_min = (1.0 / p_max_eff)
+    f_max = (1.0 / p_min)
+    freqs = np.linspace(f_min, f_max, 120)
+    powers = np.zeros(len(freqs), dtype=np.float64)
+
+    best_p = p_min
+    best_t0 = float(t[0])
+    best_depth = 0.0
+    best_dur = 0.05
+    max_power = -1.0
+
+    # Step 3: Loop through trial frequencies
+    for idx in range(len(freqs)):
+        freq = freqs[idx]
+        cur_p = (1.0 / freq)
+
+        # Trial duration is roughly 3% of the period
+        cur_dur = (0.03 * cur_p)
+        if cur_dur < config.DURATION_MIN:
+            cur_dur = config.DURATION_MIN
+        if cur_dur > config.DURATION_MAX:
+            cur_dur = config.DURATION_MAX
+
+        # Compute phase: (t % cur_p) / cur_p
+        phase = np.mod(t - t[0], cur_p) / cur_p
+
+        # Test 10 phase bins for transit center
+        phase_bins = np.linspace(0.05, 0.95, 10)
+        dur_phase = (cur_dur / cur_p)
+
+        for p_center in phase_bins:
+            p_start = (p_center - (dur_phase / 2.0))
+            p_end = (p_center + (dur_phase / 2.0))
+
+            in_transit = (phase >= p_start) & (phase <= p_end)
+            out_transit = ~in_transit
+
+            n_in = np.sum(in_transit)
+            n_out = np.sum(out_transit)
+
+            if n_in >= 3 and n_out >= 3:
+                f_in = np.mean(f[in_transit])
+                f_out = np.mean(f[out_transit])
+                depth = (f_out - f_in)
+
+                if depth > 0.0:
+                    q = (float(n_in) / float(n))
+                    cur_power = (depth * depth) * (q * (1.0 - q))
+                    if cur_power > powers[idx]:
+                        powers[idx] = cur_power
+                        if cur_power > max_power:
+                            max_power = cur_power
+                            best_p = cur_p
+                            best_t0 = float(t[0] + (p_center * cur_p))
+                            best_depth = float(depth)
+                            best_dur = float(cur_dur)
+
+    # Step 4: Compute Signal Detection Efficiency (SDE)
+    mean_p = float(np.mean(powers))
+    std_p = float(np.std(powers))
+    if std_p > config.TOLERANCE_ZERO:
+        best_sde = ((max_power - mean_p) / std_p)
+    else:
+        best_sde = 0.0
+
+    return best_p, best_t0, best_depth, best_dur, best_sde
+
+
+# ---------------------------------------------------------------------
+# NAME: Odd-Even Transit Depth Vetting
+# FORMULA: diff_sigma = abs(odd_depth - even_depth) / sqrt((odd_err ** 2) + (even_err ** 2))
+# WHAT IT DOES: Checks if odd and even transits have equal depths within uncertainty
+# HOW IT HELPS: Distinguishes true planets from eclipsing binary star systems
+# QUANTITIES:
+#   t          : Time array (NumPy 1D array of float64, days)
+#   f          : Flux array (NumPy 1D array of float64)
+#   period     : Orbital period (float64, days)
+#   t0         : Transit center epoch (float64, days)
+#   dur        : Transit duration (float64, days)
+#   diff_sigma : Significance of depth difference in sigmas (float64)
+#   is_valid   : True if difference is within acceptable threshold (boolean)
+# ---------------------------------------------------------------------
+def check_odd_even_depth(t, f, period, t0, dur):
+    # Step 1: Check valid period
+    if period <= config.TOLERANCE_ZERO:
+        return 0.0, False
+
+    # Step 2: Calculate transit event number for each point
+    transit_num = np.round((t - t0) / period)
+    phase_offset = (t - (t0 + (transit_num * period)))
+    in_box = np.abs(phase_offset) <= (dur / 2.0)
+
+    # Step 3: Separate odd and even transits
+    is_even = (np.mod(transit_num, 2) == 0)
+    is_odd = ~is_even
+
+    even_in = in_box & is_even
+    odd_in = in_box & is_odd
+    out_all = ~in_box
+
+    n_even = np.sum(even_in)
+    n_odd = np.sum(odd_in)
+    n_out = np.sum(out_all)
+
+    # Step 4: Check that both odd and even events were observed
+    if n_even < 2 or n_odd < 2 or n_out < 4:
+        return 0.0, True
+
+    f_out = float(np.median(f[out_all]))
+    even_depth = (f_out - float(np.mean(f[even_in])))
+    odd_depth = (f_out - float(np.mean(f[odd_in])))
+
+    even_err = (float(np.std(f[even_in])) / math.sqrt(float(n_even)))
+    odd_err = (float(np.std(f[odd_in])) / math.sqrt(float(n_odd)))
+
+    # Step 5: Compute difference significance in sigmas
+    combined_variance = (even_err * even_err) + (odd_err * odd_err)
+    combined_err = math.sqrt(combined_variance)
+
+    if combined_err > config.TOLERANCE_ZERO:
+        diff_sigma = (abs(odd_depth - even_depth) / combined_err)
+    else:
+        diff_sigma = 0.0
+
+    if diff_sigma <= config.ODD_EVEN_SIGMA_MAX:
+        is_valid = True
+    else:
+        is_valid = False
+
+    return diff_sigma, is_valid
+
+
+# ---------------------------------------------------------------------
+# NAME: Transit Ingress/Egress Box Sharpness Ratio
+# FORMULA: sharpness = core_depth / boundary_depth
+# WHAT IT DOES: Computes ratio of transit core depth to boundary transition depth
+# HOW IT HELPS: Rejects V-shaped eclipsing binaries and smooth stellar variations
+# QUANTITIES:
+#   t          : Time array (NumPy 1D array of float64, days)
+#   f          : Flux array (NumPy 1D array of float64)
+#   period     : Orbital period (float64, days)
+#   t0         : Transit center epoch (float64, days)
+#   dur        : Transit duration (float64, days)
+#   sharpness  : Ratio between core and boundary depths (float64)
+#   is_box     : True if sharpness >= SHARPNESS_MIN (boolean)
+# ---------------------------------------------------------------------
+def check_box_sharpness(t, f, period, t0, dur):
+    # Step 1: Check valid period
+    if period <= config.TOLERANCE_ZERO:
+        return 1.0, False
+
+    # Step 2: Fold time around transit epoch
+    transit_num = np.round((t - t0) / period)
+    phase_offset = np.abs(t - (t0 + (transit_num * period)))
+
+    # Step 3: Define core (inner 40%) and boundary (outer 40% of duration)
+    core_mask = (phase_offset <= (dur * 0.20))
+    boundary_mask = (phase_offset > (dur * 0.20)) & (phase_offset <= (dur * 0.50))
+    out_mask = (phase_offset > (dur * 0.50))
+
+    n_core = np.sum(core_mask)
+    n_bound = np.sum(boundary_mask)
+    n_out = np.sum(out_mask)
+
+    if n_core < 2 or n_bound < 2 or n_out < 4:
+        return 1.0, True
+
+    f_out = float(np.median(f[out_mask]))
+    core_depth = (f_out - float(np.mean(f[core_mask])))
+    bound_depth = (f_out - float(np.mean(f[boundary_mask])))
+
+    # Step 4: Calculate sharpness ratio
+    if abs(bound_depth) > config.TOLERANCE_ZERO:
+        sharpness = (core_depth / bound_depth)
+    else:
+        sharpness = 1.0
+
+    if sharpness >= config.SHARPNESS_MIN:
+        is_box = True
+    else:
+        is_box = False
+
+    return sharpness, is_box
+
+
+# ---------------------------------------------------------------------
+# NAME: Single-Transit (Monotransit) Detection
+# FORMULA: snr = dip_depth / (rms_noise / sqrt(n_in_dip))
+# WHAT IT DOES: Searches for high-significance isolated transit dips
+# HOW IT HELPS: Finds long-period cold exoplanets that transit only once
+# QUANTITIES:
+#   t         : Time array (NumPy 1D array of float64, days)
+#   f         : Flux array (NumPy 1D array of float64)
+#   dip_depth : Maximum depth of isolated dip (float64)
+#   snr       : Signal-to-noise ratio of the isolated dip (float64)
+#   is_mono   : True if single dip is statistically significant (boolean)
+# ---------------------------------------------------------------------
+def check_monotransit(t, f):
+    # Step 1: Compute overall baseline and noise
+    n = len(f)
+    if n < config.MIN_POINTS_REQUIRED:
+        return 0.0, 0.0, False
+
+    f_base = float(np.median(f))
+    f_std = float(np.std(f))
+
+    # Step 2: Look for deep continuous downward excursion
+    low_mask = (f < (f_base - (2.5 * f_std)))
+    dip_points = np.sum(low_mask)
+
+    if dip_points >= 4:
+        dip_depth = (f_base - float(np.min(f)))
+        scale = (f_std / math.sqrt(float(dip_points)))
+        if scale > config.TOLERANCE_ZERO:
+            snr = (dip_depth / scale)
+        else:
+            snr = 0.0
+        if snr >= config.SDE_THRESHOLD:
+            is_mono = True
+        else:
+            is_mono = False
+    else:
+        dip_depth = 0.0
+        snr = 0.0
+        is_mono = False
+
+    return dip_depth, snr, is_mono
