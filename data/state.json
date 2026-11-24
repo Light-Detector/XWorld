@@ -3,8 +3,8 @@
   "status": "idle",
   "pid": null,
   "last_scan": "2026-11-24T07:08:51Z",
-  "candidates_count": 4,
-  "base_path": "/workspace/XWorlds",
+  "candidates_count": 7,
+  "base_path": "/workspace/swift-curie",
   "current_target": "none",
-  "last_update": "2026-11-24T07:45:00Z"
+  "last_update": "2026-11-24T17:55:10Z"
 }

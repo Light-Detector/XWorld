@@ -8,6 +8,8 @@ outputs/
 .env
 .exo_daemon.*
 .exo_worker.*
+data/.exo_daemon.*
+data/.exo_worker.*
 *.log
 backup_old_workspace/
 backup_compressed_code/

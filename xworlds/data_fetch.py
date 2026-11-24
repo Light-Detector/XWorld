@@ -77,33 +77,60 @@ def check_nasa_tap_novelty(tic_id):
     # Step 1: Clean and format the target identifier
     clean_id = str(tic_id).strip().replace("TIC", "").replace("_", "")
 
-    # Step 2: Construct the ADQL query for the planetary systems (ps) table
-    query = "select count(pl_name) as cnt from ps where tic_id = 'TIC " + clean_id + "'"
-    encoded_query = urllib.parse.quote(query)
+    # Step 2: Create secure SSL context with certifi CA bundle if available
+    ssl_context = None
+    try:
+        import ssl
+        import certifi
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ssl_context = None
+
+    # Step 3: Initialize default count
+    match_count = 0
+
+    # Step 4: Construct ADQL query checking planetary systems table
+    query_ps = "select count(pl_name) as cnt from ps where tic_id = 'TIC " + clean_id + "'"
+    encoded_query = urllib.parse.quote(query_ps)
     full_url = config.NASA_TAP_URL + "?query=" + encoded_query + "&format=json"
 
-    # Step 3: Initialize default state (novel until proven confirmed)
-    match_count = 0
-    is_novel = True
-
-    # Step 4: Execute HTTP request with short mobile timeout
+    # Step 5: Execute HTTP request with short mobile timeout
     req = urllib.request.Request(full_url, headers={"User-Agent": "ExoHunter/2.0"})
     try:
-        resp = urllib.request.urlopen(req, timeout=5)
+        if ssl_context is not None:
+            resp = urllib.request.urlopen(req, timeout=5, context=ssl_context)
+        else:
+            resp = urllib.request.urlopen(req, timeout=5)
         raw_body = resp.read().decode("utf-8")
-        if "cnt" in raw_body:
-            # Parse record count
-            if '"cnt":' in raw_body:
-                parts = raw_body.split('"cnt":')
-                val_str = parts[1].split("}")[0].strip()
-                match_count = int(val_str)
+        if '"cnt":' in raw_body:
+            parts = raw_body.split('"cnt":')
+            val_str = parts[1].split("}")[0].strip()
+            match_count = match_count + int(val_str)
         resp.close()
     except Exception as err:
-        # On network failure or offline testing, log and permit vetting
-        print("TAP novelty query skipped (offline or timeout):", err)
-        match_count = 0
+        print("TAP ps query skipped (offline or timeout):", err)
 
-    # Step 5: Check if any confirmed planets exist
+    # Step 6: If clean numeric ID, also query TESS Objects of Interest table
+    if match_count == 0 and clean_id.isdigit():
+        query_toi = "select count(tid) as cnt from toi where tid = " + clean_id
+        encoded_toi = urllib.parse.quote(query_toi)
+        full_url_toi = config.NASA_TAP_URL + "?query=" + encoded_toi + "&format=json"
+        req_toi = urllib.request.Request(full_url_toi, headers={"User-Agent": "ExoHunter/2.0"})
+        try:
+            if ssl_context is not None:
+                resp_toi = urllib.request.urlopen(req_toi, timeout=5, context=ssl_context)
+            else:
+                resp_toi = urllib.request.urlopen(req_toi, timeout=5)
+            raw_body_toi = resp_toi.read().decode("utf-8")
+            if '"cnt":' in raw_body_toi:
+                parts_toi = raw_body_toi.split('"cnt":')
+                val_str_toi = parts_toi[1].split("}")[0].strip()
+                match_count = match_count + int(val_str_toi)
+            resp_toi.close()
+        except Exception as err_toi:
+            print("TAP toi query skipped (offline or timeout):", err_toi)
+
+    # Step 7: Check if any confirmed planets or TOIs exist
     if match_count > 0:
         is_novel = False
     else:

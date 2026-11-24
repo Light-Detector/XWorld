@@ -17,3 +17,6 @@ TIC_12345678 270.1234 -29.4567 12.345 0.142 18.52 anomaly_candidate TIC_12345678
 ROMAN_001 268.9102 -28.1122 25.612 0.089 22.10 planet_candidate roman_results.png hlsp_exo_tic99887766.fits
 OGLE_2026_01 269.4510 -29.8901 31.205 0.210 14.75 microlensing_alert ogle_real_alert.png hlsp_exo_tic55443322.fits
 TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
+TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
+TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
+TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
