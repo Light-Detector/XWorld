@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>XWorlds — Exoplanet Scientific Discovery Platform</title>
+  <style>
+    body {
+      background: #0d1117;
+      color: #c9d1d9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 24px;
+    }
+    h1 { color: #58a6ff; margin-bottom: 4px; }
+    .subtitle { color: #8b949e; font-size: 15px; margin-top: 0; margin-bottom: 16px; }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 12px;
+      background: #238636;
+      color: #fff;
+      font-size: 13px;
+      font-weight: bold;
+    }
+    .panel {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 18px;
+      margin-top: 18px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 14px;
+    }
+    th, td {
+      border: 1px solid #30363d;
+      padding: 10px 14px;
+      text-align: left;
+    }
+    th { background: #21262d; color: #f0f6fc; }
+    tr:nth-child(even) { background: #1c2128; }
+    .btn {
+      display: inline-block;
+      padding: 8px 16px;
+      margin-right: 8px;
+      margin-bottom: 8px;
+      background: #1f6feb;
+      color: #fff;
+      text-decoration: none;
+      border-radius: 6px;
+      font-weight: 500;
+      border: none;
+      cursor: pointer;
+    }
+    .btn:hover { background: #388bfd; }
+    .btn-green { background: #238636; }
+    .btn-green:hover { background: #2ea043; }
+    .btn-danger { background: #da3633; }
+    .btn-danger:hover { background: #f85149; }
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: bold;
+      background: #388bfd33;
+      color: #58a6ff;
+    }
+    .tag-planet { background: #23863633; color: #3fb950; }
+    .tag-anomaly { background: #d2992233; color: #d29922; }
+    a.file-link { color: #58a6ff; text-decoration: none; }
+    a.file-link:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <h1>XWorlds Control Center</h1>
+  <p class="subtitle"><span class="badge">STATUS: LIVE</span> Planetary Discovery &amp; Transit Analysis Platform</p>
+
+  <div class="panel">
+    <h3>Data Exports &amp; Control Actions</h3>
+    <a class="btn btn-green" href="/api/scan">Trigger 1-Star Scan</a>
+    <a class="btn" href="/api/export_ecsv">Download ECSV</a>
+    <a class="btn" href="/api/export_html">Export HTML Report</a>
+    <a class="btn" href="/api/export_zip">Export Complete ZIP Bundle</a>
+    <a class="btn btn-danger" href="/api/stop">Stop Daemon</a>
+  </div>
+
+  <div class="panel">
+    <h3>Discovered Planetary Candidates</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>Target</th>
+          <th>RA (deg)</th>
+          <th>Dec (deg)</th>
+          <th>Epoch (days)</th>
+          <th>Period (days)</th>
+          <th>Depth</th>
+          <th>SDE</th>
+          <th>Verdict</th>
+          <th>Diagnostic Plot</th>
+          <th>HLSP FITS</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>TIC_987654321</strong></td>
+          <td>271.8281</td>
+          <td>-28.4590</td>
+          <td>1.2304</td>
+          <td>3.5153</td>
+          <td>0.00769</td>
+          <td>10.5</td>
+          <td><span class="tag tag-planet">planet_candidate</span></td>
+          <td><a class="file-link" href="/TIC_987654321.png" target="_blank">TIC_987654321.png</a></td>
+          <td><a class="file-link" href="/hlsp_exo_tic_987654321.fits">hlsp_exo_tic_987654321.fits</a></td>
+        </tr>
+        <tr>
+          <td><strong>ROMAN_001</strong></td>
+          <td>268.9102</td>
+          <td>-28.1122</td>
+          <td>25.6120</td>
+          <td>22.1000</td>
+          <td>0.00890</td>
+          <td>9.8</td>
+          <td><span class="tag tag-planet">planet_candidate</span></td>
+          <td><span class="tag">roman_results.png</span></td>
+          <td><span class="tag">hlsp_exo_tic99887766.fits</span></td>
+        </tr>
+        <tr>
+          <td><strong>OGLE_2026_01</strong></td>
+          <td>269.4510</td>
+          <td>-29.8901</td>
+          <td>31.2050</td>
+          <td>14.7500</td>
+          <td>0.02100</td>
+          <td>8.4</td>
+          <td><span class="tag tag-anomaly">microlensing_alert</span></td>
+          <td><span class="tag">ogle_real_alert.png</span></td>
+          <td><span class="tag">hlsp_exo_tic55443322.fits</span></td>
+        </tr>
+        <tr>
+          <td><strong>TIC_12345678</strong></td>
+          <td>270.1234</td>
+          <td>-29.4567</td>
+          <td>12.3450</td>
+          <td>18.5200</td>
+          <td>0.01420</td>
+          <td>7.9</td>
+          <td><span class="tag tag-anomaly">anomaly_candidate</span></td>
+          <td><span class="tag">TIC_12345678.png</span></td>
+          <td><span class="tag">hlsp_exo_tic12345678.fits</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>
