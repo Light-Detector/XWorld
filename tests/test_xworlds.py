@@ -125,6 +125,40 @@ class TestXWorldsPipeline(unittest.TestCase):
             if os.path.exists(temp_ecsv):
                 os.unlink(temp_ecsv)
 
+    def test_mask_primary_transits(self):
+        """Verify primary transit masking reveals shallow outer sibling."""
+        total_days = 27.0
+        n_points = int(total_days * 144)
+        t = np.linspace(0.0, total_days, n_points)
+        f = np.ones(n_points, dtype=np.float64)
+
+        # Inject Planet b (P=3.52d, depth=0.015)
+        trans_b = np.round((t - 1.25) / 3.52)
+        in_b = np.abs(t - (1.25 + (trans_b * 3.52))) <= (0.12 / 2.0)
+        f[in_b] = 1.0 - 0.015
+
+        # Inject Planet c (P=8.45d, depth=0.008)
+        trans_c = np.round((t - 2.40) / 8.45)
+        in_c = np.abs(t - (2.40 + (trans_c * 8.45))) <= (0.16 / 2.0)
+        f[in_c] = 1.0 - 0.008
+
+        # Mask Planet b
+        t_masked, f_masked = transit_math.mask_primary_transits(
+            t, f, period=3.52, t0=1.25, dur=0.12, width_multiplier=1.5
+        )
+        self.assertLess(len(t_masked), len(t))
+
+        # Planet b transits must be removed from f_masked
+        trans_b_mask = np.round((t_masked - 1.25) / 3.52)
+        in_b_mask = np.abs(t_masked - (1.25 + (trans_b_mask * 3.52))) <= (0.12 / 2.0)
+        self.assertEqual(int(np.sum(in_b_mask)), 0)
+
+        # BLS on residual flux should recover Planet c (P=8.45d)
+        best_p, best_t0, best_depth, best_dur, best_sde = transit_math.box_least_squares_search(
+            t_masked, f_masked, p_min=5.0, p_max=15.0
+        )
+        self.assertAlmostEqual(best_p, 8.45, delta=0.25)
+
     def test_daemon_helpers(self):
         """Verify token generation and dynamic zip bundle creation."""
         token = exo_daemon.get_or_create_token()

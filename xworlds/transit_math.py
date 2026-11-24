@@ -345,3 +345,46 @@ def check_monotransit(t, f):
         is_mono = False
 
     return dip_depth, snr, is_mono
+
+
+# ---------------------------------------------------------------------
+# NAME: Primary Exoplanet Transit Masking
+# FORMULA: mask = abs(t - (t0 + (n * P))) > (width_multiplier * dur / 2.0)
+# WHAT IT DOES: Masks in-transit cadences of known primary planet
+# HOW IT HELPS: Cleans light curve to expose hidden outer planetary siblings
+# QUANTITIES:
+#   t                : Time array in days (NumPy 1D array of float64, days)
+#   f                : Flux array (NumPy 1D array of float64)
+#   period           : Orbital period of primary planet in days (float64, days)
+#   t0               : Transit center epoch of primary in days (float64, days)
+#   dur              : Transit duration in days (float64, days)
+#   width_multiplier : Mask window scale factor relative to duration (float64, default=1.5)
+#   t_masked         : Residual time array without primary transits (NumPy 1D array)
+#   f_masked         : Residual flux array without primary transits (NumPy 1D array)
+# ---------------------------------------------------------------------
+def mask_primary_transits(t, f, period, t0, dur, width_multiplier=1.5):
+    # Step 1: Safety check on input array size and period validity
+    n = len(t)
+    if n == 0 or period <= config.TOLERANCE_ZERO or dur <= config.TOLERANCE_ZERO:
+        return np.copy(t), np.copy(f)
+
+    # Step 2: Compute transit index for each observation time
+    time_diff = (t - t0)
+    transit_number = np.round(time_diff / period)
+    transit_center = (t0 + (transit_number * period))
+
+    # Step 3: Compute phase offset from nearest transit center
+    phase_offset = np.abs(t - transit_center)
+
+    # Step 4: Define masking window width
+    half_window = ((width_multiplier * dur) / 2.0)
+
+    # Step 5: Construct boolean mask selecting out-of-transit points
+    out_of_transit_mask = (phase_offset > half_window)
+
+    # Step 6: Filter time and flux arrays
+    t_masked = t[out_of_transit_mask]
+    f_masked = f[out_of_transit_mask]
+
+    return t_masked, f_masked
+
