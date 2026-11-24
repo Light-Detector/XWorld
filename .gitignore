@@ -6,3 +6,10 @@ __pycache__/
 outputs/
 .ipynb_checkpoints/
 .env
+.exo_daemon.*
+.exo_worker.*
+*.log
+backup_old_workspace/
+backup_compressed_code/
+
+.superpowers/
