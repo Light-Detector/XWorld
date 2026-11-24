@@ -3,8 +3,8 @@
 import argparse
 from pathlib import Path
 
-from demonstration import ROOT
-from demonstration.run import sha256, write_json
+from lab.demonstration import ROOT
+from lab.demonstration.run import sha256, write_json
 from astropy import units as u
 from astroquery.mast import Observations
 import numpy as np

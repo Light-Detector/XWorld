@@ -1,9 +1,9 @@
 """Practice fitting and residual screening. Offline; no earlier exercise needed."""
 
-from demonstration import ROOT
-from demonstration.simulate import simulate_light_curve
-from demonstration.core import prepare_light_curve, analyze_light_curve
-from demonstration.run import save_plot, write_json
+from lab.demonstration import ROOT
+from lab.demonstration.simulate import simulate_light_curve
+from lab.demonstration.core import prepare_light_curve, analyze_light_curve
+from lab.demonstration.run import save_plot, write_json
 
 
 def main():

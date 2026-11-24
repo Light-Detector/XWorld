@@ -147,7 +147,7 @@ python -m demonstration.run \
 
 Run exercise 03 first to create that example. The input must be outside the output
 directory so original observations are protected. For an external official dataset,
-follow the explicit conversion/provenance checklist in [`lerning/pipelines.md`](../lerning/pipelines.md).
+follow the explicit conversion/provenance checklist in [`learning/pipelines.md`](../learning/pipelines.md).
 Do not feed magnitudes, mixed filters, an arbitrary FITS table or undocumented times
 straight into this flux-only interface.
 

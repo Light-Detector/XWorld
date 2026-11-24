@@ -1,6 +1,6 @@
 """Practice units, coordinates, time, tables and FITS. Offline synthetic data."""
 
-from demonstration import ROOT  # Set local cache directories before Astropy imports.
+from lab.demonstration import ROOT  # Set local cache directories before Astropy imports.
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.time import Time

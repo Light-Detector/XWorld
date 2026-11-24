@@ -1,9 +1,9 @@
 """Tiny synthetic recovery experiment, NOT a measured Roman selection function."""
 
 import csv
-from demonstration import ROOT
-from demonstration.simulate import simulate_light_curve
-from demonstration.core import prepare_light_curve, analyze_light_curve
+from lab.demonstration import ROOT
+from lab.demonstration.simulate import simulate_light_curve
+from lab.demonstration.core import prepare_light_curve, analyze_light_curve
 
 
 def main():

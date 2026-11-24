@@ -1,9 +1,9 @@
 """Practice saving a physical microlensing time series to CSV. Offline."""
 
 import numpy as np
-from demonstration import ROOT
-from demonstration.simulate import simulate_light_curve
-from demonstration.run import write_json
+from lab.demonstration import ROOT
+from lab.demonstration.simulate import simulate_light_curve
+from lab.demonstration.run import write_json
 
 
 def main():

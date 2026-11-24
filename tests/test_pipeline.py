@@ -10,11 +10,11 @@ import numpy as np
 import pytest
 from astropy.table import Table
 
-from demonstration import ROOT
-from demonstration.core import (analyze_light_curve, magnification,
+from lab.demonstration import ROOT
+from lab.demonstration.core import (analyze_light_curve, magnification,
                                 longest_residual_run, prepare_light_curve, read_light_curve)
-from demonstration.run import output_directory
-from demonstration.simulate import simulate_light_curve
+from lab.demonstration.run import output_directory
+from lab.demonstration.simulate import simulate_light_curve
 
 
 @pytest.mark.parametrize("seed", [42, 7])
@@ -92,13 +92,13 @@ def test_csv_contract(tmp_path):
 
 def test_output_protection():
     with pytest.raises(ValueError, match="outputs"):
-        output_directory(ROOT / "demonstration")
+        output_directory(ROOT / "lab/demonstration")
     with pytest.raises(ValueError, match="outputs"):
         output_directory(ROOT.parent / "outputs")
 
 
 def test_mast_selection_is_bounded_and_public():
-    select = importlib.import_module("practice.06_mast").choose_small_light_curves
+    select = importlib.import_module("lab.practice.06_mast").choose_small_light_curves
     table = Table({"productFilename": ["a_llc.fits", "b_llc.fits", "c_llc.fits", "pixel.fits"],
                    "size": [100, 6_000_000, 100, 100],
                    "dataRights": ["PUBLIC", "PUBLIC", "EXCLUSIVE_ACCESS", "PUBLIC"]})
@@ -109,7 +109,7 @@ def test_mast_selection_is_bounded_and_public():
 def test_cli_end_to_end(tmp_path):
     # pytest's configured basetemp is inside this repository.
     out = tmp_path / "outputs"
-    subprocess.run([sys.executable, "-m", "demonstration.run", "--cadence-minutes", "30",
+    subprocess.run([sys.executable, "-m", "lab.demonstration.run", "--cadence-minutes", "30",
                     "--output", str(out)], check=True, cwd=ROOT, capture_output=True, text=True)
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["status"] == "complete"
@@ -122,7 +122,7 @@ def test_cli_end_to_end(tmp_path):
     # Import must not depend on labels or the simulation_truth file.
     (out / "simulation_truth.json").unlink()
     imported = tmp_path / "outputs/imported"
-    subprocess.run([sys.executable, "-m", "demonstration.run", "--input", str(out / "event_001.csv"),
+    subprocess.run([sys.executable, "-m", "lab.demonstration.run", "--input", str(out / "event_001.csv"),
                     "--output", str(imported)], check=True, cwd=ROOT, capture_output=True, text=True)
     assert json.loads((imported / "event_001_result.json").read_text())["decision"] == "anomaly_candidate"
 
@@ -130,7 +130,7 @@ def test_cli_end_to_end(tmp_path):
 @pytest.mark.parametrize("option,value", [("--noise", "nan"), ("--noise", "0"),
                                          ("--cadence-minutes", "inf"), ("--seed", "-1")])
 def test_cli_bad_settings_fail_cleanly(tmp_path, option, value):
-    completed = subprocess.run([sys.executable, "-m", "demonstration.run", option, value,
+    completed = subprocess.run([sys.executable, "-m", "lab.demonstration.run", option, value,
                                 "--output", str(tmp_path / "outputs")],
                                cwd=ROOT, capture_output=True, text=True)
     assert completed.returncode != 0
@@ -139,7 +139,7 @@ def test_cli_bad_settings_fail_cleanly(tmp_path, option, value):
 
 def test_missing_input_records_failure(tmp_path):
     out = tmp_path / "outputs"
-    completed = subprocess.run([sys.executable, "-m", "demonstration.run",
+    completed = subprocess.run([sys.executable, "-m", "lab.demonstration.run",
                                 "--input", str(tmp_path / "missing.csv"), "--output", str(out)],
                                cwd=ROOT, capture_output=True, text=True)
     assert completed.returncode != 0
@@ -147,7 +147,7 @@ def test_missing_input_records_failure(tmp_path):
 
 
 def test_mast_cone_search_excludes_neighboring_targets():
-    select = importlib.import_module("practice.06_mast").select_kepler10
+    select = importlib.import_module("lab.practice.06_mast").select_kepler10
     observations = Table({"obs_collection": ["Kepler", "Kepler", "TESS"],
                           "target_name": ["kplr011904151", "kplr011904148", "kplr011904151"]})
     assert len(select(observations)) == 1
