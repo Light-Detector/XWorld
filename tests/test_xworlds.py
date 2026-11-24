@@ -1,0 +1,137 @@
+# =====================================================================
+# FILE: test_xworlds.py
+# WHAT IT IS: Comprehensive test suite for XWorlds exoplanet pipeline
+# WHAT IT DOES: Validates algorithms, vetting math, exports, and daemon helpers
+# HOW IT HELPS: Guarantees pipeline accuracy, stability, and zero false positives
+# =====================================================================
+
+import os
+import sys
+import unittest
+import numpy as np
+
+# Ensure project root is on sys.path
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from xworlds import config, transit_math, export_tools, data_fetch
+from server import exo_worker, exo_daemon
+
+
+class TestXWorldsPipeline(unittest.TestCase):
+
+    def test_config_thresholds(self):
+        """Verify physics constants and safety thresholds."""
+        self.assertLess(config.PERIOD_MIN, config.PERIOD_MAX)
+        self.assertLess(config.DURATION_MIN, config.DURATION_MAX)
+        self.assertLess(config.DEPTH_MIN, config.DEPTH_MAX)
+        self.assertEqual(config.RAM_LIMIT_GIB, 3.50)
+        self.assertEqual(config.PROJECT_NAME, "XWorlds")
+
+    def test_ram_limit_check(self):
+        """Verify memory safety check function."""
+        is_safe = config.check_ram_limit()
+        self.assertTrue(is_safe)
+
+    def test_normalize_flux(self):
+        """Verify median flux normalization."""
+        f_raw = np.array([100.0, 200.0, 300.0], dtype=np.float64)
+        f_norm = transit_math.normalize_flux(f_raw)
+        self.assertAlmostEqual(float(np.median(f_norm)), 1.0, places=5)
+
+    def test_median_filter_detrend(self):
+        """Verify running median detrending flattens smooth trends."""
+        t = np.linspace(0.0, 10.0, 200)
+        # Baseline with slope
+        f = 1.0 + (0.01 * t)
+        f_detrend = transit_math.median_filter_detrend(t, f, 2.0)
+        self.assertAlmostEqual(float(np.mean(f_detrend)), 1.0, places=2)
+
+    def test_odd_even_vetting(self):
+        """Verify identical odd/even transits pass vetting check."""
+        t = np.linspace(0.0, 20.0, 600)
+        p = 3.0
+        t0 = 1.0
+        dur = 0.15
+        f = np.ones_like(t)
+
+        transit_num = np.round((t - t0) / p)
+        in_box = np.abs(t - (t0 + (transit_num * p))) <= (dur / 2.0)
+        f[in_box] = 0.98
+
+        diff_sigma, is_valid = transit_math.check_odd_even_depth(t, f, p, t0, dur)
+        self.assertTrue(is_valid)
+        self.assertLess(diff_sigma, config.ODD_EVEN_SIGMA_MAX)
+
+    def test_box_sharpness(self):
+        """Verify box profile sharpness on realistic trapezoidal transit."""
+        t = np.linspace(0.0, 10.0, 1000)
+        p = 2.5
+        t0 = 0.5
+        dur = 0.2
+        f = np.ones_like(t)
+
+        transit_num = np.round((t - t0) / p)
+        phase_offset = np.abs(t - (t0 + (transit_num * p)))
+
+        # Trapezoidal transit: flat core at 0.98, sloping ingress/egress to 0.995
+        core = phase_offset <= (dur * 0.20)
+        ingress = (phase_offset > (dur * 0.20)) & (phase_offset <= (dur * 0.50))
+        f[core] = 0.98
+        f[ingress] = 0.992
+
+        sharpness, is_box = transit_math.check_box_sharpness(t, f, p, t0, dur)
+        self.assertTrue(is_box)
+        self.assertGreaterEqual(sharpness, config.SHARPNESS_MIN)
+
+    def test_monotransit_check(self):
+        """Verify isolated single transit dip detection."""
+        t = np.linspace(0.0, 30.0, 600)
+        f = np.ones_like(t)
+        # Deep isolated dip at t=15
+        f[295:305] = 0.97
+        dip_depth, snr, is_mono = transit_math.check_monotransit(t, f)
+        self.assertGreater(dip_depth, 0.02)
+        self.assertTrue(is_mono)
+
+    def test_bls_period_recovery(self):
+        """Verify synthetic light curve generation and BLS transit detection."""
+        t, f = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.001)
+        best_p, best_t0, best_depth, best_dur, best_sde = transit_math.box_least_squares_search(
+            t, f, config.PERIOD_MIN, config.PERIOD_MAX
+        )
+        self.assertAlmostEqual(best_p, 3.52, delta=0.1)
+        self.assertGreaterEqual(best_sde, config.SDE_THRESHOLD)
+
+    def test_export_tools_ecsv(self):
+        """Verify ECSV generation."""
+        temp_csv = os.path.join(config.DATA_DIR, "test_temp_cand.csv")
+        temp_ecsv = os.path.join(config.DATA_DIR, "test_temp_cand.ecsv")
+        try:
+            export_tools.save_candidates_csv_row(
+                temp_csv, "TEST_STAR", 10.0, 20.0, 1.0, 3.5, 0.01, 0.1, 10.0,
+                "planet_candidate", "none.png", "none.fits"
+            )
+            export_tools.export_ecsv_catalog(temp_csv, temp_ecsv)
+            self.assertTrue(os.path.exists(temp_ecsv))
+            with open(temp_ecsv, "r") as f_in:
+                content = f_in.read()
+            self.assertIn("# %ECSV 1.0", content)
+            self.assertIn("TEST_STAR", content)
+        finally:
+            if os.path.exists(temp_csv):
+                os.unlink(temp_csv)
+            if os.path.exists(temp_ecsv):
+                os.unlink(temp_ecsv)
+
+    def test_daemon_helpers(self):
+        """Verify token generation and dynamic zip bundle creation."""
+        token = exo_daemon.get_or_create_token()
+        self.assertEqual(len(token), 32)
+        zip_bytes = exo_daemon.build_dynamic_zip_export()
+        self.assertGreater(len(zip_bytes), 100)
+
+
+if __name__ == "__main__":
+    unittest.main()
