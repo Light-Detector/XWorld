@@ -200,6 +200,27 @@ def test_dual_mode_exo_worker_offline(tmp_path, mode, expected_verdict):
     state_obj = json.loads((tmp_path / "state.json").read_text())
     assert state_obj["status"] == "idle"
     assert state_obj["mode"] == mode
+    assert state_obj["candidates_count"] == 1
     png_files = list((tmp_path / "exports").glob("*.png"))
-    assert len(png_files) >= 1
+    fits_files = list((tmp_path / "exports").glob("*.fits"))
+    assert len(png_files) == 1
+    assert len(fits_files) == 1
+
+    import astropy.io.fits as fits
+    with fits.open(str(fits_files[0])) as hdul:
+        if mode == "microlensing":
+            assert hdul[0].header["TELESCOP"] == "ROMAN"
+            t_r = np.asarray(hdul[1].data["TIME_REL_D"], dtype=float)
+            m_r = np.asarray(hdul[1].data["MAGNIFICATION"], dtype=float)
+            t0_d = float(hdul[1].header["T0_D"])
+            te_d = float(hdul[1].header["TE_D"])
+            wings = m_r[np.abs(t_r - t0_d) > (2.5 * te_d)]
+            assert abs(float(np.median(wings)) - 1.0) <= 0.02
+            dt_d = float(np.median(np.diff(t_r)))
+            expected_dur = float(hdul[1].header["ANOM_PTS"]) * dt_d
+            assert expected_dur < 5.0
+        else:
+            assert hdul[0].header["TELESCOP"] == "TESS"
+            err_med = float(np.median(hdul[1].data["FLUX_ERR_NORM"]))
+            assert 0.0 < err_med < 0.05
 

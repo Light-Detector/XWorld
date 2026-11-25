@@ -1063,6 +1063,10 @@ def parse_worker_args():
 # FORMULA: exact_count = count_unique_candidates(candidates_csv)
 # WHAT IT DOES: Checks RAM bounds, executes selected discovery mode, syncs state
 # HOW IT HELPS: Drives transit sibling hunting, sector scans, and Roman tests
+# QUANTITIES:
+#   args         : Parsed CLI arguments object (argparse.Namespace)
+#   output_paths : Resolved output paths dictionary (dict)
+#   new_found    : Count of newly detected candidates (integer)
 # ---------------------------------------------------------------------
 def run_worker_pipeline():
     args = parse_worker_args()

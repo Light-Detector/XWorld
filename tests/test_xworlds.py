@@ -383,6 +383,223 @@ class TestXWorldsPipeline(unittest.TestCase):
         zip_html = exo_daemon.build_offline_report_html(relative_paths=True).decode("utf-8")
         self.assertNotIn("fetch(", zip_html)
 
+    def test_flux_err_normalization_raw_tess_units(self):
+        """Verify raw e-/s flux and error normalize identically into TESS FITS."""
+        import tempfile
+        import astropy.io.fits as fits
+
+        t, f_rel = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+        f_raw = f_rel * 25000.0
+        e_raw = np.full_like(f_raw, 55.0)
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta = {"ra": 120.0, "dec": -45.0, "teff": 5500.0, "rstar": 0.9, "sector": 55, "ticid": 111222}
+            decision = exo_worker.evaluate_transit_signal(
+                "TIC_111222", meta, t, f_raw, e_raw, out_paths, primary_mask_list=None, scan_mode="sector"
+            )
+            self.assertEqual(decision, "planet_candidate")
+            fits_file = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_111222.fits")
+            with fits.open(fits_file) as hdul:
+                err_med = float(np.median(hdul[1].data["FLUX_ERR_NORM"]))
+                self.assertLess(err_med, 0.05)
+                self.assertAlmostEqual(err_med, 55.0 / 25000.0, delta=0.0005)
+                self.assertAlmostEqual(float(hdul[1].header["RA_OBJ"]), 120.0, places=3)
+
+    def test_mask_and_strip_toi_175_and_270(self):
+        """Verify local epoch alignment masks primary TOI-175.01 and TOI-270.01."""
+        cases = [
+            ("TOI_175.01", 3.6906, 1.10, 0.052, 0.41, 9.80),
+            ("TOI_270.01", 5.6601, 1.80, 0.089, 0.35, 11.40),
+        ]
+        for label, p_prim, t0_true, dur_prim, cat_drift, p_sib in cases:
+            t, f = exo_worker.generate_simulated_two_planet_star(
+                p_prim, t0_true, dur_prim, p_sib, 2.30, 0.008, 0.14, 0.001
+            )
+            t0_cat = (t0_true - cat_drift)
+            aligned_p, aligned_t0, _, dip_ok = transit_math.refine_local_ephemeris(
+                t, f, p_prim, t0_cat, dur_prim
+            )
+            self.assertTrue(dip_ok, label)
+            t_res, f_res, _ = transit_math.mask_primary_transits_with_error(
+                t, f, np.ones_like(f), aligned_p, aligned_t0, dur_prim, width_multiplier=1.5
+            )
+            _, _, best_p, _, _, _, _ = transit_math.box_least_squares_spectrum(
+                t_res, f_res, 0.5, 14.0
+            )
+            self.assertGreater(abs(best_p - p_prim), 0.25, label)
+            self.assertAlmostEqual(best_p, p_sib, delta=0.25, msg=label)
+
+    def test_catalog_dedup_and_state_sync(self):
+        """Verify CSV deduplication matches ECSV rows and state.json count."""
+        import json
+        import tempfile
+        from astropy.table import Table
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            csv_p = os.path.join(tmp_d, "candidates.csv")
+            ecsv_p = os.path.join(tmp_d, "candidates_scientific.ecsv")
+            state_p = os.path.join(tmp_d, "state.json")
+            for idx in range(2):
+                export_tools.save_candidates_csv_row(
+                    csv_p, "TIC_DUP_001", 10.0, 20.0, 1.0, 3.5 + idx, 0.01, 0.1, 11.0,
+                    "planet_candidate", "p.png", "p.fits", scan_mode="sector"
+                )
+            export_tools.export_ecsv_catalog(csv_p, ecsv_p)
+            exo_worker.update_pipeline_state("idle", "none", csv_p, state_p, "sector")
+            tab = Table.read(ecsv_p, format="ascii.ecsv")
+            with open(state_p, "r") as fs:
+                st = json.load(fs)
+            self.assertEqual(len(tab), 1)
+            self.assertEqual(st["candidates_count"], 1)
+            self.assertEqual(str(tab["period_days"].unit), "d")
+            self.assertEqual(str(tab["ra"].unit), "deg")
+            self.assertTrue(str(st["last_scan"]).endswith("+05:30"))
+            self.assertTrue(str(st["last_update"]).endswith("+05:30"))
+
+    def test_daemon_endpoints_zip_html_controls(self):
+        """Verify HTTP endpoints for Base64 HTML, exact ZIP count, clear, restore, stop_scan."""
+        import io
+        import json
+        import zipfile
+        import tempfile
+        import threading
+        import urllib.request
+        from http.server import HTTPServer
+
+        orig_attrs = {
+            "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+            "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
+            "STATE_JSON": exo_daemon.STATE_JSON,
+            "ECSV_FILE": exo_daemon.ECSV_FILE,
+            "EXPORTS_DIR": config.EXPORTS_DIR,
+        }
+        with tempfile.TemporaryDirectory() as tmp_d:
+            exp_dir = os.path.join(tmp_d, "exports")
+            os.makedirs(exp_dir, exist_ok=True)
+            csv_p = os.path.join(tmp_d, "candidates.csv")
+            bak_p = os.path.join(tmp_d, "candidates_backup.csv")
+            ecsv_p = os.path.join(tmp_d, "candidates_scientific.ecsv")
+            state_p = os.path.join(tmp_d, "state.json")
+
+            valid_png = os.path.join(exp_dir, "valid_plot.png")
+            valid_fits = os.path.join(exp_dir, "valid_lc.fits")
+            orphan_png = os.path.join(exp_dir, "orphan_junk.png")
+            # Minimal valid 1x1 transparent PNG bytes
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            with open(valid_png, "wb") as fp:
+                fp.write(png_bytes)
+            with open(orphan_png, "wb") as fo:
+                fo.write(png_bytes)
+            with open(valid_fits, "wb") as ff:
+                ff.write(b"SIMPLE  =                    T")
+
+            export_tools.save_candidates_csv_row(
+                csv_p, "TIC_HTTP_1", 15.0, -25.0, 2.0, 4.5, 0.01, 0.12, 12.0,
+                "planet_candidate", "valid_plot.png", "valid_lc.fits", scan_mode="sector"
+            )
+            export_tools.export_ecsv_catalog(csv_p, ecsv_p)
+            exo_worker.update_pipeline_state("idle", "none", csv_p, state_p, "sector")
+
+            exo_daemon.CANDIDATES_CSV = csv_p
+            exo_daemon.CANDIDATES_BACKUP_CSV = bak_p
+            exo_daemon.ECSV_FILE = ecsv_p
+            exo_daemon.STATE_JSON = state_p
+            config.EXPORTS_DIR = exp_dir
+            config.CANDIDATES_CSV = csv_p
+            config.CANDIDATES_ECSV = ecsv_p
+            config.STATE_JSON = state_p
+
+            srv = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = srv.server_address[1]
+            t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+            t_srv.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            try:
+                html_out = urllib.request.urlopen(base_url + "/api/export_html", timeout=5).read().decode("utf-8")
+                self.assertNotIn("fetch(", html_out)
+                self.assertIn("data:image/png;base64,", html_out)
+
+                zip_bytes = urllib.request.urlopen(base_url + "/api/export_zip", timeout=5).read()
+                with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                    names = zf.namelist()
+                    self.assertEqual(len(names), 4 + (2 * 1))
+                    self.assertIn("exports/valid_plot.png", names)
+                    self.assertIn("exports/valid_lc.fits", names)
+                    self.assertNotIn("exports/orphan_junk.png", names)
+                    z_idx = zf.read("index.html").decode("utf-8")
+                    self.assertIn("exports/valid_plot.png", z_idx)
+                    self.assertNotIn("fetch(", z_idx)
+
+                stop_res = urllib.request.urlopen(base_url + "/api/stop_scan", timeout=5).read().decode("utf-8")
+                self.assertIn("OK:", stop_res)
+                urllib.request.urlopen(base_url + "/api/clear", timeout=5).read()
+                st_cleared = json.loads(urllib.request.urlopen(base_url + "/api/state", timeout=5).read().decode("utf-8"))
+                self.assertEqual(st_cleared["candidates_count"], 0)
+                urllib.request.urlopen(base_url + "/api/restore", timeout=5).read()
+                st_restored = json.loads(urllib.request.urlopen(base_url + "/api/state", timeout=5).read().decode("utf-8"))
+                self.assertEqual(st_restored["candidates_count"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                exo_daemon.CANDIDATES_CSV = orig_attrs["CANDIDATES_CSV"]
+                exo_daemon.CANDIDATES_BACKUP_CSV = orig_attrs["CANDIDATES_BACKUP_CSV"]
+                exo_daemon.STATE_JSON = orig_attrs["STATE_JSON"]
+                exo_daemon.ECSV_FILE = orig_attrs["ECSV_FILE"]
+                config.EXPORTS_DIR = orig_attrs["EXPORTS_DIR"]
+                config.CANDIDATES_CSV = orig_attrs["CANDIDATES_CSV"]
+                config.CANDIDATES_ECSV = orig_attrs["ECSV_FILE"]
+                config.STATE_JSON = orig_attrs["STATE_JSON"]
+
+    def test_static_style_and_stdlib_isolation(self):
+        """Verify strict coding rules, stdlib daemon isolation, and doc blocks."""
+        import ast
+        import tokenize
+
+        stdlib_mods = {
+            "os", "sys", "json", "time", "signal", "secrets", "io",
+            "zipfile", "csv", "base64", "html", "shutil", "datetime",
+            "subprocess", "http", "urllib", "xworlds"
+        }
+        core_files = [
+            os.path.join(BASE_DIR, "xworlds", "transit_math.py"),
+            os.path.join(BASE_DIR, "xworlds", "data_fetch.py"),
+            os.path.join(BASE_DIR, "xworlds", "export_tools.py"),
+            os.path.join(BASE_DIR, "server", "exo_worker.py"),
+            os.path.join(BASE_DIR, "server", "exo_daemon.py"),
+        ]
+        for fpath in core_files:
+            with open(fpath, "rb") as fb:
+                semis = []
+                for tok in tokenize.tokenize(fb.readline):
+                    if tok.type == tokenize.OP and tok.string == ";":
+                        semis.append(tok.start[0])
+                self.assertEqual(semis, [], fpath)
+
+            with open(fpath, "r", encoding="utf-8") as fs:
+                src = fs.read()
+            lines = src.splitlines()
+            tree = ast.parse(src, fpath)
+
+            if_exps = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.IfExp):
+                    if_exps.append(node.lineno)
+            self.assertEqual(if_exps, [], fpath)
+
+            top_block = "\n".join(lines[:10])
+            for req in ("FILE:", "WHAT IT IS:", "WHAT IT DOES:", "HOW IT HELPS:"):
+                self.assertIn(req, top_block, fpath)
+
+            if os.path.basename(fpath) == "exo_daemon.py":
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            mod_root = alias.name.split(".")[0]
+                            self.assertIn(mod_root, stdlib_mods)
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        mod_root = node.module.split(".")[0]
+                        self.assertIn(mod_root, stdlib_mods)
+
 
 if __name__ == "__main__":
     unittest.main()

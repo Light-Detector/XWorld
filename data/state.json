@@ -2,9 +2,16 @@
   "project": "XWorlds",
   "status": "idle",
   "pid": null,
-  "last_scan": "2026-11-24T07:08:51Z",
-  "candidates_count": 7,
+  "last_scan": "2026-11-25T19:50:07+05:30",
+  "candidates_count": 6,
   "base_path": "/workspace/swift-curie",
   "current_target": "none",
-  "last_update": "2026-11-24T17:55:10Z"
+  "last_update": "2026-11-25T19:50:07+05:30",
+  "mode": "sibling",
+  "sector": 55,
+  "offset": 0,
+  "targets": 1,
+  "custom_url": "",
+  "offline": false,
+  "active_url": "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast%3ATESS/product/tess2020212050318-s0028-0000000307210830-0190-s_lc.fits"
 }

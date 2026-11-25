@@ -494,22 +494,22 @@ def build_offline_report_html(relative_paths=False):
 
 # ---------------------------------------------------------------------
 # NAME: In-Memory Results Archive Generator
-# FORMULA: zip_bytes = buffer.getvalue()
-# WHAT IT DOES: Packages catalogs, state, offline relative HTML, and exports in ZIP
-# HOW IT HELPS: Ensures unzipped discovery packages render cleanly offline
+# FORMULA: total_files = 4 + (2 * len(records))
+# WHAT IT DOES: Packages catalogs, state, offline HTML, and referenced exports
+# HOW IT HELPS: Ensures unzipped bundles match candidates.csv with zero orphans
 # QUANTITIES:
 #   buf       : In-memory byte buffer (io.BytesIO)
-#   zip_bytes : Compressed zip archive bytes (bytes)
+#   zip_bytes : Compressed zip archive bytes containing 4 + 2*N files (bytes)
 # ---------------------------------------------------------------------
 def build_dynamic_zip_export():
     buf = io.BytesIO()
     zf = zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED)
 
-    # Step 1: Write cumulative CSV, ECSV, and synchronized state JSON
+    # Step 1: Write cumulative CSV, ECSV, and synchronized state JSON (3 root files)
     files_map = {
-        "candidates.csv": config.CANDIDATES_CSV,
-        "state.json": config.STATE_JSON,
-        "candidates_scientific.ecsv": config.CANDIDATES_ECSV,
+        "candidates.csv": CANDIDATES_CSV,
+        "state.json": STATE_JSON,
+        "candidates_scientific.ecsv": ECSV_FILE,
     }
     for fn, fp in files_map.items():
         if os.path.exists(fp):
@@ -517,17 +517,30 @@ def build_dynamic_zip_export():
         else:
             zf.writestr(fn, "# Data file: " + fn + "\n")
 
-    # Step 2: Generate self-contained offline index.html using relative exports/ links
+    # Step 2: Generate self-contained offline index.html using relative exports/ paths (4th root file)
     offline_zip_html = build_offline_report_html(relative_paths=True)
     zf.writestr("index.html", offline_zip_html)
 
-    # Step 3: Add all PNG plots and HLSP FITS files under exports/
-    if os.path.exists(config.EXPORTS_DIR):
-        for root_dir, _, filenames in os.walk(config.EXPORTS_DIR):
-            for fn in filenames:
-                if fn != ".gitkeep":
-                    fpath = os.path.join(root_dir, fn)
-                    zf.write(fpath, arcname=("exports/" + fn))
+    # Step 3: Add ONLY the PNG and FITS files referenced by candidates.csv (2*N files)
+    records = parse_candidates_dicts()
+    added_arcs = []
+    for rec in records:
+        img_name = os.path.basename(rec["image_path"])
+        fits_name = os.path.basename(rec["fits_path"])
+
+        if len(img_name) > 0 and img_name != "none.png":
+            img_src = os.path.join(config.EXPORTS_DIR, img_name)
+            img_arc = "exports/" + img_name
+            if os.path.exists(img_src) and img_arc not in added_arcs:
+                zf.write(img_src, arcname=img_arc)
+                added_arcs.append(img_arc)
+
+        if len(fits_name) > 0 and fits_name != "none.fits":
+            fits_src = os.path.join(config.EXPORTS_DIR, fits_name)
+            fits_arc = "exports/" + fits_name
+            if os.path.exists(fits_src) and fits_arc not in added_arcs:
+                zf.write(fits_src, arcname=fits_arc)
+                added_arcs.append(fits_arc)
 
     zf.close()
     zip_bytes = buf.getvalue()

@@ -2,21 +2,26 @@
 # ---
 # datatype:
 # - {name: target, datatype: string}
-# - {name: ra, datatype: float64}
-# - {name: dec, datatype: float64}
-# - {name: t0_days, datatype: float64}
-# - {name: period_days, datatype: float64}
+# - {name: ra, datatype: float64, unit: deg}
+# - {name: dec, datatype: float64, unit: deg}
+# - {name: t0_days, datatype: float64, unit: d}
+# - {name: period_days, datatype: float64, unit: d}
 # - {name: depth, datatype: float64}
-# - {name: duration_days, datatype: float64}
+# - {name: duration_days, datatype: float64, unit: d}
 # - {name: sde, datatype: float64}
+# - {name: oe_ratio, datatype: float64}
+# - {name: box_sharpness, datatype: float64}
+# - {name: mono_snr, datatype: float64}
+# - {name: teff_k, datatype: float64, unit: K}
+# - {name: rstar_rsun, datatype: float64, unit: solRad}
+# - {name: scan_mode, datatype: string}
 # - {name: decision, datatype: string}
 # - {name: image_path, datatype: string}
 # - {name: fits_path, datatype: string}
-target ra dec t0_days u0 tE_days decision image_path fits_path
-TIC_12345678 270.1234 -29.4567 12.345 0.142 18.52 anomaly_candidate TIC_12345678.png hlsp_exo_tic12345678.fits
-ROMAN_001 268.9102 -28.1122 25.612 0.089 22.10 planet_candidate roman_results.png hlsp_exo_tic99887766.fits
-OGLE_2026_01 269.4510 -29.8901 31.205 0.210 14.75 microlensing_alert ogle_real_alert.png hlsp_exo_tic55443322.fits
-TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
-TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
-TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
-TIC_987654321 271.8281 -28.459 1.2304 3.5153 0.00769 0.1055 10.5 planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
+target ra dec t0_days period_days depth duration_days sde oe_ratio box_sharpness mono_snr teff_k rstar_rsun scan_mode decision image_path fits_path
+TIC_259377017_TOI_270.01 68.416 -51.956 2119.714 5.6601 0.00346 0.062 20.11 1.0 1.0 0.0 0.0 0.0 sibling rejected_alias TIC_259377017_TOI_270.01.png hlsp_exo_tic_259377017_toi_270.01.fits
+TIC_987654321 271.8281 -28.459 1.2498 3.52 0.00969 0.102 16.96 1.0 1.341 24.76 5778.0 1.0 offline planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
+ROMAN_SIM_001 268.9102 -28.1122 -0.0005 12.033 6.38604 1.1042 194.91 1.0 1.0 194.91 0.0 0.0 microlensing microlensing_anomaly ROMAN_SIM_001.png hlsp_exo_roman_sim_001.fits
+TIC_13971092 305.7779 38.821 2797.9288 0.9479 0.00019 0.142 7.15 0.672 0.861 0.0 10244.0 11.784 sector no_transit TIC_13971092.png hlsp_exo_tic_13971092.fits
+TIC_14200511 305.9349 37.4764 2797.543 0.8065 0.00847 0.226 10.25 0.941 1.606 18.59 0.0 0.0 sector rejected_variable TIC_14200511.png hlsp_exo_tic_14200511.fits
+TIC_307210830_TOI_175.01 124.5318 -68.313 2070.589 10.5306 0.00073 0.142 7.7 1.0 0.706 0.0 3429.0 0.314 sibling rejected_variable TIC_307210830_TOI_175.01.png hlsp_exo_tic_307210830_toi_175.01.fits
