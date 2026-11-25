@@ -216,6 +216,62 @@ class TestXWorldsPipeline(unittest.TestCase):
             if os.path.exists(out_png):
                 os.unlink(out_png)
 
+    def test_paczynski_magnification(self):
+        """Verify Paczynski single-lens curve symmetry, baseline, and safety guards."""
+        t = np.array([-100.0, -2.0, 0.0, 2.0, 100.0], dtype=np.float64)
+        mag = transit_math.paczynski_magnification(t, t0=0.0, u0=0.15, tE=10.0)
+        self.assertAlmostEqual(float(mag[1]), float(mag[3]), places=6)
+        self.assertGreater(float(mag[2]), 5.0)
+        self.assertLess(float(mag[0]), 1.001)
+
+        # Division-by-zero guard when tE <= 0 or u == 0
+        mag_zero = transit_math.paczynski_magnification(np.array([0.0]), t0=0.0, u0=0.0, tE=0.0)
+        self.assertTrue(np.all(np.isfinite(mag_zero)))
+
+    def test_microlensing_pspl_and_anomaly(self):
+        """Verify PSPL fitting, caustic spike detection, and microlensing 3-panel plot."""
+        from lab.demonstration.core import prepare_light_curve
+        from lab.demonstration.simulate import simulate_light_curve
+
+        raw_planet = simulate_light_curve(kind="planet", seed=42, cadence_minutes=30.0)
+        t_p, f_p, err_p, _ = prepare_light_curve(*raw_planet[:4])
+        params_p, pspl_p = transit_math.fit_microlensing_pspl(t_p, f_p, err_p)
+        d_chi2, max_sig, run_pts, is_anom, resid_p = transit_math.detect_caustic_anomaly(
+            t_p, f_p, err_p, params_p
+        )
+        self.assertTrue(is_anom)
+        self.assertGreater(d_chi2, 500.0)
+        self.assertGreaterEqual(run_pts, 5)
+        self.assertGreater(max_sig, 3.0)
+
+        out_png = os.path.join(config.EXPORTS_DIR, "test_microlensing_tmp.png")
+        try:
+            res_path = export_tools.save_microlensing_three_panel_plot(
+                t_p,
+                f_p,
+                err_p,
+                pspl_p,
+                resid_p,
+                "ROMAN_TEST",
+                "anomaly_candidate",
+                out_png,
+                params=params_p
+            )
+            self.assertEqual(res_path, out_png)
+            self.assertTrue(os.path.exists(out_png))
+            self.assertGreater(os.path.getsize(out_png), 1000)
+        finally:
+            if os.path.exists(out_png):
+                os.unlink(out_png)
+
+        raw_single = simulate_light_curve(kind="single", seed=42, cadence_minutes=30.0)
+        t_s, f_s, err_s, _ = prepare_light_curve(*raw_single[:4])
+        params_s, _ = transit_math.fit_microlensing_pspl(t_s, f_s, err_s)
+        _, _, _, is_anom_single, _ = transit_math.detect_caustic_anomaly(
+            t_s, f_s, err_s, params_s
+        )
+        self.assertFalse(is_anom_single)
+
     def test_daemon_helpers(self):
         """Verify token generation and dynamic zip bundle creation."""
         token = exo_daemon.get_or_create_token()

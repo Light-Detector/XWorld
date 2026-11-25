@@ -457,3 +457,124 @@ def mask_primary_transits(t, f, period, t0, dur, width_multiplier=1.5):
 
     return t_masked, f_masked
 
+
+# ---------------------------------------------------------------------
+# NAME: Paczynski Single-Lens Magnification Curve
+# FORMULA: A(u) = (u**2 + 2) / (u * sqrt(u**2 + 4))
+# WHAT IT DOES: Computes gravitational microlensing magnification over time
+# HOW IT HELPS: Models baseline single-lens events for Roman anomaly screening
+# QUANTITIES:
+#   t   : Time array in days (NumPy 1D array of float64, days)
+#   t0  : Time of closest approach (float64, days)
+#   u0  : Minimum impact parameter in Einstein radii (float64)
+#   tE  : Einstein crossing timescale in days (float64, days)
+#   mag : Smooth dimensionless magnification factor array (NumPy 1D array)
+# ---------------------------------------------------------------------
+def paczynski_magnification(t, t0, u0, tE):
+    # Step 1: Validate array length and Einstein timescale denominator
+    t_arr = np.asarray(t, dtype=np.float64)
+    if len(t_arr) == 0:
+        return np.array([], dtype=np.float64)
+
+    if abs(tE) <= config.TOLERANCE_ZERO:
+        return np.ones_like(t_arr, dtype=np.float64)
+
+    # Step 2: Compute dimensionless source-lens projected separation u(t)
+    tau = ((t_arr - t0) / tE)
+    u_raw = np.sqrt((u0 * u0) + (tau * tau))
+
+    # Step 3: Guard against zero separation singularity before division
+    u = np.maximum(u_raw, config.TOLERANCE_ZERO)
+
+    # Step 4: Evaluate Paczynski magnification equation
+    u_sq = (u * u)
+    numerator = (u_sq + 2.0)
+    denominator = (u * np.sqrt(u_sq + 4.0))
+    mag = (numerator / denominator)
+
+    return mag
+
+
+# ---------------------------------------------------------------------
+# NAME: Point-Source Point-Lens Baseline Fitter
+# FORMULA: F_model = (F_source * A(t)) + F_blend
+# WHAT IT DOES: Fits a five-parameter PSPL microlensing baseline to light curve
+# HOW IT HELPS: Isolates single-lens brightening so planetary anomalies stand out
+# QUANTITIES:
+#   t         : Time array in days (NumPy 1D array of float64, days)
+#   f         : Normalized flux array (NumPy 1D array of float64)
+#   err       : Flux uncertainty array (NumPy 1D array of float64)
+#   params    : Fitted dictionary with t0_days, u0, tE_days, source_flux, blend_flux
+#   pspl_flux : Predicted baseline model flux array (NumPy 1D array)
+# ---------------------------------------------------------------------
+def fit_microlensing_pspl(t, f, err):
+    # Step 1: Import shared Roman lab single-lens fitter
+    from lab.demonstration.core import fit_single_lens
+
+    t_arr = np.asarray(t, dtype=np.float64)
+    f_arr = np.asarray(f, dtype=np.float64)
+    err_arr = np.asarray(err, dtype=np.float64)
+    safe_err = np.where(err_arr > config.TOLERANCE_ZERO, err_arr, 0.005)
+
+    # Step 2: Run bounded nonlinear least-squares PSPL fit
+    pspl_flux, fit_info = fit_single_lens(t_arr, f_arr, safe_err)
+    params = fit_info["parameters"]
+
+    return params, pspl_flux
+
+
+# ---------------------------------------------------------------------
+# NAME: Planetary Caustic Anomaly Detector
+# FORMULA: residuals = (flux - pspl_flux) / flux_err
+# WHAT IT DOES: Tests residuals against PSPL baseline for planetary perturbations
+# HOW IT HELPS: Flags Roman and ground microlensing candidates with caustic spikes
+# QUANTITIES:
+#   t           : Time array in days (NumPy 1D array of float64, days)
+#   f           : Observed flux array (NumPy 1D array of float64)
+#   err         : Flux uncertainty array (NumPy 1D array of float64)
+#   pspl_params : Dictionary of fitted single-lens baseline parameters (dict)
+#   delta_chi2  : Chi-squared improvement from constant baseline to PSPL (float64)
+#   max_sigma   : Maximum residual deviation significance in sigma (float64)
+#   run_points  : Longest contiguous excursion run exceeding 3 sigma (integer)
+#   is_anomaly  : True when lensing event shows localized caustic spike (boolean)
+#   residuals   : Normalized residual array in sigma units (NumPy 1D array)
+# ---------------------------------------------------------------------
+def detect_caustic_anomaly(t, f, err, pspl_params):
+    # Step 1: Evaluate PSPL baseline model prediction
+    from lab.demonstration.core import longest_residual_run
+
+    t_arr = np.asarray(t, dtype=np.float64)
+    f_arr = np.asarray(f, dtype=np.float64)
+    err_arr = np.asarray(err, dtype=np.float64)
+    safe_err = np.where(err_arr > config.TOLERANCE_ZERO, err_arr, 0.005)
+
+    mag = paczynski_magnification(
+        t_arr,
+        pspl_params["t0_days"],
+        pspl_params["u0"],
+        pspl_params["tE_days"]
+    )
+    pspl_flux = (pspl_params["source_flux"] * mag) + pspl_params["blend_flux"]
+
+    # Step 2: Compute chi-squared scores for constant star vs PSPL event
+    weights = (1.0 / (safe_err * safe_err))
+    const_flux = float(np.average(f_arr, weights=weights))
+    chi2_const = float(np.sum(((f_arr - const_flux) / safe_err) ** 2))
+    residuals = ((f_arr - pspl_flux) / safe_err)
+    chi2_pspl = float(np.sum(residuals * residuals))
+    delta_chi2 = (chi2_const - chi2_pspl)
+
+    # Step 3: Measure maximum deviation and consecutive caustic run length
+    max_sigma = float(np.max(np.abs(residuals)))
+    run_info = longest_residual_run(t_arr, residuals)
+    run_points = int(run_info["points"])
+
+    # Step 4: Flag planetary anomaly candidate using calibrated lab limits
+    if delta_chi2 >= 500.0 and run_points >= 5:
+        is_anomaly = True
+    else:
+        is_anomaly = False
+
+    return delta_chi2, max_sigma, run_points, is_anomaly, residuals
+
+

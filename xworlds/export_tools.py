@@ -225,6 +225,100 @@ def save_three_panel_diagnostic_plot(
 
 
 # ---------------------------------------------------------------------
+# NAME: Roman Microlensing Three-Panel Plot Generator
+# FORMULA: delta_flux = f - pspl_flux
+# WHAT IT DOES: Plots lensing curve, PSPL residuals, and sigma spike timeline
+# HOW IT HELPS: Presents planetary caustic anomalies clearly for Roman vetting
+# QUANTITIES:
+#   t               : Time array in days (NumPy 1D array of float64, days)
+#   f               : Observed flux array (NumPy 1D array of float64)
+#   err             : Flux uncertainty array (NumPy 1D array of float64)
+#   pspl_flux       : Fitted single-lens baseline flux array (NumPy 1D array)
+#   residuals       : Normalized sigma residual array (NumPy 1D array)
+#   target_id       : Target event identifier (string)
+#   decision        : Vetting verdict string (string)
+#   output_png_path : Output PNG file path (string)
+#   params          : Optional dictionary with t0_days, u0, tE_days (dict or None)
+# ---------------------------------------------------------------------
+def save_microlensing_three_panel_plot(
+    t,
+    f,
+    err,
+    pspl_flux,
+    residuals,
+    target_id,
+    decision,
+    output_png_path,
+    params=None
+):
+    # Step 1: Create dark 3-panel stacked figure matching transit diagnostic style
+    fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
+    fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
+
+    if "anomaly" in decision or "planet" in decision:
+        accent_color = "#f0883e"
+    else:
+        accent_color = "#58a6ff"
+
+    # Step 2: Panel 1 — Observed flux vs fitted Paczynski baseline curve
+    ax1 = axes[0]
+    style_dark_axis(ax1)
+    ax1.errorbar(t, f, yerr=err, fmt=".", color="#c9d1d9", ecolor="#484f58", markersize=2.0, alpha=0.55, label="Observed Flux")
+    ax1.plot(t, pspl_flux, "--", color="#39c5cf", linewidth=1.3, label="Single-Lens Paczynski Fit")
+
+    title_extra = ""
+    if params is not None and "tE_days" in params and "u0" in params:
+        title_extra = " | u0=" + str(round(params["u0"], 3)) + ", tE=" + str(round(params["tE_days"], 1)) + "d"
+
+    ax1.set_title(
+        target_id + ": Roman-Cadence Microlensing (" + decision + ")" + title_extra,
+        color=accent_color,
+        fontsize=10
+    )
+    ax1.set_xlabel("Time (Days)", color="#c9d1d9", fontsize=8)
+    ax1.set_ylabel("Normalized Flux", color="#c9d1d9", fontsize=8)
+    leg1 = ax1.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+    for text_obj in leg1.get_texts():
+        text_obj.set_color("#c9d1d9")
+
+    # Step 3: Panel 2 — Planetary deviation flux residuals
+    ax2 = axes[1]
+    style_dark_axis(ax2)
+    delta_flux = (f - pspl_flux)
+    ax2.plot(t, delta_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - PSPL")
+    ax2.axhline(0.0, color="#39c5cf", linestyle="--", linewidth=1.0)
+
+    anom_mask = (np.abs(residuals) >= 3.0)
+    if np.sum(anom_mask) > 0:
+        ax2.plot(t[anom_mask], delta_flux[anom_mask], ".", color="#f85149", markersize=3.5, label="Caustic Deviation (>3 sigma)")
+
+    ax2.set_title("Planetary Deviation Residuals (Observed - Single Lens)", color=accent_color, fontsize=10)
+    ax2.set_xlabel("Time (Days)", color="#c9d1d9", fontsize=8)
+    ax2.set_ylabel("Delta Flux", color="#c9d1d9", fontsize=8)
+    leg2 = ax2.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+    for text_obj in leg2.get_texts():
+        text_obj.set_color("#c9d1d9")
+
+    # Step 4: Panel 3 — Residual SNR significance timeline
+    ax3 = axes[2]
+    style_dark_axis(ax3)
+    abs_sigma = np.abs(residuals)
+    ax3.plot(t, abs_sigma, "-", color="#f0883e", linewidth=1.1, label="|Residual| / Error")
+    ax3.axhline(3.0, color="#f85149", linestyle="--", linewidth=1.1, label="3-Sigma Alert Threshold")
+    ax3.set_title("Caustic Spike Significance Timeline", color=accent_color, fontsize=10)
+    ax3.set_xlabel("Time (Days)", color="#c9d1d9", fontsize=8)
+    ax3.set_ylabel("Deviation (Sigma)", color="#c9d1d9", fontsize=8)
+    leg3 = ax3.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+    for text_obj in leg3.get_texts():
+        text_obj.set_color("#c9d1d9")
+
+    # Step 5: Save figure to disk and close figure handle cleanly
+    fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
+    plt.close(fig)
+    return output_png_path
+
+
+# ---------------------------------------------------------------------
 # NAME: Catalog CSV Row Appender
 # FORMULA: row = [target, ra, dec, t0, period, depth, dur, sde, decision, image, fits]
 # WHAT IT DOES: Formats candidate parameters and appends a row to candidates.csv
