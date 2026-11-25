@@ -406,7 +406,12 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
         mono_snr=rec["mono_snr"],
         teff_k=rec["teff_k"],
         rstar_rsun=rec["rstar_sun"],
-        scan_mode=rec["scan_mode"]
+        scan_mode=rec["scan_mode"],
+        r_comp_rjup=rec.get("r_comp_rjup", 0.0),
+        secondary_snr=rec.get("secondary_snr", 0.0),
+        centroid_sigma=rec.get("centroid_sigma", 0.0),
+        simbad_type=rec.get("simbad_type", "skipped"),
+        vsx_type=rec.get("vsx_type", "skipped")
     )
     export_tools.export_ecsv_catalog(
         output_paths["candidates_csv"],
@@ -422,10 +427,14 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
     )
 
 
+# Expose Stage D vetting rule function at worker module namespace as well
+apply_stage_d_catalog_vetting = transit_math.apply_stage_d_catalog_vetting
+
+
 # ---------------------------------------------------------------------
 # NAME: Shared Transit Analysis & Vetting Runner
 # FORMULA: is_candidate = (sde >= 7.0) and (oe_ratio >= 0.65) and is_box and is_flat
-# WHAT IT DOES: Detrends per orbit, masks TOIs, vets v4.0 checks, and exports
+# WHAT IT DOES: Detrends per orbit, masks TOIs, vets v4.0 + Stage D, and exports
 # HOW IT HELPS: Runs unified science vetting across sibling, sector, and offline modes
 # QUANTITIES:
 #   target_id          : Target TIC star label (string)
@@ -437,6 +446,7 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
 #   primary_mask_list  : List of known TOI dicts to align and mask (list or None)
 #   scan_mode          : Scan mode name ("sibling", "sector", "offline") (string)
 #   batch_mono_records : Optional batch monotransit tracker list (list or None)
+#   offline            : Skip remote Stage D queries when True (boolean)
 #   decision           : Scientific vetting classification string (string)
 # ---------------------------------------------------------------------
 def evaluate_transit_signal(
@@ -448,17 +458,52 @@ def evaluate_transit_signal(
     output_paths,
     primary_mask_list=None,
     scan_mode="transit",
-    batch_mono_records=None
+    batch_mono_records=None,
+    offline=False
 ):
     # Step 1: Detrend and normalize each continuous TESS orbit segment independently
     t_start = time.time()
     log_path = output_paths["log_file"]
-    t_work, f_work, e_work, trend_work, detrended_work = transit_math.detrend_per_orbit_segments(
+
+    k_adapt = 101
+    if len(t) > 10:
+        t_sorted_tmp = np.sort(t)
+        dt_arr = np.diff(t_sorted_tmp)
+        pos_dt = dt_arr[dt_arr > config.TOLERANCE_ZERO]
+        if len(pos_dt) > 0:
+            dt_med = float(np.median(pos_dt))
+            k_cand = int(round(0.50 / dt_med))
+            if k_cand > 101:
+                if (k_cand % 2) == 0:
+                    k_cand = (k_cand + 1)
+                k_adapt = k_cand
+        del t_sorted_tmp
+
+    t_seg, f_seg, e_seg, _, _ = transit_math.detrend_by_orbit_segments(
         t,
         f,
         err,
-        window_days=0.50
+        gap_days=0.20,
+        kernel_size=k_adapt
     )
+    t_clean_seg, f_clean_seg, e_clean_seg = transit_math.clean_tess_outliers_and_gaps(
+        t_seg,
+        f_seg,
+        e_seg
+    )
+    t_work, f_work, e_work, trend_work, detrended_work = transit_math.detrend_by_orbit_segments(
+        t_clean_seg,
+        f_clean_seg,
+        e_clean_seg,
+        gap_days=0.20,
+        kernel_size=k_adapt
+    )
+    del t_seg
+    del f_seg
+    del e_seg
+    del t_clean_seg
+    del f_clean_seg
+    del e_clean_seg
 
     # Step 2: Record downlink gap midpoints before masking primary TOIs
     gap_mids = []
@@ -556,7 +601,7 @@ def evaluate_transit_signal(
         best_t0,
         best_dur
     )
-    sharpness, is_box = transit_math.check_box_sharpness(
+    sharpness, is_box = transit_math.calc_box_sharpness(
         t_work,
         detrended_work,
         best_p,
@@ -609,12 +654,12 @@ def evaluate_transit_signal(
         has_transit_sig = True
         in_transit_mask = (np.abs(t_work - mono_epoch) <= 0.15)
 
-    shift_sig, shift_px, is_bg_eb_raw = transit_math.calc_centroid_shift_sigma(
-        t_work,
+    shift_sig, shift_px = transit_math.calc_centroid_shift_sigma(
         c1_work,
         c2_work,
         in_transit_mask
     )
+    is_bg_eb_raw = (shift_sig > 5.0 and shift_px > 0.05)
     is_bg_eb = (has_transit_sig and is_bg_eb_raw)
 
     # Step 7: Check masked TOI period aliases and shared batch monotransit epochs
@@ -679,6 +724,37 @@ def evaluate_transit_signal(
     else:
         decision = "no_transit"
 
+    # Step 8b: Stage D remote SIMBAD and AAVSO VSX cross-matching on positive candidates only
+    is_offline_run = (bool(offline) or (scan_mode == "offline"))
+    simbad_type = "skipped"
+    vsx_type = "skipped"
+    positive_decisions = (
+        "planet_candidate",
+        "sibling_candidate",
+        "monotransit_candidate",
+        "anomaly_candidate"
+    )
+    has_sky_coords = ((abs(ra_deg) > 0.0001) or (abs(dec_deg) > 0.0001))
+    if (not is_offline_run) and has_sky_coords and (decision in positive_decisions):
+        simbad_type = data_fetch.query_simbad_otype(ra_deg, dec_deg, radius_deg=0.004167)
+        vsx_type = data_fetch.query_vsx_type(ra_deg, dec_deg, radius_deg=0.004167)
+        if simbad_type == "catalog_offline" or vsx_type == "catalog_offline":
+            log_worker_event(
+                log_path,
+                "Warning: Stage D offline for "
+                + target_id
+                + " (SIMBAD="
+                + simbad_type
+                + ", VSX="
+                + vsx_type
+                + "); preserving Vetting Engine v4.0 verdict"
+            )
+        decision, simbad_type, vsx_type = transit_math.apply_stage_d_catalog_vetting(
+            decision,
+            simbad_type,
+            vsx_type
+        )
+
     elapsed_s = round(time.time() - t_start, 2)
     ram_mb = round(get_worker_ram_mb(), 2)
     log_worker_event(
@@ -708,6 +784,10 @@ def evaluate_transit_signal(
         + str(round(mono_snr, 2))
         + " | InstMono="
         + str(is_inst_mono)
+        + " | SIMBAD="
+        + simbad_type
+        + " | VSX="
+        + vsx_type
         + " | RAM="
         + str(ram_mb)
         + "MB ("
@@ -762,6 +842,10 @@ def evaluate_transit_signal(
         "SHARPNES": round(sharpness, 3),
         "MONOSNR": round(mono_snr, 2),
         "RCOMP_RJ": round(r_comp_rjup, 3),
+        "SECSNR": round(sec_snr, 2),
+        "CENTSIG": round(shift_sig, 2),
+        "SIMBAD": simbad_type,
+        "VSXTYPE": vsx_type,
         "DISPOS": decision
     }
     export_tools.save_transit_fits_table(
@@ -775,7 +859,7 @@ def evaluate_transit_signal(
         header_cards=tess_cards
     )
 
-    # Step 11: Update deduplicated 17-column CSV and ECSV catalogs
+    # Step 11: Update deduplicated 22-column CSV and ECSV catalogs
     export_tools.save_candidates_csv_row(
         output_paths["candidates_csv"],
         target_id,
@@ -794,7 +878,12 @@ def evaluate_transit_signal(
         mono_snr=mono_snr,
         teff_k=teff_k,
         rstar_rsun=rstar_sun,
-        scan_mode=scan_mode
+        scan_mode=scan_mode,
+        r_comp_rjup=r_comp_rjup,
+        secondary_snr=sec_snr,
+        centroid_sigma=shift_sig,
+        simbad_type=simbad_type,
+        vsx_type=vsx_type
     )
     export_tools.export_ecsv_catalog(
         output_paths["candidates_csv"],
@@ -819,6 +908,11 @@ def evaluate_transit_signal(
             "teff_k": teff_k,
             "rstar_sun": rstar_sun,
             "scan_mode": scan_mode,
+            "r_comp_rjup": r_comp_rjup,
+            "secondary_snr": sec_snr,
+            "centroid_sigma": shift_sig,
+            "simbad_type": simbad_type,
+            "vsx_type": vsx_type,
             "png_name": png_name,
             "fits_name": fits_name,
             "fits_path": fits_path,
@@ -992,7 +1086,8 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
             err,
             output_paths,
             primary_mask_list=mask_list,
-            scan_mode="sibling"
+            scan_mode="sibling",
+            offline=offline
         )
         del t
         del f
@@ -1108,7 +1203,8 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
             output_paths,
             primary_mask_list=None,
             scan_mode=active_mode,
-            batch_mono_records=batch_mono_records
+            batch_mono_records=batch_mono_records,
+            offline=offline
         )
         del t
         del f
@@ -1293,7 +1389,12 @@ def scan_microlensing_targets(targets_count, output_paths):
             mono_snr=max_sigma,
             teff_k=0.0,
             rstar_rsun=0.0,
-            scan_mode="microlensing"
+            scan_mode="microlensing",
+            r_comp_rjup=0.0,
+            secondary_snr=0.0,
+            centroid_sigma=0.0,
+            simbad_type="skipped",
+            vsx_type="skipped"
         )
         export_tools.export_ecsv_catalog(
             output_paths["candidates_csv"],

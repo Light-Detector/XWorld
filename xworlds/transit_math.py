@@ -7,6 +7,7 @@
 
 import math
 import numpy as np
+from scipy.signal import medfilt
 
 try:
     from xworlds import config
@@ -570,20 +571,123 @@ def detrend_per_orbit_segments(t, f_raw, err_raw, window_days=0.50):
 
 
 # ---------------------------------------------------------------------
+# NAME: Scipy Medfilt Orbit-Segment Detrender
+# FORMULA: trend_seg = medfilt(flux_seg / med_seg, kernel_size=odd_clamp)
+# WHAT IT DOES: Splits light curve at gaps, scales flux and error, and runs medfilt
+# HOW IT HELPS: Removes downlink step jumps and normalizes orbits without bridging gaps
+# QUANTITIES:
+#   t            : Time array in days (NumPy 1D array of float64, d)
+#   flux_raw     : Raw observed flux array (NumPy 1D array of float64, e-/s)
+#   flux_err_raw : Raw flux uncertainty array (NumPy 1D array of float64, e-/s)
+#   gap_days     : Gap threshold separating orbits (float64, d)
+#   kernel_size  : Target median filter kernel point count (integer)
+#   t_out        : Sorted and gap-split time array (NumPy 1D array, d)
+#   f_norm_out   : Segment-normalized flux array (NumPy 1D array)
+#   e_norm_out   : Segment-normalized uncertainty array (NumPy 1D array)
+#   trend_out    : Combined per-orbit medfilt baseline curve (NumPy 1D array)
+#   f_det_out    : Per-orbit detrended residual flux array (NumPy 1D array)
+# ---------------------------------------------------------------------
+def detrend_by_orbit_segments(t, flux_raw, flux_err_raw, gap_days=0.20, kernel_size=101):
+    # Step 1: Validate length and sort arrays chronologically
+    n = len(t)
+    if n < 4:
+        return (
+            np.copy(t),
+            np.copy(flux_raw),
+            np.copy(flux_err_raw),
+            np.ones_like(flux_raw, dtype=np.float64),
+            np.copy(flux_raw)
+        )
+
+    order = np.argsort(t)
+    t_s = t[order]
+    f_s = flux_raw[order]
+    e_s = flux_err_raw[order]
+
+    # Step 2: Locate continuous orbit boundaries across downlink gaps exceeding gap_days
+    dt = np.diff(t_s)
+    gap_indices = np.where(dt > float(gap_days))[0]
+    boundaries = [0]
+    for g_idx in gap_indices:
+        boundaries.append(int(g_idx) + 1)
+    boundaries.append(n)
+
+    t_parts = []
+    fn_parts = []
+    en_parts = []
+    tr_parts = []
+    fd_parts = []
+
+    # Step 3: Normalize both flux and error independently per segment, then run medfilt
+    for seg_i in range(len(boundaries) - 1):
+        idx_a = boundaries[seg_i]
+        idx_b = boundaries[seg_i + 1]
+        seg_len = (idx_b - idx_a)
+        if seg_len <= 0:
+            continue
+
+        t_seg = t_s[idx_a:idx_b]
+        f_seg = f_s[idx_a:idx_b]
+        e_seg = e_s[idx_a:idx_b]
+
+        med_flux = float(np.median(f_seg))
+        if abs(med_flux) > config.TOLERANCE_ZERO:
+            fn_seg = (f_seg / med_flux)
+            en_seg = (e_seg / med_flux)
+        else:
+            fn_seg = np.copy(f_seg)
+            en_seg = np.copy(e_seg)
+
+        if seg_len >= 4:
+            if (seg_len % 2) == 0:
+                max_odd = (seg_len - 1)
+            else:
+                max_odd = (seg_len - 2)
+            req_k = int(kernel_size)
+            if (req_k % 2) == 0:
+                req_k = (req_k - 1)
+            k_seg = min(req_k, max_odd)
+            if (k_seg % 2) == 0:
+                k_seg = (k_seg - 1)
+            if k_seg >= 3:
+                tr_seg = medfilt(fn_seg, kernel_size=k_seg)
+            else:
+                tr_seg = np.ones_like(fn_seg, dtype=np.float64)
+        else:
+            tr_seg = np.ones_like(fn_seg, dtype=np.float64)
+
+        fd_seg = (fn_seg - tr_seg) + 1.0
+        t_parts.append(t_seg)
+        fn_parts.append(fn_seg)
+        en_parts.append(en_seg)
+        tr_parts.append(tr_seg)
+        fd_parts.append(fd_seg)
+
+    # Step 4: Recombine detrended orbit segments back into unified arrays
+    t_out = np.concatenate(t_parts)
+    f_norm_out = np.concatenate(fn_parts)
+    e_norm_out = np.concatenate(en_parts)
+    trend_out = np.concatenate(tr_parts)
+    f_det_out = np.concatenate(fd_parts)
+
+    return t_out, f_norm_out, e_norm_out, trend_out, f_det_out
+
+
+# ---------------------------------------------------------------------
 # NAME: Transit Ingress/Egress Box Sharpness Ratio
-# FORMULA: sharpness = core_depth / max(abs(shoulder_drop), 0.5 * baseline_std)
+# FORMULA: sharpness = core_depth / max(abs(shoulder_drop), 0.5 * baseline_std, 0.0001)
 # WHAT IT DOES: Computes core-to-shoulder ratio with baseline noise floor
 # HOW IT HELPS: Prevents sub-day noisy pulsators from inflating sharpness scores
 # QUANTITIES:
 #   t         : Time array (NumPy 1D array of float64, d)
-#   f         : Flux array (NumPy 1D array of float64)
+#   f_flat    : Detrended flat flux array (NumPy 1D array of float64)
 #   period    : Orbital period (float64, d)
 #   t0        : Transit center epoch (float64, d)
 #   dur       : Transit duration (float64, d)
 #   sharpness : Ratio between core depth and floored shoulder depth (float64)
 #   is_box    : True if sharpness >= SHARPNESS_MIN (boolean)
 # ---------------------------------------------------------------------
-def check_box_sharpness(t, f, period, t0, dur):
+def calc_box_sharpness(t, f_flat, period, t0, dur):
     # Step 1: Check valid period
     if period <= config.TOLERANCE_ZERO:
         return 1.0, False
@@ -604,25 +708,41 @@ def check_box_sharpness(t, f, period, t0, dur):
     if n_core < 2 or n_bound < 2 or n_out < 4:
         return 1.0, True
 
-    f_out_arr = f[out_mask]
-    f_out = float(np.median(f_out_arr))
-    baseline_std = float(np.std(f_out_arr))
-    core_depth = (f_out - float(np.mean(f[core_mask])))
-    shoulder_drop = (f_out - float(np.mean(f[boundary_mask])))
+    f_out = float(np.median(f_flat[out_mask]))
+    baseline_std = float(np.std(f_flat))
+    core_depth = (f_out - float(np.mean(f_flat[core_mask])))
+    shoulder_drop = (f_out - float(np.mean(f_flat[boundary_mask])))
 
-    # Step 4: Floor boundary denominator with baseline dispersion to stop noise blowup
+    # Step 4: Floor boundary denominator with baseline dispersion and safety floor
     noise_floor = (0.5 * baseline_std)
-    denom = max(abs(shoulder_drop), noise_floor)
-    if denom > config.TOLERANCE_ZERO:
-        sharpness = (core_depth / denom)
-    else:
-        sharpness = 1.0
+    denom = max(abs(shoulder_drop), noise_floor, 0.0001)
+    sharpness = (core_depth / denom)
 
     if sharpness >= config.SHARPNESS_MIN:
         is_box = True
     else:
         is_box = False
 
+    return sharpness, is_box
+
+
+# ---------------------------------------------------------------------
+# NAME: Transit Box Sharpness Alias Helper
+# FORMULA: sharpness, is_box = calc_box_sharpness(t, f, period, t0, dur)
+# WHAT IT DOES: Keeps check_box_sharpness wrapper compatible with callers
+# HOW IT HELPS: Ensures all v4.0 box sharpness noise floors apply uniformly
+# QUANTITIES:
+#   t         : Time array (NumPy 1D array of float64, d)
+#   f         : Detrended flux array (NumPy 1D array of float64)
+#   period    : Orbital period (float64, d)
+#   t0        : Transit center epoch (float64, d)
+#   dur       : Transit duration (float64, d)
+#   sharpness : Core-to-shoulder sharpness ratio (float64)
+#   is_box    : True when box shape meets threshold (boolean)
+# ---------------------------------------------------------------------
+def check_box_sharpness(t, f, period, t0, dur):
+    # Step 1: Delegate to calc_box_sharpness
+    sharpness, is_box = calc_box_sharpness(t, f, period, t0, dur)
     return sharpness, is_box
 
 
@@ -652,7 +772,7 @@ def calc_companion_radius_rjup(depth, rstar_rsun):
 
 # ---------------------------------------------------------------------
 # NAME: Phase 0.5 Secondary Eclipse SNR Detector
-# FORMULA: t0_sec = t0_btjd + 0.5 * period_d; snr = sec_depth / (std / sqrt(n_sec))
+# FORMULA: t0_sec = t0_btjd + 0.5 * period_d; sec_snr = sec_depth / (std / sqrt(n_sec))
 # WHAT IT DOES: Searches opposite orbital phase 0.5 for secondary stellar eclipses
 # HOW IT HELPS: Catches equal-mass or blended eclipsing binaries missed by odd/even
 # QUANTITIES:
@@ -667,7 +787,7 @@ def calc_companion_radius_rjup(depth, rstar_rsun):
 def calc_secondary_eclipse_snr(t, f_flat, period_d, t0_btjd, duration_d):
     # Step 1: Validate period, duration, and array length
     n = len(t)
-    if n < config.MIN_POINTS_REQUIRED or period_d <= config.TOLERANCE_ZERO or duration_d <= config.TOLERANCE_ZERO:
+    if n < 10 or period_d <= config.TOLERANCE_ZERO or duration_d <= config.TOLERANCE_ZERO:
         return 0.0, 0.0
 
     # Step 2: Center phase on phase 0.5 secondary eclipse window
@@ -677,27 +797,22 @@ def calc_secondary_eclipse_snr(t, f_flat, period_d, t0_btjd, duration_d):
 
     half_dur = (0.5 * duration_d)
     in_sec_mask = (np.abs(phase_sec) < half_dur)
-    out_sec_mask = (np.abs(phase_sec) > (0.75 * duration_d))
 
     n_sec = int(np.sum(in_sec_mask))
-    n_out = int(np.sum(out_sec_mask))
-    if n_sec < 3 or n_out < 10:
+    if n_sec < 4:
         return 0.0, 0.0
 
-    # Step 3: Measure secondary eclipse depth relative to surrounding baseline
-    f_base = float(np.median(f_flat[out_sec_mask]))
+    # Step 3: Measure secondary eclipse depth below unity baseline
     sec_mean = float(np.mean(f_flat[in_sec_mask]))
-    sec_depth = (f_base - sec_mean)
+    sec_depth = (1.0 - sec_mean)
     if sec_depth <= 0.0:
         return 0.0, 0.0
 
     # Step 4: Divide depth by expected error on secondary cadence bin
+    tol = 0.000001
     noise_std = float(np.std(f_flat))
-    if noise_std <= config.TOLERANCE_ZERO:
-        return sec_depth, 0.0
-
     expected_err = (noise_std / math.sqrt(float(n_sec)))
-    if expected_err > config.TOLERANCE_ZERO:
+    if expected_err > tol:
         secondary_snr = (sec_depth / expected_err)
     else:
         secondary_snr = 0.0
@@ -707,25 +822,23 @@ def calc_secondary_eclipse_snr(t, f_flat, period_d, t0_btjd, duration_d):
 
 # ---------------------------------------------------------------------
 # NAME: Photocenter Centroid Shift Significance Detector
-# FORMULA: shift_px = sqrt(dc1**2 + dc2**2); shift_sigma = shift_px / comb_err
+# FORMULA: shift_px = sqrt(dc1**2 + dc2**2); centroid_sigma = shift_px / shift_err
 # WHAT IT DOES: Measures photocenter pixel shift between in-transit and baseline
 # HOW IT HELPS: Identifies background eclipsing binaries blending into target PSF
 # QUANTITIES:
-#   t           : Time array in days (NumPy 1D array of float64, d)
-#   c1          : Column centroid array MOM_CENTR1 (NumPy 1D array or None, px)
-#   c2          : Row centroid array MOM_CENTR2 (NumPy 1D array or None, px)
-#   in_transit  : Boolean mask marking in-transit cadences (NumPy 1D bool array)
-#   shift_sigma : Significance of centroid offset in sigma (float64)
-#   shift_px    : Euclidean pixel centroid shift during transit (float64, px)
-#   is_bg_eb    : True when offset exceeds 5.0 sigma and 0.05 pixels (boolean)
+#   c1             : Column centroid array MOM_CENTR1 (NumPy 1D array or None, px)
+#   c2             : Row centroid array MOM_CENTR2 (NumPy 1D array or None, px)
+#   in_transit     : Boolean mask marking in-transit cadences (NumPy 1D bool array)
+#   centroid_sigma : Significance of centroid offset in sigma (float64)
+#   shift_px       : Euclidean pixel centroid shift during transit (float64, px)
 # ---------------------------------------------------------------------
-def calc_centroid_shift_sigma(t, c1, c2, in_transit):
-    # Step 1: Validate centroid arrays exist and align with light curve length
-    if c1 is None or c2 is None:
-        return 0.0, 0.0, False
+def calc_centroid_shift_sigma(c1, c2, in_transit):
+    # Step 1: Validate centroid arrays exist and align with mask length
+    if c1 is None or c2 is None or in_transit is None:
+        return 0.0, 0.0
 
-    if len(c1) != len(t) or len(c2) != len(t) or len(in_transit) != len(t):
-        return 0.0, 0.0, False
+    if len(c1) != len(in_transit) or len(c2) != len(in_transit):
+        return 0.0, 0.0
 
     finite_c = (~np.isnan(c1)) & (~np.isnan(c2))
     in_m = finite_c & in_transit
@@ -733,38 +846,33 @@ def calc_centroid_shift_sigma(t, c1, c2, in_transit):
 
     n_in = int(np.sum(in_m))
     n_oot = int(np.sum(oot_m))
-    if n_in < 3 or n_oot < 10:
-        return 0.0, 0.0, False
+    if n_in < 4 or n_oot < 4:
+        return 0.0, 0.0
 
     # Step 2: Compute in-transit vs out-of-transit mean centroid coordinates
-    c1_oot_med = float(np.median(c1[oot_m]))
-    c2_oot_med = float(np.median(c2[oot_m]))
     c1_in_mean = float(np.mean(c1[in_m]))
+    c1_oot_mean = float(np.mean(c1[oot_m]))
     c2_in_mean = float(np.mean(c2[in_m]))
+    c2_oot_mean = float(np.mean(c2[oot_m]))
 
-    dx = (c1_in_mean - c1_oot_med)
-    dy = (c2_in_mean - c2_oot_med)
-    shift_px = math.sqrt((dx * dx) + (dy * dy))
+    dc1 = (c1_in_mean - c1_oot_mean)
+    dc2 = (c2_in_mean - c2_oot_mean)
+    shift_px = math.sqrt((dc1 * dc1) + (dc2 * dc2))
 
-    # Step 3: Compute combined centroid uncertainty and sigma significance
+    # Step 3: Compute standard error from out-of-transit centroid scatter
     c1_oot_std = float(np.std(c1[oot_m]))
     c2_oot_std = float(np.std(c2[oot_m]))
     err_x = (c1_oot_std / math.sqrt(float(n_in)))
     err_y = (c2_oot_std / math.sqrt(float(n_in)))
-    comb_err = math.sqrt((err_x * err_x) + (err_y * err_y))
+    shift_err = math.sqrt((err_x * err_x) + (err_y * err_y))
 
-    if comb_err > config.TOLERANCE_ZERO:
-        shift_sigma = (shift_px / comb_err)
+    tol = 0.000001
+    if shift_err > tol:
+        centroid_sigma = (shift_px / shift_err)
     else:
-        shift_sigma = 0.0
+        centroid_sigma = 0.0
 
-    # Step 4: Flag background eclipsing binary when shift exceeds 5 sigma and 0.05 px
-    if shift_sigma > 5.0 and shift_px > 0.05:
-        is_bg_eb = True
-    else:
-        is_bg_eb = False
-
-    return shift_sigma, shift_px, is_bg_eb
+    return centroid_sigma, shift_px
 
 
 # ---------------------------------------------------------------------
@@ -847,7 +955,7 @@ def check_monotransit_vetted(t, f, err=None):
             err_dip_med = float(np.median(err[dip_err_mask]))
             err_ratio = (err_dip_med / err_all_med)
 
-    near_mask = (np.abs(t - t_center) <= 1.0)
+    near_mask = (np.abs(t - t_center) <= 0.5)
     f_flat_std = float(np.std(f))
     if int(np.sum(near_mask)) > 0:
         max_near = float(np.max(f[near_mask]))
@@ -863,6 +971,80 @@ def check_monotransit_vetted(t, f, err=None):
         is_mono = True
 
     return dip_depth, snr, is_mono, is_instrumental, t_center
+
+
+# ---------------------------------------------------------------------
+# NAME: Stage D Remote Catalog Classifier
+# FORMULA: if token in binary_codes -> rejected_known_binary; elif EP -> keep
+# WHAT IT DOES: Maps SIMBAD otype and AAVSO VSX type into Stage D vetting labels
+# HOW IT HELPS: Rejects known binaries and variables while sparing known exoplanets
+# QUANTITIES:
+#   decision    : Vetting Engine v4.0 candidate decision string (string)
+#   simbad_type : SIMBAD object type string from TAP query (string)
+#   vsx_type    : AAVSO VSX variability type string from TAP query (string)
+#   out_dec     : Updated vetting decision after catalog check (string)
+#   out_simbad  : Normalized SIMBAD type label string (string)
+#   out_vsx     : Normalized VSX type label string (string)
+# ---------------------------------------------------------------------
+def apply_stage_d_catalog_vetting(decision, simbad_type, vsx_type):
+    # Step 1: Normalize raw catalog strings safely
+    out_dec = str(decision).strip()
+    out_simbad = str(simbad_type).strip()
+    out_vsx = str(vsx_type).strip()
+    if len(out_simbad) == 0:
+        out_simbad = "none"
+    if len(out_vsx) == 0:
+        out_vsx = "none"
+
+    simbad_bin_codes = {"EB*", "AL*", "BL*", "WU*", "SB*", "EL*", "ECLBIN"}
+    simbad_var_codes = {"V*", "RR*", "DS*", "BY*", "RS*", "RO*", "CE*", "MI*", "PU*", "CV*", "PULSV*", "ROTV*"}
+    vsx_bin_codes = {"EA", "EB", "EW", "EC", "ED", "ESD", "E"}
+    vsx_var_codes = {"BY", "RS", "ROT", "ELL", "DSCT", "GDOR", "RR", "RRAB", "RRC", "CEP", "SR", "M", "CV", "VAR"}
+    ignore_tokens = {"", "NONE", "SKIPPED", "CATALOG_OFFLINE", "UNKNOWN"}
+
+    # Step 2: Tokenize SIMBAD and VSX fields cleanly without substring collisions
+    simbad_cleaned = out_simbad.replace("/", " ").replace("+", " ").replace("|", " ").replace(",", " ").replace(";", " ")
+    vsx_cleaned = out_vsx.replace("/", " ").replace("+", " ").replace("|", " ").replace(",", " ").replace(";", " ")
+
+    simbad_tokens = []
+    for raw_tok in simbad_cleaned.split():
+        up_tok = raw_tok.strip().upper()
+        if up_tok not in ignore_tokens:
+            simbad_tokens.append(up_tok)
+
+    vsx_tokens = []
+    for raw_tok in vsx_cleaned.split():
+        up_tok = raw_tok.strip().upper()
+        if up_tok not in ignore_tokens:
+            vsx_tokens.append(up_tok)
+
+    # Step 3: Evaluate known binary, EP exoplanet exception, and known variable classes
+    is_binary = False
+    is_var = False
+    is_ep_planet = False
+
+    for tok in simbad_tokens:
+        if tok in simbad_bin_codes:
+            is_binary = True
+        elif tok in simbad_var_codes:
+            is_var = True
+
+    for tok in vsx_tokens:
+        if tok == "EP":
+            is_ep_planet = True
+        elif tok in vsx_bin_codes:
+            is_binary = True
+        elif tok in vsx_var_codes:
+            is_var = True
+
+    if is_binary:
+        out_dec = "rejected_known_binary"
+    elif is_ep_planet:
+        out_vsx = "EP (Known Exoplanet)"
+    elif is_var:
+        out_dec = "rejected_known_variable"
+
+    return out_dec, out_simbad, out_vsx
 
 
 # ---------------------------------------------------------------------

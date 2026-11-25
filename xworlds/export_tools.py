@@ -19,7 +19,7 @@ try:
 except ImportError:
     import config
 
-# Canonical 17-column catalog schema shared by CSV and ECSV exports
+# Canonical 22-column catalog schema shared by CSV and ECSV exports
 CATALOG_HEADER = [
     "target",
     "ra",
@@ -37,7 +37,12 @@ CATALOG_HEADER = [
     "scan_mode",
     "decision",
     "image_path",
-    "fits_path"
+    "fits_path",
+    "r_comp_rjup",
+    "secondary_snr",
+    "centroid_sigma",
+    "simbad_type",
+    "vsx_type"
 ]
 
 
@@ -366,20 +371,36 @@ def save_microlensing_three_panel_plot(
 
 # ---------------------------------------------------------------------
 # NAME: Legacy Catalog Row Normalizer
-# FORMULA: norm_row = padded 17-column list
-# WHAT IT DOES: Converts older 9-column or 11-column CSV rows to current schema
-# HOW IT HELPS: Keeps historical records intact while enforcing 17 columns
+# FORMULA: norm_row = padded 22-column list
+# WHAT IT DOES: Converts older 17, 11, or 9-column CSV rows to 22-column schema
+# HOW IT HELPS: Keeps historical records intact while backfilling new v4/Stage D cols
 # QUANTITIES:
 #   row      : Input parsed CSV row list (list of strings)
-#   norm_row : Standardized 17-element string list
+#   norm_row : Standardized 22-element string list
 # ---------------------------------------------------------------------
 def normalize_catalog_row(row):
-    # Step 1: Return 17-column rows unchanged
+    # Step 1: Return 22-column rows cleanly with defaults for blank Stage D strings
     n_cols = len(row)
-    if n_cols >= 17:
-        return list(row[:17])
+    if n_cols >= 22:
+        out_22 = list(row[:22])
+        for idx in (17, 18, 19):
+            if len(str(out_22[idx]).strip()) == 0:
+                out_22[idx] = "0.0"
+        for idx in (20, 21):
+            clean_s = str(out_22[idx]).strip()
+            if len(clean_s) == 0:
+                out_22[idx] = "none"
+            else:
+                out_22[idx] = clean_s
+        return out_22
 
-    # Step 2: Upgrade 11-column rows to 17-column layout
+    # Step 2: Upgrade 17-column rows by backfilling v4 and Stage D columns
+    if n_cols >= 17:
+        upgraded_17 = list(row[:17])
+        upgraded_17.extend(["0.0", "0.0", "0.0", "none", "none"])
+        return upgraded_17
+
+    # Step 3: Upgrade 11-column rows to 22-column layout
     if n_cols == 11:
         t_name = row[0]
         scan_mode = "transit"
@@ -407,11 +428,16 @@ def normalize_catalog_row(row):
             scan_mode,
             row[8],
             row[9],
-            row[10]
+            row[10],
+            "0.0",
+            "0.0",
+            "0.0",
+            "none",
+            "none"
         ]
         return upgraded
 
-    # Step 3: Upgrade 9-column legacy rows cleanly
+    # Step 4: Upgrade 9-column legacy rows cleanly
     if n_cols == 9:
         upgraded = [
             row[0],
@@ -430,7 +456,12 @@ def normalize_catalog_row(row):
             "legacy",
             row[6],
             row[7],
-            row[8]
+            row[8],
+            "0.0",
+            "0.0",
+            "0.0",
+            "none",
+            "none"
         ]
         return upgraded
 
@@ -492,9 +523,14 @@ def count_unique_candidates(csv_path):
 #   oe_ratio      : Odd/Even depth ratio (float64)
 #   box_sharpness : Transit box sharpness ratio (float64)
 #   mono_snr      : Monotransit local SNR (float64)
-#   teff_k        : Stellar effective temperature in Kelvin (float64, K)
-#   rstar_rsun    : Stellar radius in solar radii (float64, solRad)
-#   scan_mode     : Discovery scan mode identifier (string)
+#   teff_k         : Stellar effective temperature in Kelvin (float64, K)
+#   rstar_rsun     : Stellar radius in solar radii (float64, solRad)
+#   scan_mode      : Discovery scan mode identifier (string)
+#   r_comp_rjup    : Companion radius in Jupiter radii (float64, jupiterRad)
+#   secondary_snr  : Phase 0.5 secondary eclipse SNR (float64)
+#   centroid_sigma : Photocenter offset significance in sigma (float64)
+#   simbad_type    : Remote SIMBAD object type or skipped/none (string)
+#   vsx_type       : Remote AAVSO VSX variability type or skipped/none (string)
 # ---------------------------------------------------------------------
 def save_candidates_csv_row(
     csv_path,
@@ -514,7 +550,12 @@ def save_candidates_csv_row(
     mono_snr=0.0,
     teff_k=0.0,
     rstar_rsun=0.0,
-    scan_mode="transit"
+    scan_mode="transit",
+    r_comp_rjup=0.0,
+    secondary_snr=0.0,
+    centroid_sigma=0.0,
+    simbad_type="none",
+    vsx_type="none"
 ):
     # Step 1: Read and normalize existing catalog rows excluding matching target
     clean_target = str(target).strip().replace(" ", "_")
@@ -543,9 +584,16 @@ def save_candidates_csv_row(
                 seen_targets.append(existing_target)
         f_in.close()
 
-    # Step 2: Format new 17-column row with clean tokens
+    # Step 2: Format new 22-column row with clean tokens
     clean_decision = str(decision).strip().replace(" ", "_")
     clean_mode = str(scan_mode).strip().replace(" ", "_")
+    clean_simbad = str(simbad_type).strip()
+    if len(clean_simbad) == 0:
+        clean_simbad = "none"
+    clean_vsx = str(vsx_type).strip()
+    if len(clean_vsx) == 0:
+        clean_vsx = "none"
+
     new_row = [
         clean_target,
         str(round(float(ra), 4)),
@@ -563,7 +611,12 @@ def save_candidates_csv_row(
         clean_mode,
         clean_decision,
         str(image_path).strip(),
-        str(fits_path).strip()
+        str(fits_path).strip(),
+        str(round(float(r_comp_rjup), 3)),
+        str(round(float(secondary_snr), 2)),
+        str(round(float(centroid_sigma), 2)),
+        clean_simbad,
+        clean_vsx
     ]
     preserved_rows.append(new_row)
 
@@ -613,7 +666,7 @@ def deduplicate_catalog_files(csv_path, ecsv_path):
         latest_by_target[tgt] = norm_row
     f_in.close()
 
-    # Step 2: Write clean canonical 17-column CSV
+    # Step 2: Write clean canonical 22-column CSV
     f_out = open(csv_path, "w", newline="")
     writer = csv.writer(f_out)
     writer.writerow(CATALOG_HEADER)
@@ -642,7 +695,7 @@ def export_ecsv_catalog(csv_path, ecsv_path):
     if not os.path.exists(csv_path):
         return
 
-    # Step 2: Read CSV rows and normalize to canonical 17-column rows
+    # Step 2: Read CSV rows and normalize to canonical 22-column rows
     f_in = open(csv_path, "r", newline="")
     reader = csv.reader(f_in)
     raw_rows = list(reader)
@@ -662,7 +715,7 @@ def export_ecsv_catalog(csv_path, ecsv_path):
             norm_data_rows.append(norm_r)
 
     # Step 3: Write Astropy ECSV 1.0 YAML header with explicit physical units
-    f_out = open(ecsv_path, "w", encoding="utf-8")
+    f_out = open(ecsv_path, "w", encoding="utf-8", newline="")
     f_out.write("# %ECSV 1.0\n")
     f_out.write("# ---\n")
     f_out.write("# datatype:\n")
@@ -683,11 +736,17 @@ def export_ecsv_catalog(csv_path, ecsv_path):
     f_out.write("# - {name: decision, datatype: string}\n")
     f_out.write("# - {name: image_path, datatype: string}\n")
     f_out.write("# - {name: fits_path, datatype: string}\n")
+    f_out.write("# - {name: r_comp_rjup, datatype: float64, unit: jupiterRad}\n")
+    f_out.write("# - {name: secondary_snr, datatype: float64}\n")
+    f_out.write("# - {name: centroid_sigma, datatype: float64}\n")
+    f_out.write("# - {name: simbad_type, datatype: string}\n")
+    f_out.write("# - {name: vsx_type, datatype: string}\n")
     f_out.write(" ".join(CATALOG_HEADER) + "\n")
 
-    # Step 4: Write space-delimited data rows cleanly
+    # Step 4: Write space-delimited quoted ECSV rows cleanly for strings with spaces
+    ecsv_writer = csv.writer(f_out, delimiter=" ", quoting=csv.QUOTE_MINIMAL)
     for data_row in norm_data_rows:
-        f_out.write(" ".join(data_row) + "\n")
+        ecsv_writer.writerow(data_row)
 
     f_out.close()
 
@@ -755,11 +814,17 @@ def save_transit_fits_table(
         "SHARPNES",
         "MONOSNR",
         "RCOMP_RJ",
+        "SECSNR",
+        "CENTSIG",
+        "SIMBAD",
+        "VSXTYPE",
         "DISPOS"
     ]
     for key in tess_keys:
         if key in ("DISPOS", "TICID"):
             default_t_val = "UNKNOWN"
+        elif key in ("SIMBAD", "VSXTYPE"):
+            default_t_val = "none"
         else:
             default_t_val = 0.0
         val = cards.get(key, default_t_val)

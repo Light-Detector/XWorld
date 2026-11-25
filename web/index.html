@@ -191,7 +191,7 @@
       padding: 5px 7px;
     }
     .metric-label { color: #8b949e; font-size: 10px; display: block; }
-    .metric-val { color: #f0f6fc; font-weight: 600; }
+    .metric-val { color: #f0f6fc; font-weight: 600; word-break: break-word; }
     .plot-img {
       width: 100%;
       height: auto;
@@ -498,6 +498,13 @@
             htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDur + "</span><span class='metric-val'>" + durDisplay + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblSig + "</span><span class='metric-val'>" + sigDisplay + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
+            if (!isMicro) {
+              var rCompVal = (item.r_comp_rjup !== undefined && item.r_comp_rjup !== "") ? item.r_comp_rjup : "0.0";
+              var simbadVal = (item.simbad_type && item.simbad_type !== "") ? item.simbad_type : "none";
+              var vsxVal = (item.vsx_type && item.vsx_type !== "") ? item.vsx_type : "none";
+              htmlOut += "    <div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>" + escapeHtml(rCompVal) + "</span></div>";
+              htmlOut += "    <div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>" + escapeHtml(simbadVal + " / " + vsxVal) + "</span></div>";
+            }
             htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + ", " + escapeHtml(item.dec) + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + escapeHtml(scanMode) + " | " + escapeHtml(item.teff_k) + "</span></div>";
             htmlOut += "  </div>";

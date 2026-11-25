@@ -564,23 +564,25 @@ class TestXWorldsPipeline(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_d:
             out_paths = exo_worker.build_output_paths(tmp_d)
-            t1, f1 = exo_worker.generate_simulated_star(2.8, 1.0, 0.08, 0.12, 0.0015)
+            t1, f1 = exo_worker.generate_simulated_star(2.8, 1.0, 0.20, 0.12, 0.0015)
             err1 = np.full_like(f1, 0.0015, dtype=np.float64)
-            meta1 = {"ra": 10.0, "dec": 20.0, "teff": 5800.0, "rstar": 1.0, "sector": 55, "ticid": 1001}
+            meta1 = {"ra": 10.0, "dec": 20.0, "teff": 5800.0, "rstar": 1.8, "sector": 55, "ticid": 1001}
             verdict1 = exo_worker.evaluate_transit_signal(
-                "TIC_V4_DEEP_EB", meta1, t1, f1, err1, out_paths, scan_mode="sector"
+                "TIC_V4_DEEP_EB", meta1, t1, f1, err1, out_paths, scan_mode="sector", offline=True
             )
             self.assertEqual(verdict1, "rejected_eclipsing_binary")
             fits_p1 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_deep_eb.fits")
             with fits.open(fits_p1) as hdul:
-                self.assertGreater(float(hdul[1].header["RCOMP_RJ"]), 2.0)
+                self.assertGreater(float(hdul[1].header["RCOMP_RJ"]), 2.5)
                 self.assertEqual(hdul[1].header["DISPOS"], "rejected_eclipsing_binary")
+                self.assertEqual(hdul[1].header["SIMBAD"], "skipped")
+                self.assertEqual(hdul[1].header["VSXTYPE"], "skipped")
 
             t2, f2 = exo_worker.generate_simulated_star(3.1, 1.1, 0.015, 0.12, 0.0012)
             err2 = np.full_like(f2, 0.0012, dtype=np.float64)
             meta2 = {"ra": 11.0, "dec": 21.0, "teff": 6200.0, "rstar": 2.6, "sector": 55, "ticid": 1002}
             verdict2 = exo_worker.evaluate_transit_signal(
-                "TIC_V4_GIANT_COMP", meta2, t2, f2, err2, out_paths, scan_mode="sector"
+                "TIC_V4_GIANT_COMP", meta2, t2, f2, err2, out_paths, scan_mode="sector", offline=True
             )
             self.assertEqual(verdict2, "rejected_eclipsing_binary")
             fits_p2 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_giant_comp.fits")
@@ -650,7 +652,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                 err_clean,
                 out_paths,
                 scan_mode="sector",
-                batch_mono_records=batch_recs
+                batch_mono_records=batch_recs,
+                offline=True
             )
             self.assertEqual(v_b1, "monotransit_candidate")
 
@@ -665,7 +668,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                 err_clean,
                 out_paths,
                 scan_mode="sector",
-                batch_mono_records=batch_recs
+                batch_mono_records=batch_recs,
+                offline=True
             )
             self.assertEqual(v_b2, "rejected_instrumental")
 
@@ -690,16 +694,23 @@ class TestXWorldsPipeline(unittest.TestCase):
         f = np.concatenate([f1, f2])
         err = np.full_like(t, 0.001, dtype=np.float64)
 
+        t_seg, f_norm_seg, e_norm_seg, _, f_det_seg = transit_math.detrend_by_orbit_segments(
+            t, f, err, gap_days=0.20, kernel_size=101
+        )
+        self.assertEqual(len(t_seg), len(t))
+        self.assertLess(float(np.std(f_det_seg)), 0.003)
+        self.assertLess(float(np.median(e_norm_seg)), 0.002)
+
         with tempfile.TemporaryDirectory() as tmp_d:
             out_paths = exo_worker.build_output_paths(tmp_d)
             meta = {"ra": 20.0, "dec": 30.0, "teff": 7500.0, "rstar": 1.8, "sector": 55, "ticid": 1007}
             verdict = exo_worker.evaluate_transit_signal(
-                "TIC_V4_STEP_JUMP", meta, t, f, err, out_paths, scan_mode="sector"
+                "TIC_V4_STEP_JUMP", meta, t, f, err, out_paths, scan_mode="sector", offline=True
             )
             self.assertEqual(verdict, "no_transit")
 
         f_noise = 1.0 + rng.normal(0.0, 0.002, len(t))
-        sharp, _ = transit_math.check_box_sharpness(t, f_noise, 0.8, 0.2, 0.1)
+        sharp, _ = transit_math.calc_box_sharpness(t, f_noise, 0.8, 0.2, 0.1)
         self.assertLess(abs(sharp), 10.0)
 
     def test_v4_centroid_offset_background_eb_gate(self):
@@ -719,10 +730,9 @@ class TestXWorldsPipeline(unittest.TestCase):
         c1[in_tr] += 0.18
         c2[in_tr] -= 0.08
 
-        sig, px, is_bg = transit_math.calc_centroid_shift_sigma(t, c1, c2, in_tr)
+        sig, px = transit_math.calc_centroid_shift_sigma(c1, c2, in_tr)
         self.assertGreater(sig, 5.0)
         self.assertGreater(px, 0.05)
-        self.assertTrue(is_bg)
 
         with tempfile.TemporaryDirectory() as tmp_d:
             out_paths = exo_worker.build_output_paths(tmp_d)
@@ -737,9 +747,162 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "mom_centr2": c2
             }
             verdict = exo_worker.evaluate_transit_signal(
-                "TIC_V4_BG_EB", meta, t, f, err, out_paths, scan_mode="sector"
+                "TIC_V4_BG_EB", meta, t, f, err, out_paths, scan_mode="sector", offline=True
             )
             self.assertEqual(verdict, "rejected_background_eb")
+
+    def test_stage_d_catalog_vetting_and_queries(self):
+        """Verify Stage D SIMBAD/VSX rules, curl mocks, skip logic, and 22-column schemas."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+        import astropy.io.fits as fits
+        from astropy.table import Table
+
+        # Step 1: Validate Stage D classifier mapping rules directly
+        d1, s1, v1 = transit_math.apply_stage_d_catalog_vetting("planet_candidate", "EB*", "none")
+        self.assertEqual(d1, "rejected_known_binary")
+
+        d2, s2, v2 = transit_math.apply_stage_d_catalog_vetting("planet_candidate", "none", "BY")
+        self.assertEqual(d2, "rejected_known_variable")
+
+        d3, s3, v3 = transit_math.apply_stage_d_catalog_vetting("planet_candidate", "*", "EP")
+        self.assertEqual(d3, "planet_candidate")
+        self.assertEqual(v3, "EP (Known Exoplanet)")
+
+        # Ensure CEP (Cepheid variable) does not falsely trigger EP exoplanet exception
+        d_cep, _, v_cep = transit_math.apply_stage_d_catalog_vetting("planet_candidate", "none", "CEP")
+        self.assertEqual(d_cep, "rejected_known_variable")
+        self.assertEqual(v_cep, "CEP")
+
+        # Step 2: Test remote TAP query JSON parser and network failure handling
+        class FakeProc:
+            def __init__(self, rc, out_txt):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = ""
+
+        simbad_json = json.dumps({
+            "metadata": [{"name": "main_id"}, {"name": "otype"}, {"name": "otype_txt"}],
+            "data": [["V* Test", "EB*", "Eclipsing binary"]]
+        })
+        vsx_json = json.dumps({
+            "metadata": [{"name": "Name"}, {"name": "Type"}, {"name": "Period"}],
+            "data": [["HAT-P-1", "EP", 4.46]]
+        })
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, simbad_json)):
+            self.assertEqual(data_fetch.query_simbad_otype(120.0, -45.0), "EB*")
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, vsx_json)):
+            self.assertEqual(data_fetch.query_vsx_type(120.0, -45.0), "EP")
+        with patch.object(data_fetch.subprocess, "run", side_effect=OSError("network unreachable")):
+            self.assertEqual(data_fetch.query_simbad_otype(120.0, -45.0), "catalog_offline")
+            self.assertEqual(data_fetch.query_vsx_type(120.0, -45.0), "catalog_offline")
+
+        # Step 3: Verify full Stage D integration across candidate and non-candidate targets
+        t, f = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+        err = np.full_like(f, 0.0015, dtype=np.float64)
+        meta_cand = {"ra": 45.0, "dec": 15.0, "teff": 5600.0, "rstar": 0.95, "sector": 55, "ticid": 2001}
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+
+            with patch.object(data_fetch, "query_simbad_otype", return_value="EB*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"):
+                v_eb = exo_worker.evaluate_transit_signal(
+                    "TIC_STAGED_EB", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_eb, "rejected_known_binary")
+
+            with patch.object(data_fetch, "query_simbad_otype", return_value="none"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="BY"):
+                v_var = exo_worker.evaluate_transit_signal(
+                    "TIC_STAGED_VAR", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_var, "rejected_known_variable")
+
+            with patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="EP"):
+                v_ep = exo_worker.evaluate_transit_signal(
+                    "TIC_STAGED_EP", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_ep, "planet_candidate")
+            fits_ep = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_staged_ep.fits")
+            with fits.open(fits_ep) as h_ep:
+                self.assertEqual(h_ep[1].header["SIMBAD"], "*")
+                self.assertEqual(h_ep[1].header["VSXTYPE"], "EP (Known Exoplanet)")
+                self.assertIn("SECSNR", h_ep[1].header)
+                self.assertIn("CENTSIG", h_ep[1].header)
+
+            with patch.object(data_fetch, "query_simbad_otype", return_value="catalog_offline"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="catalog_offline"):
+                v_off = exo_worker.evaluate_transit_signal(
+                    "TIC_STAGED_OFF", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_off, "planet_candidate")
+
+            # No-transit quiet star must skip Stage D completely without network calls
+            rng = np.random.RandomState(55)
+            f_quiet = 1.0 + rng.normal(0.0, 0.001, len(t))
+            with patch.object(data_fetch, "query_simbad_otype", side_effect=AssertionError("Should skip")) as m_s, \
+                 patch.object(data_fetch, "query_vsx_type", side_effect=AssertionError("Should skip")) as m_v:
+                v_quiet = exo_worker.evaluate_transit_signal(
+                    "TIC_STAGED_QUIET", meta_cand, t, f_quiet, err, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_quiet, "no_transit")
+            self.assertFalse(m_s.called)
+            self.assertFalse(m_v.called)
+            fits_q = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_staged_quiet.fits")
+            with fits.open(fits_q) as h_q:
+                self.assertEqual(h_q[1].header["SIMBAD"], "skipped")
+                self.assertEqual(h_q[1].header["VSXTYPE"], "skipped")
+
+            # Verify ECSV reads space-containing "EP (Known Exoplanet)" and jupiterRad unit cleanly
+            tab = Table.read(out_paths["candidates_ecsv"], format="ascii.ecsv")
+            self.assertEqual(len(tab), 5)
+            self.assertEqual(str(tab["r_comp_rjup"].unit), "jupiterRad")
+            ep_idx = list(tab["target"]).index("TIC_STAGED_EP")
+            self.assertEqual(str(tab["vsx_type"][ep_idx]), "EP (Known Exoplanet)")
+
+        # Step 4: Verify 17-column legacy backfill in CSV/ECSV and daemon UI HTML
+        row_17 = [
+            "TIC_OLD17", "10.0", "20.0", "1.0", "3.5", "0.01", "0.1", "10.0",
+            "0.98", "1.5", "0.0", "5500.0", "0.9", "sector", "planet_candidate",
+            "none.png", "none.fits"
+        ]
+        backfilled = export_tools.normalize_catalog_row(row_17)
+        self.assertEqual(len(backfilled), 22)
+        self.assertEqual(backfilled[17], "0.0")
+        self.assertEqual(backfilled[20], "none")
+        self.assertEqual(backfilled[21], "none")
+
+        with tempfile.TemporaryDirectory() as tmp_ui:
+            csv_ui = os.path.join(tmp_ui, "candidates.csv")
+            ecsv_ui = os.path.join(tmp_ui, "candidates_scientific.ecsv")
+            with open(csv_ui, "w", encoding="utf-8") as fw:
+                fw.write(
+                    "target,ra,dec,t0_days,period_days,depth,duration_days,sde,"
+                    + "oe_ratio,box_sharpness,mono_snr,teff_k,rstar_rsun,"
+                    + "scan_mode,decision,image_path,fits_path\n"
+                )
+                fw.write(",".join(row_17) + "\n")
+            export_tools.export_ecsv_catalog(csv_ui, ecsv_ui)
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            exo_daemon.CANDIDATES_CSV = csv_ui
+            exo_daemon.ECSV_FILE = ecsv_ui
+            try:
+                recs = exo_daemon.parse_candidates_dicts()
+                self.assertEqual(len(recs), 1)
+                self.assertEqual(recs[0]["r_comp_rjup"], "0.0")
+                self.assertEqual(recs[0]["simbad_type"], "none")
+                self.assertEqual(recs[0]["vsx_type"], "none")
+                rep_html = exo_daemon.build_offline_report_html(relative_paths=False).decode("utf-8")
+                self.assertIn("R_comp (Rjup)", rep_html)
+                self.assertIn("SIMBAD / VSX", rep_html)
+                self.assertNotIn("fetch(", rep_html)
+            finally:
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
 
     def test_static_style_and_stdlib_isolation(self):
         """Verify strict coding rules, stdlib daemon isolation, and doc blocks."""

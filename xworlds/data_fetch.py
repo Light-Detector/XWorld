@@ -8,6 +8,7 @@
 import os
 import sys
 import io
+import json
 import math
 import subprocess
 import urllib.parse
@@ -751,3 +752,209 @@ def resolve_tic_fits_url(tic_id):
         print("MAST URL resolve skipped (offline or timeout):", err)
 
     return fits_url
+
+
+# ---------------------------------------------------------------------
+# NAME: Remote TAP JSON Fetcher via Curl
+# FORMULA: url = endpoint + "?request=doQuery&lang=ADQL&format=json&query=" + q
+# WHAT IT DOES: Fetches ADQL query JSON responses via curl with bounded timeout
+# HOW IT HELPS: Cross-matches candidates against SIMBAD and VSX with zero disk DBs
+# QUANTITIES:
+#   endpoint_url : TAP /sync HTTP endpoint URL (string)
+#   adql_query   : ADQL SQL query string (string)
+#   timeout_s    : Request timeout in seconds (integer, s)
+#   max_retries  : Maximum total curl query attempts on failure (integer)
+#   payload      : Parsed JSON response dictionary or None on network error
+# ---------------------------------------------------------------------
+def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=2):
+    # Step 1: Format ADQL query parameters cleanly
+    encoded_q = urllib.parse.quote(adql_query)
+    full_url = (
+        endpoint_url
+        + "?request=doQuery&lang=ADQL&format=json&query="
+        + encoded_q
+    )
+    timeout_str = str(int(timeout_s))
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "--connect-timeout",
+        timeout_str,
+        "--max-time",
+        timeout_str,
+        full_url
+    ]
+
+    # Step 2: Execute bounded curl call with bounded retries on network timeout
+    attempts = max(1, int(max_retries))
+    for _ in range(attempts):
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+                payload = json.loads(proc.stdout)
+                if isinstance(payload, dict) and "data" in payload:
+                    return payload
+        except Exception:
+            pass
+
+    return None
+
+
+# ---------------------------------------------------------------------
+# NAME: TAP JSON Column Index Resolver
+# FORMULA: col_idx = idx where metadata[idx]["name"].lower() == target_lower
+# WHAT IT DOES: Finds target column index inside IVOA TAP JSON metadata blocks
+# HOW IT HELPS: Reads TAP result columns safely even if column order varies
+# QUANTITIES:
+#   payload      : Parsed IVOA TAP JSON dictionary (dict)
+#   target_name  : Case-insensitive column name to locate (string)
+#   default_idx  : Fallback column index when metadata is omitted (integer)
+#   resolved_idx : Resolved integer column index (integer)
+# ---------------------------------------------------------------------
+def resolve_tap_column_index(payload, target_name, default_idx):
+    # Step 1: Search metadata descriptors case-insensitively
+    meta_list = payload.get("metadata", [])
+    target_low = str(target_name).strip().lower()
+    if isinstance(meta_list, list):
+        for idx, col_meta in enumerate(meta_list):
+            if isinstance(col_meta, dict):
+                raw_name = str(col_meta.get("name", "")).strip().lower()
+                if raw_name == target_low:
+                    return idx
+
+    return int(default_idx)
+
+
+# ---------------------------------------------------------------------
+# NAME: SIMBAD Remote TAP Cone Search
+# FORMULA: CIRCLE('ICRS', ra, dec, radius_deg) over basic table
+# WHAT IT DOES: Queries CDS SIMBAD TAP service for object type near candidate sky coord
+# HOW IT HELPS: Flags known eclipsing binaries and variables on diskless queries
+# QUANTITIES:
+#   ra         : Right ascension in degrees (float64, deg)
+#   dec        : Declination in degrees (float64, deg)
+#   radius_deg : Search cone radius in degrees (float64, deg)
+#   otype_str  : Matched SIMBAD otype, "none", or "catalog_offline" (string)
+# ---------------------------------------------------------------------
+def query_simbad_otype(ra, dec, radius_deg=0.004167):
+    # Step 1: Format ADQL query across 15-arcsecond cone around candidate
+    ra_s = format(float(ra), ".6f")
+    dec_s = format(float(dec), ".6f")
+    rad_s = format(float(radius_deg), ".6f")
+    adql = (
+        "SELECT TOP 3 main_id, otype, otype_txt FROM basic "
+        + "WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', "
+        + ra_s
+        + ", "
+        + dec_s
+        + ", "
+        + rad_s
+        + "))"
+    )
+    endpoint = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
+
+    # Step 2: Fetch remote JSON via bounded curl helper
+    payload = fetch_tap_json_via_curl(endpoint, adql, timeout_s=10, max_retries=2)
+    if payload is None:
+        return "catalog_offline"
+
+    rows = payload.get("data", [])
+    if not isinstance(rows, list) or len(rows) == 0:
+        return "none"
+
+    # Step 3: Extract best object type across returned top rows
+    otype_idx = resolve_tap_column_index(payload, "otype", 1)
+    bin_codes = {"EB*", "AL*", "BL*", "WU*", "SB*", "EL*", "ECLBIN"}
+    var_codes = {"V*", "RR*", "DS*", "BY*", "RS*", "RO*", "CE*", "MI*", "PU*", "CV*", "PULSV*", "ROTV*"}
+
+    first_val = ""
+    best_var = ""
+    for row in rows:
+        if isinstance(row, list) and len(row) > otype_idx and row[otype_idx] is not None:
+            val_str = str(row[otype_idx]).strip()
+            if len(val_str) > 0:
+                if len(first_val) == 0:
+                    first_val = val_str
+                up_val = val_str.upper()
+                if up_val in bin_codes:
+                    return val_str
+                if up_val in var_codes and len(best_var) == 0:
+                    best_var = val_str
+
+    if len(best_var) > 0:
+        return best_var
+    if len(first_val) > 0:
+        return first_val
+    return "none"
+
+
+# ---------------------------------------------------------------------
+# NAME: AAVSO VSX Remote VizieR TAP Cone Search
+# FORMULA: CIRCLE('ICRS', RAJ2000, DEJ2000, radius_deg) over "B/vsx/vsx"
+# WHAT IT DOES: Queries VizieR AAVSO VSX variable index near candidate coordinates
+# HOW IT HELPS: Identifies known eclipsing binaries, variables, and EP exoplanets
+# QUANTITIES:
+#   ra         : Right ascension in degrees (float64, deg)
+#   dec        : Declination in degrees (float64, deg)
+#   radius_deg : Search cone radius in degrees (float64, deg)
+#   vsx_str    : Matched VSX Type code, "none", or "catalog_offline" (string)
+# ---------------------------------------------------------------------
+def query_vsx_type(ra, dec, radius_deg=0.004167):
+    # Step 1: Format ADQL query across 15-arcsecond cone around candidate
+    ra_s = format(float(ra), ".6f")
+    dec_s = format(float(dec), ".6f")
+    rad_s = format(float(radius_deg), ".6f")
+    adql = (
+        'SELECT TOP 3 Name, Type, Period FROM "B/vsx/vsx" '
+        + "WHERE 1=CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', "
+        + ra_s
+        + ", "
+        + dec_s
+        + ", "
+        + rad_s
+        + "))"
+    )
+    endpoint = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
+
+    # Step 2: Fetch remote JSON via bounded curl helper
+    payload = fetch_tap_json_via_curl(endpoint, adql, timeout_s=10, max_retries=2)
+    if payload is None:
+        return "catalog_offline"
+
+    rows = payload.get("data", [])
+    if not isinstance(rows, list) or len(rows) == 0:
+        return "none"
+
+    # Step 3: Extract variability Type prioritizing binaries, EP, and variables
+    type_idx = resolve_tap_column_index(payload, "type", 1)
+    bin_codes = {"EA", "EB", "EW", "EC", "ED", "ESD", "E"}
+    var_codes = {"BY", "RS", "ROT", "ELL", "DSCT", "GDOR", "RR", "RRAB", "RRC", "CEP", "SR", "M", "CV", "VAR"}
+
+    first_val = ""
+    best_ep = ""
+    best_var = ""
+    for row in rows:
+        if isinstance(row, list) and len(row) > type_idx and row[type_idx] is not None:
+            val_str = str(row[type_idx]).strip()
+            if len(val_str) > 0:
+                if len(first_val) == 0:
+                    first_val = val_str
+                cleaned = val_str.replace("/", " ").replace("+", " ").replace("|", " ").replace(",", " ").replace(";", " ")
+                tokens = cleaned.split()
+                for raw_tok in tokens:
+                    up_tok = raw_tok.strip().upper()
+                    if up_tok in bin_codes:
+                        return val_str
+                    if up_tok == "EP" and len(best_ep) == 0:
+                        best_ep = val_str
+                    if up_tok in var_codes and len(best_var) == 0:
+                        best_var = val_str
+
+    if len(best_ep) > 0:
+        return best_ep
+    if len(best_var) > 0:
+        return best_var
+    if len(first_val) > 0:
+        return first_val
+    return "none"

@@ -127,7 +127,7 @@ def stop_previous_daemon_instances():
 # ---------------------------------------------------------------------
 # NAME: Candidate CSV Standard Parser
 # FORMULA: records = parse(candidates.csv)
-# WHAT IT DOES: Parses candidates.csv into normalized 17-field dictionaries
+# WHAT IT DOES: Parses candidates.csv into normalized 22-field dictionaries
 # HOW IT HELPS: Unifies JSON API, offline HTML report, and ZIP index generation
 # QUANTITIES:
 #   records : List of normalized candidate dictionaries (list)
@@ -151,9 +151,24 @@ def parse_candidates_dicts():
         if len(row) == 0:
             continue
 
-        # Step 2: Normalize 17-column, 11-column, and 9-column rows uniformly
+        # Step 2: Normalize 22-column, 17-column, 11-column, and 9-column rows uniformly
         n_cols = len(row)
-        if n_cols >= 17:
+        if n_cols >= 22:
+            rcomp_s = row[17].strip()
+            if len(rcomp_s) == 0:
+                rcomp_s = "0.0"
+            secsnr_s = row[18].strip()
+            if len(secsnr_s) == 0:
+                secsnr_s = "0.0"
+            centsig_s = row[19].strip()
+            if len(centsig_s) == 0:
+                centsig_s = "0.0"
+            simbad_s = row[20].strip()
+            if len(simbad_s) == 0:
+                simbad_s = "none"
+            vsx_s = row[21].strip()
+            if len(vsx_s) == 0:
+                vsx_s = "none"
             rec = {
                 "target": row[0],
                 "ra": row[1],
@@ -171,7 +186,37 @@ def parse_candidates_dicts():
                 "scan_mode": row[13],
                 "decision": row[14],
                 "image_path": row[15],
-                "fits_path": row[16]
+                "fits_path": row[16],
+                "r_comp_rjup": rcomp_s,
+                "secondary_snr": secsnr_s,
+                "centroid_sigma": centsig_s,
+                "simbad_type": simbad_s,
+                "vsx_type": vsx_s
+            }
+        elif n_cols >= 17:
+            rec = {
+                "target": row[0],
+                "ra": row[1],
+                "dec": row[2],
+                "t0_days": row[3],
+                "period_days": row[4],
+                "depth": row[5],
+                "duration_days": row[6],
+                "sde": row[7],
+                "oe_ratio": row[8],
+                "box_sharpness": row[9],
+                "mono_snr": row[10],
+                "teff_k": row[11],
+                "rstar_rsun": row[12],
+                "scan_mode": row[13],
+                "decision": row[14],
+                "image_path": row[15],
+                "fits_path": row[16],
+                "r_comp_rjup": "0.0",
+                "secondary_snr": "0.0",
+                "centroid_sigma": "0.0",
+                "simbad_type": "none",
+                "vsx_type": "none"
             }
         elif n_cols == 11:
             mode_val = "transit"
@@ -199,7 +244,12 @@ def parse_candidates_dicts():
                 "scan_mode": mode_val,
                 "decision": row[8],
                 "image_path": row[9],
-                "fits_path": row[10]
+                "fits_path": row[10],
+                "r_comp_rjup": "0.0",
+                "secondary_snr": "0.0",
+                "centroid_sigma": "0.0",
+                "simbad_type": "none",
+                "vsx_type": "none"
             }
         elif n_cols == 9:
             rec = {
@@ -219,7 +269,12 @@ def parse_candidates_dicts():
                 "scan_mode": "legacy",
                 "decision": row[6],
                 "image_path": row[7],
-                "fits_path": row[8]
+                "fits_path": row[8],
+                "r_comp_rjup": "0.0",
+                "secondary_snr": "0.0",
+                "centroid_sigma": "0.0",
+                "simbad_type": "none",
+                "vsx_type": "none"
             }
         else:
             continue
@@ -422,6 +477,23 @@ def build_offline_report_html(relative_paths=False):
             if len(fits_name) > 0:
                 fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
 
+        if is_micro:
+            extra_metrics_html = ""
+        else:
+            rcomp_esc = html.escape(rec.get("r_comp_rjup", "0.0"))
+            simbad_esc = html.escape(rec.get("simbad_type", "none"))
+            vsx_esc = html.escape(rec.get("vsx_type", "none"))
+            extra_metrics_html = (
+                "<div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>"
+                + rcomp_esc
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>"
+                + simbad_esc
+                + " / "
+                + vsx_esc
+                + "</span></div>"
+            )
+
         card_block = (
             "<div class='" + card_cls + "'>"
             + "<div class='card-header'>"
@@ -435,6 +507,7 @@ def build_offline_report_html(relative_paths=False):
             + "<div class='metric-item'><span class='metric-label'>" + lbl_dur + "</span><span class='metric-val'>" + dur_text + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>" + lbl_sig + "</span><span class='metric-val'>" + sig_val + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + html.escape(rec["oe_ratio"]) + " | " + html.escape(rec["box_sharpness"]) + "</span></div>"
+            + extra_metrics_html
             + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(rec["ra"]) + ", " + html.escape(rec["dec"]) + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + html.escape(rec["teff_k"]) + "</span></div>"
             + "</div>"
@@ -474,7 +547,7 @@ def build_offline_report_html(relative_paths=False):
     .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-size: 12px; margin-bottom: 10px; }
     .metric-item { background: #0d1117; border: 1px solid #21262d; border-radius: 4px; padding: 5px 7px; }
     .metric-label { color: #8b949e; font-size: 10px; display: block; }
-    .metric-val { color: #f0f6fc; font-weight: 600; }
+    .metric-val { color: #f0f6fc; font-weight: 600; word-break: break-word; }
     .plot-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid #30363d; display: block; margin-bottom: 8px; }
     .file-link { color: #58a6ff; font-size: 12px; font-weight: 600; text-decoration: none; }
   </style>
@@ -766,7 +839,8 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 header_line = (
                     "target,ra,dec,t0_days,period_days,depth,duration_days,sde,"
                     + "oe_ratio,box_sharpness,mono_snr,teff_k,rstar_rsun,"
-                    + "scan_mode,decision,image_path,fits_path\n"
+                    + "scan_mode,decision,image_path,fits_path,"
+                    + "r_comp_rjup,secondary_snr,centroid_sigma,simbad_type,vsx_type\n"
                 )
                 f_c = open(CANDIDATES_CSV, "w", encoding="utf-8")
                 f_c.write(header_line)
