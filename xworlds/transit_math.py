@@ -44,6 +44,54 @@ def normalize_flux(f):
 
 
 # ---------------------------------------------------------------------
+# NAME: Running Median Trend Extractor
+# FORMULA: trend_f[i] = median(norm_f[t_low <= t <= t_high])
+# WHAT IT DOES: Calculates a sliding median trend curve across the time series
+# HOW IT HELPS: Exposes baseline stellar variability for detrending and plotting
+# QUANTITIES:
+#   t           : Time array in days (NumPy 1D array of float64, days)
+#   norm_f      : Normalized flux array (NumPy 1D array of float64)
+#   window_days : Duration of the sliding median window in days (float64, days)
+#   trend_f     : Smoothed trend array (NumPy 1D array of float64)
+# ---------------------------------------------------------------------
+def compute_median_trend(t, norm_f, window_days):
+    # Step 1: Initialize output trend array
+    n = len(t)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+
+    trend_f = np.ones(n, dtype=np.float64)
+    half_w = (window_days / 2.0)
+
+    # Step 2: Check whether timestamps are monotonically sorted for fast search
+    is_sorted = True
+    if n > 1 and np.any(np.diff(t) < 0.0):
+        is_sorted = False
+
+    if is_sorted:
+        low_indices = np.searchsorted(t, (t - half_w), side="left")
+        high_indices = np.searchsorted(t, (t + half_w), side="right")
+        for i in range(n):
+            idx_a = int(low_indices[i])
+            idx_b = int(high_indices[i])
+            if idx_b > idx_a:
+                trend_f[i] = float(np.median(norm_f[idx_a:idx_b]))
+            else:
+                trend_f[i] = norm_f[i]
+    else:
+        for i in range(n):
+            t_cur = t[i]
+            mask = (t >= (t_cur - half_w)) & (t <= (t_cur + half_w))
+            window_points = norm_f[mask]
+            if len(window_points) > 0:
+                trend_f[i] = float(np.median(window_points))
+            else:
+                trend_f[i] = norm_f[i]
+
+    return trend_f
+
+
+# ---------------------------------------------------------------------
 # NAME: Running Median Detrending
 # FORMULA: detrended_f = (norm_f - trend_f) + 1.0
 # WHAT IT DOES: Calculates a sliding median trend and subtracts it from flux
@@ -56,58 +104,47 @@ def normalize_flux(f):
 #   detrended_f : Residual detrended flux array (NumPy 1D array of float64)
 # ---------------------------------------------------------------------
 def median_filter_detrend(t, norm_f, window_days):
-    # Step 1: Initialize output trend array
+    # Step 1: Extract smoothed baseline trend curve
     n = len(t)
-    trend_f = np.ones(n, dtype=np.float64)
-    half_w = (window_days / 2.0)
+    if n == 0:
+        return np.array([], dtype=np.float64)
 
-    # Step 2: Slide window across each timestamp
-    for i in range(n):
-        t_cur = t[i]
-        t_low = (t_cur - half_w)
-        t_high = (t_cur + half_w)
+    trend_f = compute_median_trend(t, norm_f, window_days)
 
-        # Step 3: Find points inside the local time window
-        mask = (t >= t_low) & (t <= t_high)
-        window_points = norm_f[mask]
-
-        if len(window_points) > 0:
-            local_med = float(np.median(window_points))
-            trend_f[i] = local_med
-        else:
-            trend_f[i] = norm_f[i]
-
-    # Step 4: Subtract trend and restore baseline to 1.0
+    # Step 2: Subtract trend and restore baseline to 1.0
     detrended_f = (norm_f - trend_f) + 1.0
     return detrended_f
 
 
 # ---------------------------------------------------------------------
-# NAME: Box Least Squares (BLS) Search
-# FORMULA: sde = (best_power - mean_power) / std_power
-# WHAT IT DOES: Searches grid of orbital periods to find periodic transit dips
-# HOW IT HELPS: Detects planetary transit periods, epochs, and signal strength
+# NAME: Box Least Squares (BLS) Full Spectrum Search
+# FORMULA: sde_curve = (powers - mean_power) / std_power
+# WHAT IT DOES: Evaluates BLS periodogram spectrum and identifies best transit parameters
+# HOW IT HELPS: Supplies full SDE curve for 3-panel plots and best period metrics
 # QUANTITIES:
 #   t          : Time array (NumPy 1D array of float64, days)
 #   f          : Detrended flux array (NumPy 1D array of float64)
 #   p_min      : Minimum trial period (float64, days)
 #   p_max      : Maximum trial period (float64, days)
+#   periods    : Trial period grid array (NumPy 1D array of float64, days)
+#   sde_curve  : Normalized SDE periodogram curve (NumPy 1D array of float64)
 #   best_p     : Best detected orbital period (float64, days)
 #   best_t0    : Best detected epoch time (float64, days)
 #   best_depth : Best detected transit depth (float64)
 #   best_dur   : Best detected transit duration (float64, days)
-#   best_sde   : Signal Detection Efficiency score (float64)
+#   best_sde   : Peak Signal Detection Efficiency score (float64)
 # ---------------------------------------------------------------------
-def box_least_squares_search(t, f, p_min, p_max):
+def box_least_squares_spectrum(t, f, p_min, p_max):
     # Step 1: Check minimum points required
     n = len(t)
+    empty_grid = np.array([], dtype=np.float64)
     if n < config.MIN_POINTS_REQUIRED:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
+        return empty_grid, empty_grid, 0.0, 0.0, 0.0, 0.0, 0.0
 
     # Step 2: Establish period grid
     baseline = float(t[-1] - t[0])
     if baseline <= 0.0:
-        return 0.0, 0.0, 0.0, 0.0, 0.0
+        return empty_grid, empty_grid, 0.0, 0.0, 0.0, 0.0, 0.0
 
     if p_max > (baseline / 2.0):
         p_max_eff = (baseline / 2.0)
@@ -117,10 +154,11 @@ def box_least_squares_search(t, f, p_min, p_max):
     if p_max_eff <= p_min:
         p_max_eff = (p_min + 1.0)
 
-    # 100 trial periods distributed linearly in frequency
+    # 120 trial periods distributed linearly in frequency
     f_min = (1.0 / p_max_eff)
     f_max = (1.0 / p_min)
     freqs = np.linspace(f_min, f_max, 120)
+    periods = (1.0 / freqs)
     powers = np.zeros(len(freqs), dtype=np.float64)
 
     best_p = p_min
@@ -141,10 +179,7 @@ def box_least_squares_search(t, f, p_min, p_max):
         if cur_dur > config.DURATION_MAX:
             cur_dur = config.DURATION_MAX
 
-        # Compute phase: (t % cur_p) / cur_p
         phase = np.mod(t - t[0], cur_p) / cur_p
-
-        # Test 10 phase bins for transit center
         phase_bins = np.linspace(0.05, 0.95, 10)
         dur_phase = (cur_dur / cur_p)
 
@@ -175,14 +210,48 @@ def box_least_squares_search(t, f, p_min, p_max):
                             best_depth = float(depth)
                             best_dur = float(cur_dur)
 
-    # Step 4: Compute Signal Detection Efficiency (SDE)
+    # Step 4: Normalize spectrum to SDE units
     mean_p = float(np.mean(powers))
     std_p = float(np.std(powers))
     if std_p > config.TOLERANCE_ZERO:
+        sde_curve = ((powers - mean_p) / std_p)
         best_sde = ((max_power - mean_p) / std_p)
     else:
+        sde_curve = np.zeros_like(powers)
         best_sde = 0.0
 
+    # Sort period axis ascending for clean plotting
+    sort_idx = np.argsort(periods)
+    periods_sorted = periods[sort_idx]
+    sde_sorted = sde_curve[sort_idx]
+
+    return periods_sorted, sde_sorted, best_p, best_t0, best_depth, best_dur, best_sde
+
+
+# ---------------------------------------------------------------------
+# NAME: Box Least Squares (BLS) Search
+# FORMULA: sde = (best_power - mean_power) / std_power
+# WHAT IT DOES: Searches grid of orbital periods to find periodic transit dips
+# HOW IT HELPS: Detects planetary transit periods, epochs, and signal strength
+# QUANTITIES:
+#   t          : Time array (NumPy 1D array of float64, days)
+#   f          : Detrended flux array (NumPy 1D array of float64)
+#   p_min      : Minimum trial period (float64, days)
+#   p_max      : Maximum trial period (float64, days)
+#   best_p     : Best detected orbital period (float64, days)
+#   best_t0    : Best detected epoch time (float64, days)
+#   best_depth : Best detected transit depth (float64)
+#   best_dur   : Best detected transit duration (float64, days)
+#   best_sde   : Signal Detection Efficiency score (float64)
+# ---------------------------------------------------------------------
+def box_least_squares_search(t, f, p_min, p_max):
+    # Step 1: Delegate search to shared spectrum builder
+    res = box_least_squares_spectrum(t, f, p_min, p_max)
+    best_p = res[2]
+    best_t0 = res[3]
+    best_depth = res[4]
+    best_dur = res[5]
+    best_sde = res[6]
     return best_p, best_t0, best_depth, best_dur, best_sde
 
 

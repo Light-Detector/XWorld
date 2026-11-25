@@ -159,6 +159,63 @@ class TestXWorldsPipeline(unittest.TestCase):
         )
         self.assertAlmostEqual(best_p, 8.45, delta=0.25)
 
+    def test_fetch_toi_target_catalog(self):
+        """Verify fetching single-planet TOI targets with orbital parameters."""
+        targets = data_fetch.fetch_toi_target_catalog(limit=5)
+        self.assertIsInstance(targets, list)
+        self.assertGreater(len(targets), 0)
+        first = targets[0]
+        self.assertIn("tic_id", first)
+        self.assertIn("period", first)
+        self.assertIn("epoch", first)
+        self.assertIn("duration", first)
+        self.assertGreater(first["period"], 0.0)
+
+    def test_fetch_sector_manifest_slice(self):
+        """Verify slicing sector manifest returns valid target URLs."""
+        items = data_fetch.fetch_sector_manifest_slice(sector=55, offset=0, count=3)
+        self.assertIsInstance(items, list)
+        self.assertGreater(len(items), 0)
+        first = items[0]
+        self.assertIn("tic_id", first)
+        self.assertIn("url", first)
+
+    def test_three_panel_diagnostic_plot(self):
+        """Verify 3-panel transit diagnostic PNG generation."""
+        t = np.linspace(0.0, 20.0, 400)
+        f = np.ones_like(t)
+        trend_f = np.ones_like(t)
+        periods = np.linspace(1.0, 10.0, 50)
+        sdes = np.ones_like(periods) * 1.5
+        sdes[15] = 10.5
+        best_p = float(periods[15])
+        folded_t = ((np.mod(t - 1.0 + 0.5 * best_p, best_p) / best_p) - 0.5) * best_p * 24.0
+        folded_f = np.copy(f)
+        out_png = os.path.join(config.EXPORTS_DIR, "test_three_panel_tmp.png")
+        try:
+            res_path = export_tools.save_three_panel_diagnostic_plot(
+                t,
+                f,
+                trend_f,
+                periods,
+                sdes,
+                best_p,
+                folded_t,
+                folded_f,
+                1.0,
+                0.01,
+                10.5,
+                "TIC_TEST_3P",
+                "planet_candidate",
+                out_png
+            )
+            self.assertEqual(res_path, out_png)
+            self.assertTrue(os.path.exists(out_png))
+            self.assertGreater(os.path.getsize(out_png), 1000)
+        finally:
+            if os.path.exists(out_png):
+                os.unlink(out_png)
+
     def test_daemon_helpers(self):
         """Verify token generation and dynamic zip bundle creation."""
         token = exo_daemon.get_or_create_token()

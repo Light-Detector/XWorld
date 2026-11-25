@@ -8,9 +8,9 @@
 import os
 import sys
 import io
+import math
 import subprocess
 import urllib.parse
-import urllib.request
 import astropy.io.fits as fits
 import numpy as np
 
@@ -42,12 +42,15 @@ def slice_manifest_range(url, start_byte, end_byte):
     # Step 2: Format the range argument string for curl
     range_str = str(start_byte) + "-" + str(end_byte)
 
-    # Step 3: Run curl with timeout and range arguments
+    # Step 3: Run curl with timeout, redirect follow, and range arguments
     cmd = [
         "curl",
         "-s",
+        "-L",
         "--connect-timeout",
         "10",
+        "--max-time",
+        "20",
         "-r",
         range_str,
         url
@@ -63,74 +66,62 @@ def slice_manifest_range(url, start_byte, end_byte):
 
 
 # ---------------------------------------------------------------------
+# NAME: NASA Exoplanet Archive Query Helper
+# FORMULA: row_count = len(result_table)
+# WHAT IT DOES: Queries NASA Exoplanet Archive tables via astroquery API
+# HOW IT HELPS: Centralizes archive access and avoids duplicate query logic
+# QUANTITIES:
+#   table_name : Archive table identifier such as "ps" or "toi" (string)
+#   select_str : Comma-separated SQL column list (string)
+#   where_str  : ADQL filter condition (string)
+#   result_tab : Astropy Table returned by archive or None
+# ---------------------------------------------------------------------
+def query_exoplanet_archive(table_name, select_str, where_str):
+    # Step 1: Import astroquery archive client lazily for worker startup speed
+    try:
+        from astroquery.ipac.nexsci.nasa_exoplanet_archive import NasaExoplanetArchive
+        NasaExoplanetArchive.TIMEOUT = 10
+        result_tab = NasaExoplanetArchive.query_criteria(
+            table=table_name,
+            select=select_str,
+            where=where_str
+        )
+        return result_tab
+    except Exception as err:
+        print("NASA Archive query skipped (offline or timeout):", err)
+        return None
+
+
+# ---------------------------------------------------------------------
 # NAME: NASA Exoplanet Archive TAP Novelty Check
 # FORMULA: is_novel = (match_count == 0)
-# WHAT IT DOES: Queries the NASA TAP service to check if the star has known planets
+# WHAT IT DOES: Queries the NASA Archive to check if the star has known planets
 # HOW IT HELPS: Skips already discovered planetary systems to prioritize new discoveries
 # QUANTITIES:
 #   tic_id      : Target TESS Input Catalog identifier (string)
-#   query       : ADQL SQL query string (string)
-#   match_count : Number of confirmed records returned (integer)
+#   match_count : Number of confirmed or TOI records returned (integer)
 #   is_novel    : True if star is not yet in the confirmed catalog (boolean)
 # ---------------------------------------------------------------------
 def check_nasa_tap_novelty(tic_id):
     # Step 1: Clean and format the target identifier
     clean_id = str(tic_id).strip().replace("TIC", "").replace("_", "")
-
-    # Step 2: Create secure SSL context with certifi CA bundle if available
-    ssl_context = None
-    try:
-        import ssl
-        import certifi
-        ssl_context = ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        ssl_context = None
-
-    # Step 3: Initialize default count
     match_count = 0
 
-    # Step 4: Construct ADQL query checking planetary systems table
-    query_ps = "select count(pl_name) as cnt from ps where tic_id = 'TIC " + clean_id + "'"
-    encoded_query = urllib.parse.quote(query_ps)
-    full_url = config.NASA_TAP_URL + "?query=" + encoded_query + "&format=json"
+    # Step 2: Check confirmed planetary systems table
+    if clean_id.isdigit():
+        where_ps = "tic_id = 'TIC " + clean_id + "'"
+        tab_ps = query_exoplanet_archive("ps", "pl_name", where_ps)
+        if tab_ps is not None:
+            match_count = (match_count + len(tab_ps))
 
-    # Step 5: Execute HTTP request with short mobile timeout
-    req = urllib.request.Request(full_url, headers={"User-Agent": "ExoHunter/2.0"})
-    try:
-        if ssl_context is not None:
-            resp = urllib.request.urlopen(req, timeout=5, context=ssl_context)
-        else:
-            resp = urllib.request.urlopen(req, timeout=5)
-        raw_body = resp.read().decode("utf-8")
-        if '"cnt":' in raw_body:
-            parts = raw_body.split('"cnt":')
-            val_str = parts[1].split("}")[0].strip()
-            match_count = match_count + int(val_str)
-        resp.close()
-    except Exception as err:
-        print("TAP ps query skipped (offline or timeout):", err)
-
-    # Step 6: If clean numeric ID, also query TESS Objects of Interest table
+    # Step 3: Check TESS Objects of Interest table if still novel
     if match_count == 0 and clean_id.isdigit():
-        query_toi = "select count(tid) as cnt from toi where tid = " + clean_id
-        encoded_toi = urllib.parse.quote(query_toi)
-        full_url_toi = config.NASA_TAP_URL + "?query=" + encoded_toi + "&format=json"
-        req_toi = urllib.request.Request(full_url_toi, headers={"User-Agent": "ExoHunter/2.0"})
-        try:
-            if ssl_context is not None:
-                resp_toi = urllib.request.urlopen(req_toi, timeout=5, context=ssl_context)
-            else:
-                resp_toi = urllib.request.urlopen(req_toi, timeout=5)
-            raw_body_toi = resp_toi.read().decode("utf-8")
-            if '"cnt":' in raw_body_toi:
-                parts_toi = raw_body_toi.split('"cnt":')
-                val_str_toi = parts_toi[1].split("}")[0].strip()
-                match_count = match_count + int(val_str_toi)
-            resp_toi.close()
-        except Exception as err_toi:
-            print("TAP toi query skipped (offline or timeout):", err_toi)
+        where_toi = "tid = " + clean_id
+        tab_toi = query_exoplanet_archive("toi", "tid", where_toi)
+        if tab_toi is not None:
+            match_count = (match_count + len(tab_toi))
 
-    # Step 7: Check if any confirmed planets or TOIs exist
+    # Step 4: Determine novelty flag
     if match_count > 0:
         is_novel = False
     else:
@@ -157,8 +148,17 @@ def fetch_fits_to_ram(url_or_path):
         raw_bytes = f.read()
         f.close()
     elif url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-        # Step 2: Download remote FITS file via curl
-        cmd = ["curl", "-s", "--connect-timeout", "10", url_or_path]
+        # Step 2: Download remote FITS file via curl with redirect support
+        cmd = [
+            "curl",
+            "-s",
+            "-L",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            url_or_path
+        ]
         try:
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
             raw_bytes = proc.stdout
@@ -168,9 +168,9 @@ def fetch_fits_to_ram(url_or_path):
     else:
         raw_bytes = b""
 
-    # Step 3: Wrap bytes into io.BytesIO
+    # Step 3: Verify FITS header signature and wrap bytes into io.BytesIO
     buf_size = len(raw_bytes)
-    if buf_size > 0:
+    if buf_size > 0 and raw_bytes.startswith(b"SIMPLE"):
         stream = io.BytesIO(raw_bytes)
     else:
         stream = None
@@ -237,3 +237,286 @@ def read_fits_light_curve(stream):
     err = err[valid_mask]
 
     return t, f, err
+
+
+# ---------------------------------------------------------------------
+# NAME: Table Numeric Value Unpacker
+# FORMULA: val = float(raw_cell) if valid else default_val
+# WHAT IT DOES: Converts Astropy table cells to finite floats safely
+# HOW IT HELPS: Prevents masked or NaN values from crashing archive parsing
+# QUANTITIES:
+#   raw_cell    : Value extracted from an Astropy table row
+#   default_val : Fallback float value when cell is masked or NaN (float64)
+#   clean_val   : Validated finite floating-point number (float64)
+# ---------------------------------------------------------------------
+def safe_float_cell(raw_cell, default_val):
+    # Step 1: Reject None and masked Astropy values
+    if raw_cell is None or np.ma.is_masked(raw_cell):
+        return default_val
+
+    # Step 2: Convert to float and check finiteness
+    try:
+        clean_val = float(raw_cell)
+        if not math.isfinite(clean_val):
+            return default_val
+        return clean_val
+    except Exception:
+        return default_val
+
+
+# ---------------------------------------------------------------------
+# NAME: NASA TOI Single-Planet Catalog Query
+# FORMULA: epoch_btjd = bjd_epoch - 2457000.0; dur_days = dur_hours / 24.0
+# WHAT IT DOES: Fetches TESS Objects of Interest with primary orbit parameters
+# HOW IT HELPS: Supplies real host stars and transit windows for sibling hunting
+# QUANTITIES:
+#   limit       : Maximum number of TOI rows to return (integer)
+#   targets     : List of TOI dictionaries with period, epoch, duration (list)
+# ---------------------------------------------------------------------
+def fetch_toi_target_catalog(limit=20):
+    # Step 1: Validate target limit count
+    safe_limit = int(limit)
+    if safe_limit <= 0:
+        safe_limit = 1
+
+    # Step 2: Query NASA Exoplanet Archive TOI table via astroquery
+    select_limit = (safe_limit * 2)
+    select_cols = (
+        "top "
+        + str(select_limit)
+        + " tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,ra,dec,tfopwg_disp"
+    )
+    where_clause = "tfopwg_disp='PC'"
+    tab = query_exoplanet_archive("toi", select_cols, where_clause)
+    targets = []
+
+    # Step 3: Parse Astropy Table rows into standardized dictionaries
+    if tab is not None and len(tab) > 0:
+        for row in tab:
+            tid_raw = row["tid"]
+            if tid_raw is None or np.ma.is_masked(tid_raw):
+                continue
+
+            period_val = safe_float_cell(row["pl_orbper"], -1.0)
+            mid_val = safe_float_cell(row["pl_tranmid"], -1.0)
+            durh_val = safe_float_cell(row["pl_trandurh"], -1.0)
+            if period_val <= config.TOLERANCE_ZERO or durh_val <= config.TOLERANCE_ZERO or mid_val < 0.0:
+                continue
+
+            # Convert BJD epoch to TESS BTJD when full BJD is returned
+            if mid_val > 2400000.0:
+                epoch_btjd = (mid_val - 2457000.0)
+            else:
+                epoch_btjd = mid_val
+
+            # Convert duration in hours to days and depth in ppm to fraction
+            dur_days = (durh_val / 24.0)
+            dep_ppm = safe_float_cell(row["pl_trandep"], 1000.0)
+            dep_frac = (dep_ppm / 1000000.0)
+            ra_deg = safe_float_cell(row["ra"], 0.0)
+            dec_deg = safe_float_cell(row["dec"], 0.0)
+
+            entry = {
+                "tic_id": "TIC_" + str(int(tid_raw)),
+                "tid": int(tid_raw),
+                "toi": str(row["toi"]),
+                "period": period_val,
+                "epoch": epoch_btjd,
+                "duration": dur_days,
+                "depth": dep_frac,
+                "ra": ra_deg,
+                "dec": dec_deg,
+                "disposition": str(row["tfopwg_disp"]),
+                "source": "nasa_archive"
+            }
+            targets.append(entry)
+
+    # Step 4: Use vetted fallback catalog when offline or empty
+    if len(targets) == 0:
+        fallback_catalog = [
+            {
+                "tic_id": "TIC_260128333",
+                "tid": 260128333,
+                "toi": "1233.01",
+                "period": 14.1755,
+                "epoch": 1574.273,
+                "duration": 0.145,
+                "depth": 0.0012,
+                "ra": 186.574,
+                "dec": -51.363,
+                "disposition": "CP",
+                "source": "offline_fallback"
+            },
+            {
+                "tic_id": "TIC_307210830",
+                "tid": 307210830,
+                "toi": "175.01",
+                "period": 3.6906,
+                "epoch": 1326.271,
+                "duration": 0.052,
+                "depth": 0.0016,
+                "ra": 124.532,
+                "dec": -68.313,
+                "disposition": "CP",
+                "source": "offline_fallback"
+            },
+            {
+                "tic_id": "TIC_259377017",
+                "tid": 259377017,
+                "toi": "270.01",
+                "period": 5.6601,
+                "epoch": 1358.955,
+                "duration": 0.089,
+                "depth": 0.0029,
+                "ra": 68.416,
+                "dec": -51.956,
+                "disposition": "CP",
+                "source": "offline_fallback"
+            }
+        ]
+        targets = fallback_catalog[:safe_limit]
+
+    return targets[:safe_limit]
+
+
+# ---------------------------------------------------------------------
+# NAME: MAST Sector Manifest Byte-Range Slicer
+# FORMULA: start_byte = max(0, (offset * 180) - 512)
+# WHAT IT DOES: Fetches a bounded slice of a TESS sector curl manifest
+# HOW IT HELPS: Selects unvetted star FITS URLs without downloading whole manifests
+# QUANTITIES:
+#   sector : TESS sector integer number (integer)
+#   offset : Target row offset inside sector manifest (integer)
+#   count  : Number of target entries to extract (integer)
+#   items  : List of dictionaries containing tic_id and MAST URL (list)
+# ---------------------------------------------------------------------
+def fetch_sector_manifest_slice(sector, offset=0, count=15):
+    # Step 1: Compute byte-range bounds to cover requested lines
+    safe_sector = int(sector)
+    safe_offset = max(0, int(offset))
+    safe_count = max(1, int(count))
+
+    sector_padded = str(safe_sector)
+    manifest_url = (
+        "https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_"
+        + sector_padded
+        + "_lc.sh"
+    )
+
+    if safe_offset < 250:
+        start_byte = 0
+        span_bytes = 63000
+        slice_start_index = safe_offset
+        skip_first_partial = False
+    else:
+        approx_bytes = (safe_offset * 185)
+        start_byte = max(0, approx_bytes - 512)
+        span_bytes = max(16384, (safe_count * 350))
+        slice_start_index = 0
+        skip_first_partial = True
+
+    end_byte = (start_byte + span_bytes)
+
+    # Step 2: Retrieve byte slice using curl range request
+    raw_slice = slice_manifest_range(manifest_url, start_byte, end_byte)
+    items = []
+
+    if len(raw_slice) > 0:
+        lines = raw_slice.splitlines()
+        if skip_first_partial and len(lines) > 1:
+            lines = lines[1:]
+
+        parsed_rows = []
+        for line in lines:
+            if "_lc.fits" in line and "https://" in line:
+                tokens = line.split()
+                fits_url = ""
+                filename = ""
+                for tok in tokens:
+                    if tok.startswith("https://"):
+                        fits_url = tok
+                    elif tok.endswith("_lc.fits"):
+                        filename = tok
+
+                if len(fits_url) > 0:
+                    tic_id = "TIC_UNKNOWN"
+                    if len(filename) > 0:
+                        parts = filename.split("-")
+                        if len(parts) >= 3:
+                            raw_tid = parts[2].lstrip("0")
+                            if len(raw_tid) == 0:
+                                raw_tid = "0"
+                            tic_id = "TIC_" + raw_tid
+                    parsed_rows.append(
+                        {
+                            "tic_id": tic_id,
+                            "filename": filename,
+                            "url": fits_url,
+                            "sector": safe_sector,
+                            "source": "mast_manifest"
+                        }
+                    )
+
+        end_idx = (slice_start_index + safe_count)
+        items = parsed_rows[slice_start_index:end_idx]
+
+    # Step 3: Return safe fallback item when offline or unreachable
+    if len(items) == 0:
+        sec_str = str(safe_sector).zfill(4)
+        fallback_items = [
+            {
+                "tic_id": "TIC_16654317",
+                "filename": "tess2022217014003-s" + sec_str + "-0000000016654317-0242-s_lc.fits",
+                "url": "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:TESS/product/tess2022217014003-s"
+                + sec_str
+                + "-0000000016654317-0242-s_lc.fits",
+                "sector": safe_sector,
+                "source": "offline_fallback"
+            }
+        ]
+        items = fallback_items[:safe_count]
+
+    return items
+
+
+# ---------------------------------------------------------------------
+# NAME: MAST Single-Star FITS URL Resolver
+# FORMULA: uri = product["dataURI"]
+# WHAT IT DOES: Finds one public TESS 1D light curve FITS URL for a TIC ID
+# HOW IT HELPS: Enables targeted in-memory streaming of known TOIs for sibling search
+# QUANTITIES:
+#   tic_id   : Target TIC identifier string (string)
+#   fits_url : Direct HTTPS download link for light curve FITS or empty string
+# ---------------------------------------------------------------------
+def resolve_tic_fits_url(tic_id):
+    # Step 1: Extract numeric TIC identifier
+    clean_id = str(tic_id).strip().replace("TIC", "").replace("_", "")
+    if not clean_id.isdigit():
+        return ""
+
+    # Step 2: Query MAST observations with bounded timeout
+    fits_url = ""
+    try:
+        from astroquery.mast import Observations
+        Observations.TIMEOUT = 10
+        obs = Observations.query_criteria(
+            obs_collection="TESS",
+            target_name=clean_id,
+            dataproduct_type="timeseries"
+        )
+        if len(obs) > 0:
+            products = Observations.get_product_list(obs[:3])
+            for row in products:
+                fname = str(row["productFilename"])
+                rights = str(row["dataRights"])
+                if fname.endswith("_lc.fits") and rights == "PUBLIC":
+                    data_uri = str(row["dataURI"])
+                    fits_url = (
+                        "https://mast.stsci.edu/api/v0.1/Download/file?uri="
+                        + urllib.parse.quote(data_uri)
+                    )
+                    break
+    except Exception as err:
+        print("MAST URL resolve skipped (offline or timeout):", err)
+
+    return fits_url
