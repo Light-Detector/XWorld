@@ -347,32 +347,44 @@ def check_box_sharpness(t, f, period, t0, dur):
 
 # ---------------------------------------------------------------------
 # NAME: Single-Transit (Monotransit) Detection
-# FORMULA: snr = dip_depth / (rms_noise / sqrt(n_in_dip))
-# WHAT IT DOES: Searches for high-significance isolated transit dips
-# HOW IT HELPS: Finds long-period cold exoplanets that transit only once
+# FORMULA: snr = dip_depth / (mad_rms / sqrt(local_dip_points))
+# WHAT IT DOES: Searches for localized, bracketed single transit dips
+# HOW IT HELPS: Finds long-period planets while rejecting sector-gap artifacts
 # QUANTITIES:
 #   t         : Time array (NumPy 1D array of float64, days)
 #   f         : Flux array (NumPy 1D array of float64)
 #   dip_depth : Maximum depth of isolated dip (float64)
-#   snr       : Signal-to-noise ratio of the isolated dip (float64)
-#   is_mono   : True if single dip is statistically significant (boolean)
+#   snr       : Local Signal-to-noise ratio of the isolated dip (float64)
+#   is_mono   : True if single dip is localized and bracketed (boolean)
 # ---------------------------------------------------------------------
 def check_monotransit(t, f):
-    # Step 1: Compute overall baseline and noise
+    # Step 1: Compute baseline median and robust MAD noise scale
     n = len(f)
     if n < config.MIN_POINTS_REQUIRED:
         return 0.0, 0.0, False
 
     f_base = float(np.median(f))
-    f_std = float(np.std(f))
+    abs_dev = np.abs(f - f_base)
+    f_mad = (1.4826 * float(np.median(abs_dev)))
+    if f_mad <= config.TOLERANCE_ZERO:
+        f_mad = float(np.std(f))
 
-    # Step 2: Look for deep continuous downward excursion
-    low_mask = (f < (f_base - (2.5 * f_std)))
-    dip_points = np.sum(low_mask)
+    # Step 2: Locate deepest flux excursion and gather contiguous local window
+    min_idx = int(np.argmin(f))
+    t_center = float(t[min_idx])
+    dip_depth = (f_base - float(f[min_idx]))
 
-    if dip_points >= 4:
-        dip_depth = (f_base - float(np.min(f)))
-        scale = (f_std / math.sqrt(float(dip_points)))
+    local_window = (np.abs(t - t_center) <= 0.35)
+    local_low = local_window & (f < (f_base - (2.5 * f_mad)))
+    dip_points = int(np.sum(local_low))
+
+    # Step 3: Require baseline observations on both sides to reject gap ramps
+    pre_mask = (t >= (t_center - 1.0)) & (t <= (t_center - 0.25))
+    post_mask = (t >= (t_center + 0.25)) & (t <= (t_center + 1.0))
+    has_brackets = (int(np.sum(pre_mask)) >= 8) and (int(np.sum(post_mask)) >= 8)
+
+    if dip_points >= 5 and has_brackets and f_mad > config.TOLERANCE_ZERO:
+        scale = (f_mad / math.sqrt(float(dip_points)))
         if scale > config.TOLERANCE_ZERO:
             snr = (dip_depth / scale)
         else:
@@ -387,6 +399,57 @@ def check_monotransit(t, f):
         is_mono = False
 
     return dip_depth, snr, is_mono
+
+
+# ---------------------------------------------------------------------
+# NAME: Out-of-Transit Baseline Flatness Check
+# FORMULA: asymmetry = dip_depth / (oot_95_bump + tol)
+# WHAT IT DOES: Compares transit depth against upward out-of-transit variability
+# HOW IT HELPS: Rejects continuous sinusoidal variable stars that mimic BLS peaks
+# QUANTITIES:
+#   t        : Time array (NumPy 1D array of float64, days)
+#   f        : Detrended flux array (NumPy 1D array of float64)
+#   period   : Candidate orbital period (float64, days)
+#   t0       : Candidate epoch (float64, days)
+#   dur      : Candidate duration (float64, days)
+#   depth    : Candidate transit depth (float64)
+#   flat_snr : Depth-to-out-of-transit scatter ratio (float64)
+#   is_flat  : True when baseline is flat compared to transit dip (boolean)
+# ---------------------------------------------------------------------
+def check_baseline_flatness(t, f, period, t0, dur, depth):
+    # Step 1: Isolate strictly out-of-transit flux points
+    if period <= config.TOLERANCE_ZERO or len(t) < config.MIN_POINTS_REQUIRED:
+        return 0.0, False
+
+    transit_num = np.round((t - t0) / period)
+    phase_offset = np.abs(t - (t0 + (transit_num * period)))
+    oot_mask = (phase_offset > (dur * 0.75))
+
+    if int(np.sum(oot_mask)) < 20:
+        return 0.0, True
+
+    f_oot = f[oot_mask]
+    oot_med = float(np.median(f_oot))
+    oot_rms = float(np.std(f_oot))
+    upward_bump = (float(np.percentile(f_oot, 95)) - oot_med)
+
+    # Step 2: Check depth dominance over baseline rms and upward sinusoidal swings
+    if oot_rms > config.TOLERANCE_ZERO:
+        flat_snr = (depth / oot_rms)
+    else:
+        flat_snr = 10.0
+
+    if upward_bump > config.TOLERANCE_ZERO:
+        asymmetry = (depth / upward_bump)
+    else:
+        asymmetry = 10.0
+
+    if flat_snr >= 1.5 and asymmetry >= 1.8:
+        is_flat = True
+    else:
+        is_flat = False
+
+    return flat_snr, is_flat
 
 
 # ---------------------------------------------------------------------

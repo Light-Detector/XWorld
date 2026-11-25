@@ -318,6 +318,14 @@ def evaluate_transit_signal(target_id, ra, dec, t, f, err, output_paths, primary
         best_dur
     )
     mono_depth, mono_snr, is_mono = transit_math.check_monotransit(t_work, detrended_work)
+    flat_snr, is_flat = transit_math.check_baseline_flatness(
+        t_work,
+        detrended_work,
+        best_p,
+        best_t0,
+        best_dur,
+        best_depth
+    )
 
     # Step 5: Reject primary period alias if sibling mode recovered masked ephemeris
     is_alias = False
@@ -328,7 +336,7 @@ def evaluate_transit_signal(target_id, ra, dec, t, f, err, output_paths, primary
     # Step 6: Classify scientific verdict
     if is_alias:
         decision = "rejected_alias"
-    elif best_sde >= config.SDE_THRESHOLD and is_oe_valid and is_box:
+    elif best_sde >= config.SDE_THRESHOLD and is_oe_valid and is_box and is_flat:
         if best_depth >= config.DEPTH_MIN and best_depth <= config.DEPTH_MAX:
             if primary_mask is not None:
                 decision = "sibling_candidate"
@@ -336,6 +344,8 @@ def evaluate_transit_signal(target_id, ra, dec, t, f, err, output_paths, primary
                 decision = "planet_candidate"
         else:
             decision = "anomaly_candidate"
+    elif not is_flat and best_sde >= config.SDE_THRESHOLD:
+        decision = "rejected_variable"
     elif is_mono:
         decision = "monotransit_candidate"
     else:

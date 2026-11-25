@@ -86,14 +86,33 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertGreaterEqual(sharpness, config.SHARPNESS_MIN)
 
     def test_monotransit_check(self):
-        """Verify isolated single transit dip detection."""
+        """Verify isolated single transit dip detection and gap-edge rejection."""
         t = np.linspace(0.0, 30.0, 600)
         f = np.ones_like(t)
-        # Deep isolated dip at t=15
+        # Deep isolated dip at t=15 (bracketed cleanly on both sides)
         f[295:305] = 0.97
         dip_depth, snr, is_mono = transit_math.check_monotransit(t, f)
         self.assertGreater(dip_depth, 0.02)
         self.assertTrue(is_mono)
+
+        # Unbracketed sector-edge ramp must be rejected
+        f_edge = np.ones_like(t)
+        f_edge[-10:] = 0.97
+        _, _, is_mono_edge = transit_math.check_monotransit(t, f_edge)
+        self.assertFalse(is_mono_edge)
+
+    def test_baseline_flatness_anti_sinusoid(self):
+        """Verify continuous sinusoid variables are rejected while flat transits pass."""
+        t = np.linspace(0.0, 27.0, 2000)
+        # Sinusoid mimics BLS periodogram but oscillates up and down symmetrically
+        f_sine = 1.0 + (0.015 * np.sin((2.0 * np.pi * t) / 0.806))
+        _, is_flat_sine = transit_math.check_baseline_flatness(t, f_sine, 0.806, 0.60, 0.15, 0.015)
+        self.assertFalse(is_flat_sine)
+
+        # True localized transit over flat baseline passes cleanly
+        t_p, f_p = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+        _, is_flat_planet = transit_math.check_baseline_flatness(t_p, f_p, 3.52, 1.25, 0.12, 0.012)
+        self.assertTrue(is_flat_planet)
 
     def test_bls_period_recovery(self):
         """Verify synthetic light curve generation and BLS transit detection."""
@@ -273,11 +292,23 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertFalse(is_anom_single)
 
     def test_daemon_helpers(self):
-        """Verify token generation and dynamic zip bundle creation."""
+        """Verify token generation, zip bundle, isolation, and mobile viewport tag."""
         token = exo_daemon.get_or_create_token()
         self.assertEqual(len(token), 32)
         zip_bytes = exo_daemon.build_dynamic_zip_export()
         self.assertGreater(len(zip_bytes), 100)
+
+        # Ensure daemon avoids heavy science imports before POSIX double-fork
+        daemon_path = os.path.join(config.SERVER_DIR, "exo_daemon.py")
+        with open(daemon_path, "r", encoding="utf-8") as f_daemon:
+            daemon_src = f_daemon.read()
+        for heavy_pkg in ("import numpy", "import scipy", "import astropy", "import matplotlib"):
+            self.assertNotIn(heavy_pkg, daemon_src)
+
+        # Ensure mobile dashboard carries required viewport meta tag
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as f_html:
+            html_src = f_html.read()
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1.0">', html_src)
 
 
 if __name__ == "__main__":
