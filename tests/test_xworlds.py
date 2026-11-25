@@ -550,6 +550,197 @@ class TestXWorldsPipeline(unittest.TestCase):
                 config.CANDIDATES_ECSV = orig_attrs["ECSV_FILE"]
                 config.STATE_JSON = orig_attrs["STATE_JSON"]
 
+    def test_v4_equal_depth_binary_and_radius_gate(self):
+        """Verify Upgrade 1 rejects deep binaries and large companions cleanly."""
+        import tempfile
+        import astropy.io.fits as fits
+
+        self.assertEqual(config.PERIOD_MIN, 0.60)
+        self.assertEqual(config.ECLIPSE_DEPTH_MAX, 0.045)
+        self.assertEqual(config.COMPANION_RJUP_MAX, 2.5)
+
+        r_comp_deep = transit_math.calc_companion_radius_rjup(0.08, 1.0)
+        self.assertGreater(r_comp_deep, 2.5)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            t1, f1 = exo_worker.generate_simulated_star(2.8, 1.0, 0.08, 0.12, 0.0015)
+            err1 = np.full_like(f1, 0.0015, dtype=np.float64)
+            meta1 = {"ra": 10.0, "dec": 20.0, "teff": 5800.0, "rstar": 1.0, "sector": 55, "ticid": 1001}
+            verdict1 = exo_worker.evaluate_transit_signal(
+                "TIC_V4_DEEP_EB", meta1, t1, f1, err1, out_paths, scan_mode="sector"
+            )
+            self.assertEqual(verdict1, "rejected_eclipsing_binary")
+            fits_p1 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_deep_eb.fits")
+            with fits.open(fits_p1) as hdul:
+                self.assertGreater(float(hdul[1].header["RCOMP_RJ"]), 2.0)
+                self.assertEqual(hdul[1].header["DISPOS"], "rejected_eclipsing_binary")
+
+            t2, f2 = exo_worker.generate_simulated_star(3.1, 1.1, 0.015, 0.12, 0.0012)
+            err2 = np.full_like(f2, 0.0012, dtype=np.float64)
+            meta2 = {"ra": 11.0, "dec": 21.0, "teff": 6200.0, "rstar": 2.6, "sector": 55, "ticid": 1002}
+            verdict2 = exo_worker.evaluate_transit_signal(
+                "TIC_V4_GIANT_COMP", meta2, t2, f2, err2, out_paths, scan_mode="sector"
+            )
+            self.assertEqual(verdict2, "rejected_eclipsing_binary")
+            fits_p2 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_giant_comp.fits")
+            with fits.open(fits_p2) as hdul2:
+                self.assertGreater(float(hdul2[1].header["RCOMP_RJ"]), 2.5)
+                self.assertEqual(hdul2[1].header["DISPOS"], "rejected_eclipsing_binary")
+
+    def test_v4_secondary_eclipse_phase_half_gate(self):
+        """Verify Upgrade 2 catches equal-parity EBs with phase 0.5 secondary eclipses."""
+        import tempfile
+
+        t, f = exo_worker.generate_simulated_star(3.2, 1.0, 0.012, 0.12, 0.0012)
+        t0_sec = (1.0 + (0.5 * 3.2))
+        n_sec = np.round((t - t0_sec) / 3.2)
+        phase_sec = np.abs(t - (t0_sec + (n_sec * 3.2)))
+        f[phase_sec <= 0.055] -= 0.004
+
+        sec_depth, sec_snr = transit_math.calc_secondary_eclipse_snr(t, f, 3.2, 1.0, 0.12)
+        self.assertGreater(sec_snr, 5.0)
+        self.assertGreater(sec_depth, (0.10 * 0.012))
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            err = np.full_like(f, 0.0012, dtype=np.float64)
+            meta = {"ra": 12.0, "dec": 22.0, "teff": 5600.0, "rstar": 0.9, "sector": 55, "ticid": 1003}
+            verdict = exo_worker.evaluate_transit_signal(
+                "TIC_V4_SEC_EB", meta, t, f, err, out_paths, scan_mode="sector"
+            )
+            self.assertEqual(verdict, "rejected_eclipsing_binary")
+
+    def test_v4_scattered_light_and_batch_epoch_monotransits(self):
+        """Verify Upgrade 3 rejects scattered-light spikes and shared-epoch glitches."""
+        import tempfile
+        import astropy.io.fits as fits
+
+        rng = np.random.RandomState(7)
+        t = np.linspace(0.0, 27.0, 1300)
+        f = np.ones_like(t) + rng.normal(0.0, 0.001, len(t))
+        err = np.full_like(t, 0.001, dtype=np.float64)
+        dip_mask = (np.abs(t - 13.5) <= 0.12)
+        f[dip_mask] -= 0.025
+        err[np.abs(t - 13.5) <= 0.15] = 0.003
+
+        _, _, is_mono, is_inst, epoch_d = transit_math.check_monotransit_vetted(t, f, err=err)
+        self.assertFalse(is_mono)
+        self.assertTrue(is_inst)
+        self.assertAlmostEqual(epoch_d, 13.5, delta=0.2)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta_err = {"ra": 13.0, "dec": -5.0, "teff": 4500.0, "rstar": 0.7, "sector": 55, "ticid": 1004}
+            v_err = exo_worker.evaluate_transit_signal(
+                "TIC_V4_SCAT_MONO", meta_err, t, f, err, out_paths, scan_mode="sector"
+            )
+            self.assertEqual(v_err, "rejected_instrumental")
+
+            batch_recs = []
+            f_clean1 = np.ones_like(t) + rng.normal(0.0, 0.001, len(t))
+            f_clean1[np.abs(t - 13.5) <= 0.12] -= 0.030
+            err_clean = np.full_like(t, 0.001, dtype=np.float64)
+            meta_b1 = {"ra": 14.0, "dec": -6.0, "teff": 5200.0, "rstar": 0.8, "sector": 55, "ticid": 1005}
+            v_b1 = exo_worker.evaluate_transit_signal(
+                "TIC_V4_BATCH_A",
+                meta_b1,
+                t,
+                f_clean1,
+                err_clean,
+                out_paths,
+                scan_mode="sector",
+                batch_mono_records=batch_recs
+            )
+            self.assertEqual(v_b1, "monotransit_candidate")
+
+            f_clean2 = np.ones_like(t) + rng.normal(0.0, 0.001, len(t))
+            f_clean2[np.abs(t - 13.9) <= 0.12] -= 0.030
+            meta_b2 = {"ra": 15.0, "dec": -6.1, "teff": 5300.0, "rstar": 0.85, "sector": 55, "ticid": 1006}
+            v_b2 = exo_worker.evaluate_transit_signal(
+                "TIC_V4_BATCH_B",
+                meta_b2,
+                t,
+                f_clean2,
+                err_clean,
+                out_paths,
+                scan_mode="sector",
+                batch_mono_records=batch_recs
+            )
+            self.assertEqual(v_b2, "rejected_instrumental")
+
+            with open(out_paths["candidates_csv"], "r") as csv_f:
+                csv_txt = csv_f.read()
+            self.assertIn(",rejected_instrumental,TIC_V4_BATCH_A.png", csv_txt)
+            self.assertNotIn(",monotransit_candidate,", csv_txt)
+            fits_b1 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_batch_a.fits")
+            with fits.open(fits_b1) as hdul:
+                self.assertEqual(hdul[1].header["DISPOS"], "rejected_instrumental")
+
+    def test_v4_per_orbit_step_jump_detrend_and_sharpness_floor(self):
+        """Verify Upgrade 4 removes downlink step jumps cleanly and floors sharpness."""
+        import tempfile
+
+        rng = np.random.RandomState(11)
+        t1 = np.linspace(0.0, 12.0, 720)
+        t2 = np.linspace(13.0, 25.0, 720)
+        t = np.concatenate([t1, t2])
+        f1 = (1.000 + (0.002 * (t1 - 6.0))) + rng.normal(0.0, 0.001, len(t1))
+        f2 = 1.022 + rng.normal(0.0, 0.001, len(t2))
+        f = np.concatenate([f1, f2])
+        err = np.full_like(t, 0.001, dtype=np.float64)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta = {"ra": 20.0, "dec": 30.0, "teff": 7500.0, "rstar": 1.8, "sector": 55, "ticid": 1007}
+            verdict = exo_worker.evaluate_transit_signal(
+                "TIC_V4_STEP_JUMP", meta, t, f, err, out_paths, scan_mode="sector"
+            )
+            self.assertEqual(verdict, "no_transit")
+
+        f_noise = 1.0 + rng.normal(0.0, 0.002, len(t))
+        sharp, _ = transit_math.check_box_sharpness(t, f_noise, 0.8, 0.2, 0.1)
+        self.assertLess(abs(sharp), 10.0)
+
+    def test_v4_centroid_offset_background_eb_gate(self):
+        """Verify Upgrade 5 detects photocenter shifts above 5 sigma as background EBs."""
+        import tempfile
+
+        rng = np.random.RandomState(19)
+        t, f = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0012)
+        err = np.full_like(f, 0.0012, dtype=np.float64)
+
+        shifted_tr = (t - 1.25) + (0.5 * 3.52)
+        phase_tr = np.mod(shifted_tr, 3.52) - (0.5 * 3.52)
+        in_tr = (np.abs(phase_tr) <= 0.06)
+
+        c1 = 120.0 + rng.normal(0.0, 0.01, len(t))
+        c2 = 250.0 + rng.normal(0.0, 0.01, len(t))
+        c1[in_tr] += 0.18
+        c2[in_tr] -= 0.08
+
+        sig, px, is_bg = transit_math.calc_centroid_shift_sigma(t, c1, c2, in_tr)
+        self.assertGreater(sig, 5.0)
+        self.assertGreater(px, 0.05)
+        self.assertTrue(is_bg)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta = {
+                "ra": 25.0,
+                "dec": -15.0,
+                "teff": 5500.0,
+                "rstar": 0.9,
+                "sector": 55,
+                "ticid": 1008,
+                "mom_centr1": c1,
+                "mom_centr2": c2
+            }
+            verdict = exo_worker.evaluate_transit_signal(
+                "TIC_V4_BG_EB", meta, t, f, err, out_paths, scan_mode="sector"
+            )
+            self.assertEqual(verdict, "rejected_background_eb")
+
     def test_static_style_and_stdlib_isolation(self):
         """Verify strict coding rules, stdlib daemon isolation, and doc blocks."""
         import ast
@@ -561,6 +752,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "subprocess", "http", "urllib", "xworlds"
         }
         core_files = [
+            os.path.join(BASE_DIR, "xworlds", "config.py"),
             os.path.join(BASE_DIR, "xworlds", "transit_math.py"),
             os.path.join(BASE_DIR, "xworlds", "data_fetch.py"),
             os.path.join(BASE_DIR, "xworlds", "export_tools.py"),
@@ -581,10 +773,14 @@ class TestXWorldsPipeline(unittest.TestCase):
             tree = ast.parse(src, fpath)
 
             if_exps = []
+            comps = []
             for node in ast.walk(tree):
                 if isinstance(node, ast.IfExp):
                     if_exps.append(node.lineno)
+                elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    comps.append(node.lineno)
             self.assertEqual(if_exps, [], fpath)
+            self.assertEqual(comps, [], fpath)
 
             top_block = "\n".join(lines[:10])
             for req in ("FILE:", "WHAT IT IS:", "WHAT IT DOES:", "HOW IT HELPS:"):

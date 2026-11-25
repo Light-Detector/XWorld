@@ -266,20 +266,178 @@ def generate_simulated_two_planet_star(p_b, t0_b, dur_b, p_c, t0_c, depth_c, dur
 
 
 # ---------------------------------------------------------------------
+# NAME: Centroid Timestamp Aligner
+# FORMULA: best_idx = argmin(|t_orig - t_work|) when diff < 1e-6 d
+# WHAT IT DOES: Maps original centroid vectors onto cleaned working timestamps
+# HOW IT HELPS: Keeps photocenter checks exact after gap trimming and TOI masking
+# QUANTITIES:
+#   t_orig  : Original timestamp array before cleaning (NumPy 1D array, d)
+#   c1_orig : Original MOM_CENTR1 array or None (NumPy 1D array, px)
+#   c2_orig : Original MOM_CENTR2 array or None (NumPy 1D array, px)
+#   t_work  : Cleaned and masked working timestamp array (NumPy 1D array, d)
+#   c1_out  : Aligned column centroid array or None (NumPy 1D array, px)
+#   c2_out  : Aligned row centroid array or None (NumPy 1D array, px)
+# ---------------------------------------------------------------------
+def align_centroids_to_time(t_orig, c1_orig, c2_orig, t_work):
+    # Step 1: Validate centroid inputs and length parity
+    if c1_orig is None or c2_orig is None:
+        return None, None
+
+    if len(t_orig) == 0 or len(t_work) == 0:
+        return None, None
+
+    if len(c1_orig) != len(t_orig) or len(c2_orig) != len(t_orig):
+        return None, None
+
+    # Step 2: Return directly when arrays already match one-to-one
+    if len(t_work) == len(t_orig) and np.allclose(t_orig, t_work, atol=1e-7):
+        return c1_orig, c2_orig
+
+    # Step 3: Binary-search nearest timestamps within micro-day tolerance
+    order = np.argsort(t_orig)
+    t_sorted = t_orig[order]
+    c1_sorted = c1_orig[order]
+    c2_sorted = c2_orig[order]
+
+    n_sorted = len(t_sorted)
+    idx_right = np.searchsorted(t_sorted, t_work, side="left")
+    idx_left = np.clip((idx_right - 1), 0, (n_sorted - 1))
+    idx_right_clip = np.clip(idx_right, 0, (n_sorted - 1))
+
+    diff_left = np.abs(t_work - t_sorted[idx_left])
+    diff_right = np.abs(t_sorted[idx_right_clip] - t_work)
+    pick_right = (diff_right <= diff_left)
+
+    best_idx = np.where(pick_right, idx_right_clip, idx_left)
+    best_diff = np.where(pick_right, diff_right, diff_left)
+    matched = (best_diff < 1e-6)
+
+    c1_out = np.full(len(t_work), np.nan, dtype=np.float64)
+    c2_out = np.full(len(t_work), np.nan, dtype=np.float64)
+    c1_out[matched] = c1_sorted[best_idx[matched]]
+    c2_out[matched] = c2_sorted[best_idx[matched]]
+
+    return c1_out, c2_out
+
+
+# ---------------------------------------------------------------------
+# NAME: Gap-Preserving Segmented Median Trend Builder
+# FORMULA: trend_seg = compute_median_trend(t_seg, f_seg, window_days)
+# WHAT IT DOES: Recomputes running median trend strictly inside orbit boundaries
+# HOW IT HELPS: Prevents median smoothing across downlink gaps after TOI masking
+# QUANTITIES:
+#   t_work      : Masked time array in days (NumPy 1D array of float64, d)
+#   f_work      : Per-orbit normalized flux array (NumPy 1D array of float64)
+#   gap_mids    : Pre-mask downlink gap midpoint epochs (list of float, d)
+#   window_days : Sliding median boxcar window width (float64, d)
+#   trend_out   : Combined continuous baseline trend array (NumPy 1D array)
+# ---------------------------------------------------------------------
+def recompute_segmented_trend(t_work, f_work, gap_mids, window_days=0.50):
+    # Step 1: Compute unified median trend directly when no downlink gaps exist
+    n = len(t_work)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+
+    if len(gap_mids) == 0:
+        trend_single = transit_math.compute_median_trend(t_work, f_work, window_days)
+        return trend_single
+
+    # Step 2: Partition flux at preserved downlink midpoints and detrend each segment
+    trend_out = np.ones(n, dtype=np.float64)
+    boundaries = [0]
+    for mid_t in gap_mids:
+        split_idx = int(np.searchsorted(t_work, mid_t, side="left"))
+        if split_idx > boundaries[-1] and split_idx < n:
+            boundaries.append(split_idx)
+    boundaries.append(n)
+
+    for seg_i in range(len(boundaries) - 1):
+        idx_a = boundaries[seg_i]
+        idx_b = boundaries[seg_i + 1]
+        if idx_b <= idx_a:
+            continue
+        seg_trend = transit_math.compute_median_trend(
+            t_work[idx_a:idx_b],
+            f_work[idx_a:idx_b],
+            window_days
+        )
+        trend_out[idx_a:idx_b] = seg_trend
+
+    return trend_out
+
+
+# ---------------------------------------------------------------------
+# NAME: Batch Shared-Epoch Monotransit Reclassifier
+# FORMULA: if |epoch_a - epoch_b| <= 1.0 d: decision = "rejected_instrumental"
+# WHAT IT DOES: Demotes prior sector monotransit matching a batch glitch epoch
+# HOW IT HELPS: Blocks Camera 1 scattered-light flares appearing across stars
+# QUANTITIES:
+#   rec          : Prior monotransit metadata dictionary (dict)
+#   output_paths : Resolved output directory paths dictionary (dict)
+#   log_path     : Worker pipeline log file path (string)
+#   epoch_diff_d : Time separation between matching monotransits (float, d)
+# ---------------------------------------------------------------------
+def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
+    # Step 1: Skip records already demoted or rejected
+    if rec.get("decision", "") != "monotransit_candidate":
+        return
+
+    # Step 2: Update record disposition and FITS DISPOS header card
+    rec["decision"] = "rejected_instrumental"
+    rec["demoted"] = True
+    export_tools.update_fits_disposition_header(rec["fits_path"], "rejected_instrumental")
+
+    # Step 3: Rewrite deduplicated catalog CSV and ECSV with updated verdict
+    export_tools.save_candidates_csv_row(
+        output_paths["candidates_csv"],
+        rec["target_id"],
+        rec["ra"],
+        rec["dec"],
+        rec["best_t0"],
+        rec["best_p"],
+        rec["best_depth"],
+        rec["best_dur"],
+        rec["best_sde"],
+        "rejected_instrumental",
+        rec["png_name"],
+        rec["fits_name"],
+        oe_ratio=rec["oe_ratio"],
+        box_sharpness=rec["sharpness"],
+        mono_snr=rec["mono_snr"],
+        teff_k=rec["teff_k"],
+        rstar_rsun=rec["rstar_sun"],
+        scan_mode=rec["scan_mode"]
+    )
+    export_tools.export_ecsv_catalog(
+        output_paths["candidates_csv"],
+        output_paths["candidates_ecsv"]
+    )
+    log_worker_event(
+        log_path,
+        "Shared-epoch scattered-light demotion (dt="
+        + str(round(epoch_diff_d, 3))
+        + "d <= 1.0d): "
+        + rec["target_id"]
+        + " -> rejected_instrumental"
+    )
+
+
+# ---------------------------------------------------------------------
 # NAME: Shared Transit Analysis & Vetting Runner
 # FORMULA: is_candidate = (sde >= 7.0) and (oe_ratio >= 0.65) and is_box and is_flat
-# WHAT IT DOES: Normalizes flux+err, cleans gaps, masks TOIs, runs BLS, and exports
+# WHAT IT DOES: Detrends per orbit, masks TOIs, vets v4.0 checks, and exports
 # HOW IT HELPS: Runs unified science vetting across sibling, sector, and offline modes
 # QUANTITIES:
-#   target_id         : Target TIC star label (string)
-#   meta              : Dictionary with ra, dec, teff, rstar, sector, ticid keys
-#   t                 : Observed timestamps array (NumPy 1D array, d)
-#   f                 : Raw observed flux array (NumPy 1D array, e-/s)
-#   err               : Raw observed error array (NumPy 1D array, e-/s)
-#   output_paths      : Resolved output directory paths dictionary (dict)
-#   primary_mask_list : List of known TOI dicts to align and mask (list or None)
-#   scan_mode         : Scan mode name ("sibling", "sector", "offline") (string)
-#   decision          : Scientific vetting classification string (string)
+#   target_id          : Target TIC star label (string)
+#   meta               : Dictionary with ra, dec, teff, rstar, sector, ticid, centroids
+#   t                  : Observed timestamps array (NumPy 1D array, d)
+#   f                  : Raw observed flux array (NumPy 1D array, e-/s)
+#   err                : Raw observed error array (NumPy 1D array, e-/s)
+#   output_paths       : Resolved output directory paths dictionary (dict)
+#   primary_mask_list  : List of known TOI dicts to align and mask (list or None)
+#   scan_mode          : Scan mode name ("sibling", "sector", "offline") (string)
+#   batch_mono_records : Optional batch monotransit tracker list (list or None)
+#   decision           : Scientific vetting classification string (string)
 # ---------------------------------------------------------------------
 def evaluate_transit_signal(
     target_id,
@@ -289,21 +447,32 @@ def evaluate_transit_signal(
     err,
     output_paths,
     primary_mask_list=None,
-    scan_mode="transit"
+    scan_mode="transit",
+    batch_mono_records=None
 ):
-    # Step 1: Record start time and normalize BOTH flux and uncertainty arrays together
+    # Step 1: Detrend and normalize each continuous TESS orbit segment independently
     t_start = time.time()
     log_path = output_paths["log_file"]
-    norm_f, norm_err = transit_math.normalize_flux_and_error(f, err)
+    t_work, f_work, e_work, trend_work, detrended_work = transit_math.detrend_per_orbit_segments(
+        t,
+        f,
+        err,
+        window_days=0.50
+    )
 
-    # Step 2: Clip upward outliers and mask points near downlink gaps and edges
-    t_work, f_work, e_work = transit_math.clean_tess_outliers_and_gaps(t, norm_f, norm_err)
+    # Step 2: Record downlink gap midpoints before masking primary TOIs
+    gap_mids = []
+    if len(t_work) > 1:
+        dt_work = np.diff(t_work)
+        gap_indices = np.where(dt_work > 0.20)[0]
+        for g_i in gap_indices:
+            mid_val = (0.5 * (float(t_work[g_i]) + float(t_work[g_i + 1])))
+            gap_mids.append(mid_val)
 
     # Step 3: Refine local epochs and mask all known TOIs when searching siblings
     masked_periods = []
     if primary_mask_list is not None and len(primary_mask_list) > 0:
-        tmp_trend = transit_math.compute_median_trend(t_work, f_work, 0.50)
-        tmp_det = (f_work - tmp_trend) + 1.0
+        tmp_det = np.copy(detrended_work)
 
         for p_entry in primary_mask_list:
             cat_p = float(p_entry["period"])
@@ -357,15 +526,16 @@ def evaluate_transit_signal(
                 tmp_det = det_next
             masked_periods.append(aligned_p)
 
-        del tmp_trend
         del tmp_det
 
-    # Step 4: Extract trend and compute flat detrended flux on residual points
-    trend_work = transit_math.compute_median_trend(t_work, f_work, 0.50)
-    detrended_work = (f_work - trend_work) + 1.0
-    raw_var = transit_math.compute_raw_variability_ratio(f_work)
+        # Recompute gap-preserving per-orbit trend on residual points after TOI masking
+        trend_work = recompute_segmented_trend(t_work, f_work, gap_mids, window_days=0.50)
+        detrended_work = (f_work - trend_work) + 1.0
 
-    # Step 5: Compute extended BLS spectrum up to min(15.0, 0.55 * time_span)
+    # Step 4: Compute variability ratio on final per-orbit detrended residual flux
+    raw_var = transit_math.compute_raw_variability_ratio(detrended_work)
+
+    # Step 5: Compute extended BLS spectrum from PERIOD_MIN (0.60 d) up to min(15.0, 0.55 * span)
     time_span = float(t_work[-1] - t_work[0])
     p_max_req = min(15.0, (0.55 * time_span))
     if p_max_req <= config.PERIOD_MIN:
@@ -378,7 +548,7 @@ def evaluate_transit_signal(
         p_max_req
     )
 
-    # Step 6: Execute strict Odd/Even parity, Box Sharpness, Flatness, and Monotransit tests
+    # Step 6: Execute Odd/Even parity, Box Sharpness, Flatness, Monotransit, EB, and Centroid checks
     oe_ratio, diff_sigma, has_both_parities, is_oe_valid = transit_math.check_odd_even_metrics(
         t_work,
         detrended_work,
@@ -393,7 +563,11 @@ def evaluate_transit_signal(
         best_t0,
         best_dur
     )
-    mono_depth, mono_snr, is_mono = transit_math.check_monotransit(t_work, detrended_work)
+    mono_depth, mono_snr, is_mono, is_inst_mono, mono_epoch = transit_math.check_monotransit_vetted(
+        t_work,
+        detrended_work,
+        err=e_work
+    )
     flat_snr, is_flat = transit_math.check_baseline_flatness(
         t_work,
         detrended_work,
@@ -403,7 +577,47 @@ def evaluate_transit_signal(
         best_depth
     )
 
-    # Step 7: Reject alias matching any masked TOI orbital period
+    ra_deg = float(meta.get("ra", 0.0))
+    dec_deg = float(meta.get("dec", 0.0))
+    teff_k = float(meta.get("teff", 0.0))
+    rstar_sun = float(meta.get("rstar", 0.0))
+    sector_num = int(meta.get("sector", 0))
+    tic_num = int(meta.get("ticid", 0))
+
+    r_comp_rjup = transit_math.calc_companion_radius_rjup(best_depth, rstar_sun)
+    mono_rcomp_rjup = transit_math.calc_companion_radius_rjup(mono_depth, rstar_sun)
+    sec_depth, sec_snr = transit_math.calc_secondary_eclipse_snr(
+        t_work,
+        detrended_work,
+        best_p,
+        best_t0,
+        best_dur
+    )
+
+    c1_raw = meta.get("mom_centr1", None)
+    c2_raw = meta.get("mom_centr2", None)
+    c1_work, c2_work = align_centroids_to_time(t, c1_raw, c2_raw, t_work)
+
+    in_transit_mask = np.zeros(len(t_work), dtype=bool)
+    has_transit_sig = False
+    if best_sde >= config.SDE_THRESHOLD and best_p > config.TOLERANCE_ZERO and best_dur > config.TOLERANCE_ZERO:
+        has_transit_sig = True
+        shifted_tr = (t_work - best_t0) + (0.5 * best_p)
+        phase_tr = np.mod(shifted_tr, best_p) - (0.5 * best_p)
+        in_transit_mask = (np.abs(phase_tr) <= (0.5 * best_dur))
+    elif is_mono and mono_epoch > 0.0:
+        has_transit_sig = True
+        in_transit_mask = (np.abs(t_work - mono_epoch) <= 0.15)
+
+    shift_sig, shift_px, is_bg_eb_raw = transit_math.calc_centroid_shift_sigma(
+        t_work,
+        c1_work,
+        c2_work,
+        in_transit_mask
+    )
+    is_bg_eb = (has_transit_sig and is_bg_eb_raw)
+
+    # Step 7: Check masked TOI period aliases and shared batch monotransit epochs
     is_alias = False
     for m_p in masked_periods:
         if m_p > config.TOLERANCE_ZERO:
@@ -411,16 +625,41 @@ def evaluate_transit_signal(
             if abs(best_p - m_p) < 0.08 or rel_diff < 0.015:
                 is_alias = True
 
-    # Step 8: Apply strict hierarchical false-positive classification gates
+    shared_epoch_glitch = False
+    if batch_mono_records is not None and (is_mono or is_inst_mono) and mono_epoch > 0.0:
+        for prior_rec in batch_mono_records:
+            epoch_diff = abs(mono_epoch - prior_rec["epoch"])
+            if epoch_diff <= 1.0:
+                shared_epoch_glitch = True
+                if prior_rec["decision"] == "monotransit_candidate":
+                    reclassify_batch_instrumental(prior_rec, output_paths, log_path, epoch_diff)
+
+    # Step 8: Apply strict hierarchical Vetting Engine v4.0 false-positive gates
     is_eb_rejected = False
     if has_both_parities and best_sde >= config.SDE_THRESHOLD and oe_ratio < 0.65:
         is_eb_rejected = True
+    if best_sde >= config.SDE_THRESHOLD and best_depth > config.ECLIPSE_DEPTH_MAX:
+        is_eb_rejected = True
+    if best_sde >= config.SDE_THRESHOLD and rstar_sun > 0.0 and r_comp_rjup > config.COMPANION_RJUP_MAX:
+        is_eb_rejected = True
+    if best_sde >= config.SDE_THRESHOLD and sec_snr > 5.0 and sec_depth > (0.10 * best_depth):
+        is_eb_rejected = True
+    if is_mono and not is_inst_mono:
+        if mono_depth > config.ECLIPSE_DEPTH_MAX:
+            is_eb_rejected = True
+        if rstar_sun > 0.0 and mono_rcomp_rjup > config.COMPANION_RJUP_MAX:
+            is_eb_rejected = True
 
     if is_alias:
         decision = "rejected_alias"
     elif is_eb_rejected:
-        # Never allow monotransit gate to override an eclipsing binary parity failure
         decision = "rejected_eclipsing_binary"
+    elif is_bg_eb:
+        decision = "rejected_background_eb"
+    elif is_inst_mono and (not has_both_parities or best_sde < config.SDE_THRESHOLD or not is_box or not is_flat):
+        decision = "rejected_instrumental"
+    elif shared_epoch_glitch and (is_mono or best_sde < config.SDE_THRESHOLD):
+        decision = "rejected_instrumental"
     elif best_sde >= config.SDE_THRESHOLD and is_oe_valid and oe_ratio >= 0.65 and is_box and is_flat:
         if best_depth >= config.DEPTH_MIN and best_depth <= config.DEPTH_MAX:
             if primary_mask_list is not None and len(primary_mask_list) > 0:
@@ -429,8 +668,10 @@ def evaluate_transit_signal(
                 decision = "planet_candidate"
         else:
             decision = "anomaly_candidate"
-    elif is_mono and (raw_var < 1.3 or sharpness > 2.4):
+    elif is_mono and not is_inst_mono and not shared_epoch_glitch and (raw_var < 1.3 or sharpness > 2.4):
         decision = "monotransit_candidate"
+    elif is_inst_mono:
+        decision = "rejected_instrumental"
     elif best_sde <= 7.2 and raw_var < 1.3:
         decision = "no_transit"
     elif raw_var >= 1.3 or (best_sde > 7.2 and sharpness <= 2.4) or best_sde >= config.SDE_THRESHOLD:
@@ -451,14 +692,22 @@ def evaluate_transit_signal(
         + str(round(best_sde, 2))
         + " | Depth="
         + str(round(best_depth * 100.0, 4))
-        + "% | OE_Ratio="
+        + "% | Rcomp="
+        + str(round(r_comp_rjup, 2))
+        + "Rj | OE_Ratio="
         + str(round(oe_ratio, 3))
+        + " | SecSNR="
+        + str(round(sec_snr, 2))
+        + " | CentSig="
+        + str(round(shift_sig, 2))
         + " | Sharp="
         + str(round(sharpness, 2))
         + " | RawVar="
         + str(round(raw_var, 2))
         + " | MonoSNR="
         + str(round(mono_snr, 2))
+        + " | InstMono="
+        + str(is_inst_mono)
         + " | RAM="
         + str(ram_mb)
         + "MB ("
@@ -495,13 +744,6 @@ def evaluate_transit_signal(
     )
 
     # Step 10: Write standardized TESS FITS table with full metadata headers
-    ra_deg = float(meta.get("ra", 0.0))
-    dec_deg = float(meta.get("dec", 0.0))
-    teff_k = float(meta.get("teff", 0.0))
-    rstar_sun = float(meta.get("rstar", 0.0))
-    sector_num = int(meta.get("sector", 0))
-    tic_num = int(meta.get("ticid", 0))
-
     fits_name = "hlsp_exo_" + safe_tag.lower() + ".fits"
     fits_path = os.path.join(output_paths["exports_dir"], fits_name)
     tess_cards = {
@@ -519,6 +761,7 @@ def evaluate_transit_signal(
         "OERATIO": round(oe_ratio, 4),
         "SHARPNES": round(sharpness, 3),
         "MONOSNR": round(mono_snr, 2),
+        "RCOMP_RJ": round(r_comp_rjup, 3),
         "DISPOS": decision
     }
     export_tools.save_transit_fits_table(
@@ -558,9 +801,32 @@ def evaluate_transit_signal(
         output_paths["candidates_ecsv"]
     )
 
+    if batch_mono_records is not None and (is_mono or is_inst_mono) and mono_epoch > 0.0:
+        mono_rec = {
+            "target_id": target_id,
+            "epoch": float(mono_epoch),
+            "decision": decision,
+            "ra": ra_deg,
+            "dec": dec_deg,
+            "best_t0": best_t0,
+            "best_p": best_p,
+            "best_depth": best_depth,
+            "best_dur": best_dur,
+            "best_sde": best_sde,
+            "oe_ratio": oe_ratio,
+            "sharpness": sharpness,
+            "mono_snr": mono_snr,
+            "teff_k": teff_k,
+            "rstar_sun": rstar_sun,
+            "scan_mode": scan_mode,
+            "png_name": png_name,
+            "fits_name": fits_name,
+            "fits_path": fits_path,
+            "demoted": False
+        }
+        batch_mono_records.append(mono_rec)
+
     # Step 12: Delete arrays and invoke garbage collector to reclaim RAM
-    del norm_f
-    del norm_err
     del t_work
     del f_work
     del e_work
@@ -779,6 +1045,7 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
         )
 
     found_count = 0
+    batch_mono_records = []
     for item in target_items:
         tic_id = item["tic_id"]
         update_pipeline_state(
@@ -806,10 +1073,11 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
             }
             active_mode = "offline"
         else:
-            is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
-            if not is_novel:
-                log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
-                continue
+            if item.get("source", "") != "custom_url":
+                is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
+                if not is_novel:
+                    log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
+                    continue
 
             log_worker_event(log_path, "Streaming MAST URL: " + item["url"])
             stream = data_fetch.fetch_fits_to_ram(item["url"])
@@ -826,6 +1094,8 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
                 clean_digits = tic_id.replace("TIC_", "")
                 if clean_digits.isdigit():
                     meta["ticid"] = int(clean_digits)
+            if tic_id == "TIC_CUSTOM" and int(meta.get("ticid", 0)) > 0:
+                tic_id = "TIC_" + str(int(meta["ticid"]))
             active_mode = "sector"
 
         # Step 3: Run full photometry and transit detection pipeline
@@ -837,7 +1107,8 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
             err,
             output_paths,
             primary_mask_list=None,
-            scan_mode=active_mode
+            scan_mode=active_mode,
+            batch_mono_records=batch_mono_records
         )
         del t
         del f
@@ -846,6 +1117,10 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
 
         if decision in ("planet_candidate", "anomaly_candidate", "monotransit_candidate"):
             found_count = (found_count + 1)
+
+    for mono_rec in batch_mono_records:
+        if mono_rec.get("demoted", False):
+            found_count = max(0, (found_count - 1))
 
     return found_count
 

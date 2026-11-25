@@ -754,6 +754,7 @@ def save_transit_fits_table(
         "OERATIO",
         "SHARPNES",
         "MONOSNR",
+        "RCOMP_RJ",
         "DISPOS"
     ]
     for key in tess_keys:
@@ -770,6 +771,29 @@ def save_transit_fits_table(
     # Step 4: Write FITS file to disk and close HDU handle
     hdulist = fits.HDUList([primary_hdu, table_hdu])
     hdulist.writeto(fits_path, overwrite=True)
+    hdulist.close()
+
+
+# ---------------------------------------------------------------------
+# NAME: FITS Disposition Header Card Updater
+# FORMULA: hdul[1].header["DISPOS"] = safe_fits_card(decision)
+# WHAT IT DOES: Updates the DISPOS classification card inside a saved FITS file
+# HOW IT HELPS: Keeps FITS headers synced after batch instrumental demotions
+# QUANTITIES:
+#   fits_path : Absolute output FITS file path (string)
+#   decision  : Updated vetting classification string (string)
+# ---------------------------------------------------------------------
+def update_fits_disposition_header(fits_path, decision):
+    # Step 1: Verify target FITS file exists on disk
+    if not fits_path or not os.path.exists(fits_path):
+        return
+
+    # Step 2: Open FITS HDU in update mode and overwrite DISPOS card cleanly
+    safe_val = safe_fits_card(decision)
+    hdulist = fits.open(fits_path, mode="update")
+    if len(hdulist) > 1:
+        hdulist[1].header["DISPOS"] = safe_val
+    hdulist.flush()
     hdulist.close()
 
 

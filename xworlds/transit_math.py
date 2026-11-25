@@ -479,17 +479,108 @@ def check_odd_even_depth(t, f, period, t0, dur):
 
 
 # ---------------------------------------------------------------------
+# NAME: Orbit-Segment Normalization and Detrending Pipeline
+# FORMULA: f_seg_norm = f_seg / median(f_seg); f_det = (f_seg_norm - trend) + 1.0
+# WHAT IT DOES: Splits arrays at downlink gaps, normalizes, clips, and detrends
+# HOW IT HELPS: Removes TESS downlink step jumps and prevents gap bridging
+# QUANTITIES:
+#   t            : Observed timestamps in days (NumPy 1D array of float64, d)
+#   f_raw        : Raw or scaled flux array (NumPy 1D array of float64, e-/s)
+#   err_raw      : Raw or scaled flux error array (NumPy 1D array of float64, e-/s)
+#   window_days  : Sliding median window duration in days (float64, d)
+#   t_out        : Combined clean time array (NumPy 1D array, d)
+#   f_norm_out   : Per-orbit normalized flux array (NumPy 1D array)
+#   e_norm_out   : Per-orbit normalized error array (NumPy 1D array)
+#   trend_out    : Per-orbit smooth trend array (NumPy 1D array)
+#   f_det_out    : Per-orbit detrended flux array (NumPy 1D array)
+# ---------------------------------------------------------------------
+def detrend_per_orbit_segments(t, f_raw, err_raw, window_days=0.50):
+    # Step 1: Sort arrays chronologically before splitting at gaps
+    n = len(t)
+    empty_arr = np.array([], dtype=np.float64)
+    if n < 10:
+        return np.copy(t), np.copy(f_raw), np.copy(err_raw), np.ones_like(f_raw), np.copy(f_raw)
+
+    order = np.argsort(t)
+    t_s = t[order]
+    f_s = f_raw[order]
+    e_s = err_raw[order]
+
+    # Step 2: Detect continuous orbit boundaries at downlink gaps exceeding 0.20 days
+    dt = np.diff(t_s)
+    gap_indices = np.where(dt > 0.20)[0]
+
+    boundaries = [0]
+    for g_idx in gap_indices:
+        boundaries.append(int(g_idx) + 1)
+    boundaries.append(n)
+
+    t_parts = []
+    fn_parts = []
+    en_parts = []
+    tr_parts = []
+    fd_parts = []
+
+    # Step 3: Process each continuous TESS orbit segment independently
+    for seg_i in range(len(boundaries) - 1):
+        idx_a = boundaries[seg_i]
+        idx_b = boundaries[seg_i + 1]
+        seg_len = (idx_b - idx_a)
+        if seg_len < 10:
+            continue
+
+        t_seg = t_s[idx_a:idx_b]
+        f_seg = f_s[idx_a:idx_b]
+        e_seg = e_s[idx_a:idx_b]
+
+        # Normalize flux and uncertainty by this orbit segment own median flux
+        fn_seg, en_seg = normalize_flux_and_error(f_seg, e_seg)
+
+        # Remove 0.15 d edge ramps and 5-sigma upward spikes inside this orbit
+        tc_seg, fc_seg, ec_seg = clean_tess_outliers_and_gaps(t_seg, fn_seg, en_seg)
+        if len(tc_seg) < 10:
+            continue
+
+        # Smooth trend inside continuous orbit segment so median never bridges gaps
+        tr_seg = compute_median_trend(tc_seg, fc_seg, window_days)
+        fd_seg = (fc_seg - tr_seg) + 1.0
+
+        t_parts.append(tc_seg)
+        fn_parts.append(fc_seg)
+        en_parts.append(ec_seg)
+        tr_parts.append(tr_seg)
+        fd_parts.append(fd_seg)
+
+    # Step 4: Fallback cleanly to full series if segments produced too few points
+    if len(t_parts) == 0:
+        fn_all, en_all = normalize_flux_and_error(f_s, e_s)
+        tc_all, fc_all, ec_all = clean_tess_outliers_and_gaps(t_s, fn_all, en_all)
+        tr_all = compute_median_trend(tc_all, fc_all, window_days)
+        fd_all = (fc_all - tr_all) + 1.0
+        return tc_all, fc_all, ec_all, tr_all, fd_all
+
+    # Step 5: Concatenate clean orbit segments back into unified time series
+    t_out = np.concatenate(t_parts)
+    f_norm_out = np.concatenate(fn_parts)
+    e_norm_out = np.concatenate(en_parts)
+    trend_out = np.concatenate(tr_parts)
+    f_det_out = np.concatenate(fd_parts)
+
+    return t_out, f_norm_out, e_norm_out, trend_out, f_det_out
+
+
+# ---------------------------------------------------------------------
 # NAME: Transit Ingress/Egress Box Sharpness Ratio
-# FORMULA: sharpness = core_depth / boundary_depth
-# WHAT IT DOES: Computes ratio of transit core depth to boundary transition depth
-# HOW IT HELPS: Rejects V-shaped eclipsing binaries and smooth stellar variations
+# FORMULA: sharpness = core_depth / max(abs(shoulder_drop), 0.5 * baseline_std)
+# WHAT IT DOES: Computes core-to-shoulder ratio with baseline noise floor
+# HOW IT HELPS: Prevents sub-day noisy pulsators from inflating sharpness scores
 # QUANTITIES:
 #   t         : Time array (NumPy 1D array of float64, d)
 #   f         : Flux array (NumPy 1D array of float64)
 #   period    : Orbital period (float64, d)
 #   t0        : Transit center epoch (float64, d)
 #   dur       : Transit duration (float64, d)
-#   sharpness : Ratio between core and boundary depths (float64)
+#   sharpness : Ratio between core depth and floored shoulder depth (float64)
 #   is_box    : True if sharpness >= SHARPNESS_MIN (boolean)
 # ---------------------------------------------------------------------
 def check_box_sharpness(t, f, period, t0, dur):
@@ -501,7 +592,7 @@ def check_box_sharpness(t, f, period, t0, dur):
     transit_num = np.round((t - t0) / period)
     phase_offset = np.abs(t - (t0 + (transit_num * period)))
 
-    # Step 3: Define core (inner 40%) and boundary (outer 40% of duration)
+    # Step 3: Partition core, shoulder boundary, and out-of-transit baseline
     core_mask = (phase_offset <= (dur * 0.20))
     boundary_mask = (phase_offset > (dur * 0.20)) & (phase_offset <= (dur * 0.50))
     out_mask = (phase_offset > (dur * 0.50))
@@ -513,13 +604,17 @@ def check_box_sharpness(t, f, period, t0, dur):
     if n_core < 2 or n_bound < 2 or n_out < 4:
         return 1.0, True
 
-    f_out = float(np.median(f[out_mask]))
+    f_out_arr = f[out_mask]
+    f_out = float(np.median(f_out_arr))
+    baseline_std = float(np.std(f_out_arr))
     core_depth = (f_out - float(np.mean(f[core_mask])))
-    bound_depth = (f_out - float(np.mean(f[boundary_mask])))
+    shoulder_drop = (f_out - float(np.mean(f[boundary_mask])))
 
-    # Step 4: Calculate sharpness ratio
-    if abs(bound_depth) > config.TOLERANCE_ZERO:
-        sharpness = (core_depth / bound_depth)
+    # Step 4: Floor boundary denominator with baseline dispersion to stop noise blowup
+    noise_floor = (0.5 * baseline_std)
+    denom = max(abs(shoulder_drop), noise_floor)
+    if denom > config.TOLERANCE_ZERO:
+        sharpness = (core_depth / denom)
     else:
         sharpness = 1.0
 
@@ -532,22 +627,166 @@ def check_box_sharpness(t, f, period, t0, dur):
 
 
 # ---------------------------------------------------------------------
-# NAME: Single-Transit (Monotransit) Detection
-# FORMULA: snr = dip_depth / (mad_rms / sqrt(local_dip_points))
-# WHAT IT DOES: Searches for localized, bracketed single transit dips
-# HOW IT HELPS: Finds long-period planets while rejecting sector-gap artifacts
+# NAME: Companion Physical Radius Calculator
+# FORMULA: r_comp_rsun = rstar_rsun * sqrt(depth); r_comp_rjup = r_comp_rsun * 9.73116
+# WHAT IT DOES: Converts transit depth and host radius into Jupiter radii
+# HOW IT HELPS: Rejects stellar eclipsing binaries whose radius exceeds 2.5 R_Jup
 # QUANTITIES:
-#   t         : Time array (NumPy 1D array of float64, d)
-#   f         : Flux array (NumPy 1D array of float64)
-#   dip_depth : Maximum depth of isolated dip (float64)
-#   snr       : Local Signal-to-noise ratio of the isolated dip (float64)
-#   is_mono   : True if single dip is localized and bracketed (boolean)
+#   depth       : Fractional transit depth (float64)
+#   rstar_rsun  : Host star radius in solar radii (float64, solRad)
+#   r_comp_rjup : Implied companion radius in Jupiter radii (float64, R_Jup)
 # ---------------------------------------------------------------------
-def check_monotransit(t, f):
+def calc_companion_radius_rjup(depth, rstar_rsun):
+    # Step 1: Validate positive transit depth and stellar radius
+    if depth <= config.TOLERANCE_ZERO or rstar_rsun <= config.TOLERANCE_ZERO:
+        return 0.0
+
+    # Step 2: Compute companion-to-star radius ratio and convert solar to Jupiter radii
+    rjup_per_rsun = 9.73116
+    radius_ratio = math.sqrt(float(depth))
+    r_comp_rsun = (float(rstar_rsun) * radius_ratio)
+    r_comp_rjup = (r_comp_rsun * rjup_per_rsun)
+
+    return r_comp_rjup
+
+
+# ---------------------------------------------------------------------
+# NAME: Phase 0.5 Secondary Eclipse SNR Detector
+# FORMULA: t0_sec = t0_btjd + 0.5 * period_d; snr = sec_depth / (std / sqrt(n_sec))
+# WHAT IT DOES: Searches opposite orbital phase 0.5 for secondary stellar eclipses
+# HOW IT HELPS: Catches equal-mass or blended eclipsing binaries missed by odd/even
+# QUANTITIES:
+#   t             : Time array in BTJD days (NumPy 1D array of float64, d)
+#   f_flat        : Detrended flat flux array (NumPy 1D array of float64)
+#   period_d      : Detected orbital period in days (float64, d)
+#   t0_btjd       : Primary transit midpoint epoch in days (float64, d)
+#   duration_d    : Primary transit duration in days (float64, d)
+#   sec_depth     : Measured fractional flux drop at phase 0.5 (float64)
+#   secondary_snr : Statistical SNR of secondary eclipse dip (float64)
+# ---------------------------------------------------------------------
+def calc_secondary_eclipse_snr(t, f_flat, period_d, t0_btjd, duration_d):
+    # Step 1: Validate period, duration, and array length
+    n = len(t)
+    if n < config.MIN_POINTS_REQUIRED or period_d <= config.TOLERANCE_ZERO or duration_d <= config.TOLERANCE_ZERO:
+        return 0.0, 0.0
+
+    # Step 2: Center phase on phase 0.5 secondary eclipse window
+    t0_sec = (t0_btjd + (0.5 * period_d))
+    shifted_t = (t - t0_sec) + (0.5 * period_d)
+    phase_sec = np.mod(shifted_t, period_d) - (0.5 * period_d)
+
+    half_dur = (0.5 * duration_d)
+    in_sec_mask = (np.abs(phase_sec) < half_dur)
+    out_sec_mask = (np.abs(phase_sec) > (0.75 * duration_d))
+
+    n_sec = int(np.sum(in_sec_mask))
+    n_out = int(np.sum(out_sec_mask))
+    if n_sec < 3 or n_out < 10:
+        return 0.0, 0.0
+
+    # Step 3: Measure secondary eclipse depth relative to surrounding baseline
+    f_base = float(np.median(f_flat[out_sec_mask]))
+    sec_mean = float(np.mean(f_flat[in_sec_mask]))
+    sec_depth = (f_base - sec_mean)
+    if sec_depth <= 0.0:
+        return 0.0, 0.0
+
+    # Step 4: Divide depth by expected error on secondary cadence bin
+    noise_std = float(np.std(f_flat))
+    if noise_std <= config.TOLERANCE_ZERO:
+        return sec_depth, 0.0
+
+    expected_err = (noise_std / math.sqrt(float(n_sec)))
+    if expected_err > config.TOLERANCE_ZERO:
+        secondary_snr = (sec_depth / expected_err)
+    else:
+        secondary_snr = 0.0
+
+    return sec_depth, secondary_snr
+
+
+# ---------------------------------------------------------------------
+# NAME: Photocenter Centroid Shift Significance Detector
+# FORMULA: shift_px = sqrt(dc1**2 + dc2**2); shift_sigma = shift_px / comb_err
+# WHAT IT DOES: Measures photocenter pixel shift between in-transit and baseline
+# HOW IT HELPS: Identifies background eclipsing binaries blending into target PSF
+# QUANTITIES:
+#   t           : Time array in days (NumPy 1D array of float64, d)
+#   c1          : Column centroid array MOM_CENTR1 (NumPy 1D array or None, px)
+#   c2          : Row centroid array MOM_CENTR2 (NumPy 1D array or None, px)
+#   in_transit  : Boolean mask marking in-transit cadences (NumPy 1D bool array)
+#   shift_sigma : Significance of centroid offset in sigma (float64)
+#   shift_px    : Euclidean pixel centroid shift during transit (float64, px)
+#   is_bg_eb    : True when offset exceeds 5.0 sigma and 0.05 pixels (boolean)
+# ---------------------------------------------------------------------
+def calc_centroid_shift_sigma(t, c1, c2, in_transit):
+    # Step 1: Validate centroid arrays exist and align with light curve length
+    if c1 is None or c2 is None:
+        return 0.0, 0.0, False
+
+    if len(c1) != len(t) or len(c2) != len(t) or len(in_transit) != len(t):
+        return 0.0, 0.0, False
+
+    finite_c = (~np.isnan(c1)) & (~np.isnan(c2))
+    in_m = finite_c & in_transit
+    oot_m = finite_c & (~in_transit)
+
+    n_in = int(np.sum(in_m))
+    n_oot = int(np.sum(oot_m))
+    if n_in < 3 or n_oot < 10:
+        return 0.0, 0.0, False
+
+    # Step 2: Compute in-transit vs out-of-transit mean centroid coordinates
+    c1_oot_med = float(np.median(c1[oot_m]))
+    c2_oot_med = float(np.median(c2[oot_m]))
+    c1_in_mean = float(np.mean(c1[in_m]))
+    c2_in_mean = float(np.mean(c2[in_m]))
+
+    dx = (c1_in_mean - c1_oot_med)
+    dy = (c2_in_mean - c2_oot_med)
+    shift_px = math.sqrt((dx * dx) + (dy * dy))
+
+    # Step 3: Compute combined centroid uncertainty and sigma significance
+    c1_oot_std = float(np.std(c1[oot_m]))
+    c2_oot_std = float(np.std(c2[oot_m]))
+    err_x = (c1_oot_std / math.sqrt(float(n_in)))
+    err_y = (c2_oot_std / math.sqrt(float(n_in)))
+    comb_err = math.sqrt((err_x * err_x) + (err_y * err_y))
+
+    if comb_err > config.TOLERANCE_ZERO:
+        shift_sigma = (shift_px / comb_err)
+    else:
+        shift_sigma = 0.0
+
+    # Step 4: Flag background eclipsing binary when shift exceeds 5 sigma and 0.05 px
+    if shift_sigma > 5.0 and shift_px > 0.05:
+        is_bg_eb = True
+    else:
+        is_bg_eb = False
+
+    return shift_sigma, shift_px, is_bg_eb
+
+
+# ---------------------------------------------------------------------
+# NAME: Vetted Monotransit and Instrumental Spike Gate
+# FORMULA: err_ratio = median(err_dip) / median(err_all)
+# WHAT IT DOES: Detects contiguous monotransits and rejects scattered-light spikes
+# HOW IT HELPS: Blocks Camera 1 scattered-light glitches disguised as monotransits
+# QUANTITIES:
+#   t               : Time array in days (NumPy 1D array of float64, d)
+#   f               : Detrended normalized flux array (NumPy 1D array of float64)
+#   err             : Normalized uncertainty array (NumPy 1D array or None)
+#   dip_depth       : Mean fractional dip depth (float64)
+#   snr             : Contiguous monotransit SNR (float64)
+#   is_mono         : True for clean astrophysical monotransit candidate (bool)
+#   is_instrumental : True when dip shows error spike or adjacent flare (bool)
+#   dip_epoch       : Center time of detected excursion in days (float64, d)
+# ---------------------------------------------------------------------
+def check_monotransit_vetted(t, f, err=None):
     # Step 1: Compute baseline median and robust MAD noise scale
     n = len(f)
     if n < config.MIN_POINTS_REQUIRED:
-        return 0.0, 0.0, False
+        return 0.0, 0.0, False, False, 0.0
 
     f_base = float(np.median(f))
     abs_dev = np.abs(f - f_base)
@@ -555,14 +794,13 @@ def check_monotransit(t, f):
     if f_mad <= config.TOLERANCE_ZERO:
         f_mad = float(np.std(f))
 
-    # Step 2: Locate deepest flux point and examine contiguous local window
+    # Step 2: Locate deepest point and inspect contiguous local dip window
     min_idx = int(np.argmin(f))
     t_center = float(t[min_idx])
     local_mask = (np.abs(t - t_center) <= 0.35)
     t_loc = t[local_mask]
     f_loc = f[local_mask]
 
-    # Step 3: Find longest contiguous depressed cadence run inside local window
     low_threshold = (f_base - (2.0 * f_mad))
     best_run_start = 0
     best_run_len = 0
@@ -583,10 +821,15 @@ def check_monotransit(t, f):
         else:
             cur_len = 0
 
-    # Step 4: Require baseline points before and after dip to reject edge ramps
+    # Step 3: Check pre-dip and post-dip baseline coverage
     pre_mask = (t >= (t_center - 1.0)) & (t <= (t_center - 0.25))
     post_mask = (t >= (t_center + 0.25)) & (t <= (t_center + 1.0))
     has_brackets = (int(np.sum(pre_mask)) >= 8) and (int(np.sum(post_mask)) >= 8)
+
+    dip_depth = 0.0
+    snr = 0.0
+    is_mono = False
+    is_instrumental = False
 
     if best_run_len >= 4 and has_brackets and f_mad > config.TOLERANCE_ZERO:
         contig_flux = f_loc[best_run_start:(best_run_start + best_run_len)]
@@ -594,17 +837,49 @@ def check_monotransit(t, f):
         scale = (f_mad / math.sqrt(float(best_run_len)))
         if scale > config.TOLERANCE_ZERO and dip_depth > 0.0:
             snr = (dip_depth / scale)
-        else:
-            snr = 0.0
-        if snr >= config.SDE_THRESHOLD:
-            is_mono = True
-        else:
-            is_mono = False
-    else:
-        dip_depth = 0.0
-        snr = 0.0
-        is_mono = False
 
+    # Step 4: Check flux error spike and adjacent scattered-light bump
+    err_ratio = 1.0
+    if err is not None and len(err) == len(f):
+        err_all_med = float(np.median(err))
+        dip_err_mask = (np.abs(t - t_center) <= 0.15)
+        if int(np.sum(dip_err_mask)) > 0 and err_all_med > config.TOLERANCE_ZERO:
+            err_dip_med = float(np.median(err[dip_err_mask]))
+            err_ratio = (err_dip_med / err_all_med)
+
+    near_mask = (np.abs(t - t_center) <= 1.0)
+    f_flat_std = float(np.std(f))
+    if int(np.sum(near_mask)) > 0:
+        max_near = float(np.max(f[near_mask]))
+    else:
+        max_near = 1.0
+    bright_limit = (1.0 + (4.0 * f_flat_std))
+
+    if err_ratio > 1.6 or (f_flat_std > config.TOLERANCE_ZERO and max_near > bright_limit):
+        if best_run_len >= 4 or snr >= config.SDE_THRESHOLD or err_ratio > 1.6:
+            is_instrumental = True
+
+    if snr >= config.SDE_THRESHOLD and not is_instrumental:
+        is_mono = True
+
+    return dip_depth, snr, is_mono, is_instrumental, t_center
+
+
+# ---------------------------------------------------------------------
+# NAME: Single-Transit (Monotransit) Detection
+# FORMULA: snr = dip_depth / (mad_rms / sqrt(local_dip_points))
+# WHAT IT DOES: Searches for localized, bracketed single transit dips
+# HOW IT HELPS: Keeps 3-tuple monotransit detection API backward compatible
+# QUANTITIES:
+#   t         : Time array (NumPy 1D array of float64, d)
+#   f         : Flux array (NumPy 1D array of float64)
+#   dip_depth : Mean fractional dip depth (float64)
+#   snr       : Local Signal-to-noise ratio of the isolated dip (float64)
+#   is_mono   : True if single dip is clean and significant (boolean)
+# ---------------------------------------------------------------------
+def check_monotransit(t, f):
+    # Step 1: Delegate to full vetted monotransit gate
+    dip_depth, snr, is_mono, _, _ = check_monotransit_vetted(t, f, err=None)
     return dip_depth, snr, is_mono
 
 

@@ -255,10 +255,12 @@ def read_fits_light_curve_with_meta(stream):
         "ticid": tic_num
     }
 
-    # Step 4: Extract TIME, FLUX, and FLUX_ERR data columns
+    # Step 4: Extract TIME, FLUX, FLUX_ERR, and optional MOM_CENTR columns
     t_col = None
     f_col = None
     e_col = None
+    c1_col = None
+    c2_col = None
 
     col_names = data_table.columns.names
     for name in col_names:
@@ -271,6 +273,10 @@ def read_fits_light_curve_with_meta(stream):
         elif upper_name in ("PDCSAP_FLUX_ERR", "SAP_FLUX_ERR", "FLUX_ERR", "FLUX_ERR_NORM"):
             if e_col is None:
                 e_col = data_table[name]
+        elif upper_name == "MOM_CENTR1":
+            c1_col = data_table[name]
+        elif upper_name == "MOM_CENTR2":
+            c2_col = data_table[name]
 
     hdulist.close()
 
@@ -289,6 +295,15 @@ def read_fits_light_curve_with_meta(stream):
     t = t[valid_mask]
     f = f[valid_mask]
     err = err[valid_mask]
+
+    if c1_col is not None and c2_col is not None:
+        c1_arr = np.array(c1_col, dtype=np.float64)[valid_mask]
+        c2_arr = np.array(c2_col, dtype=np.float64)[valid_mask]
+        meta["mom_centr1"] = c1_arr
+        meta["mom_centr2"] = c2_arr
+    else:
+        meta["mom_centr1"] = None
+        meta["mom_centr2"] = None
 
     return t, f, err, meta
 
