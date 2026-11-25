@@ -291,6 +291,73 @@ class TestXWorldsPipeline(unittest.TestCase):
         )
         self.assertFalse(is_anom_single)
 
+    def test_normalize_flux_and_error(self):
+        """Verify coupled normalization scales flux and error equally."""
+        f_raw = np.array([1000.0, 2000.0, 3000.0], dtype=np.float64)
+        e_raw = np.array([2.0, 4.0, 6.0], dtype=np.float64)
+        f_norm, e_norm = transit_math.normalize_flux_and_error(f_raw, e_raw)
+        self.assertAlmostEqual(float(np.median(f_norm)), 1.0, places=5)
+        self.assertAlmostEqual(float(np.median(e_norm)), 0.002, places=5)
+
+    def test_clean_outliers_and_gaps(self):
+        """Verify 5-sigma flare clipping and 0.15d downlink gap margin masking."""
+        t1 = np.linspace(1.0, 5.0, 200)
+        t2 = np.linspace(5.6, 10.0, 200)
+        t = np.concatenate([t1, t2])
+        f = np.ones_like(t)
+        err = np.full_like(t, 0.001)
+        f[100] = 1.08
+        f[0] = 1.05
+        f[-1] = 0.94
+        tc, fc, ec = transit_math.clean_tess_outliers_and_gaps(t, f, err)
+        self.assertLess(len(tc), len(t))
+        self.assertGreater(float(tc[0]), 1.14)
+        self.assertLess(float(tc[-1]), 9.86)
+        self.assertLess(float(np.max(fc)), 1.02)
+
+    def test_odd_even_strict_eb_ratio(self):
+        """Verify half-period EB fold fails oe_ratio < 0.65 strictly."""
+        t = np.linspace(0.0, 28.0, 2000)
+        f = np.ones_like(t)
+        # Only even cycles at P=7.3d have a 5% eclipse (simulating 14.6d EB folded at P/2)
+        tnum = np.round((t - 2.0) / 7.3)
+        in_even = (np.abs(t - (2.0 + tnum * 7.3)) <= 0.10) & (np.mod(tnum, 2) == 0)
+        f[in_even] = 0.95
+        oe_ratio, _, has_both, is_valid = transit_math.check_odd_even_metrics(t, f, 7.3, 2.0, 0.20)
+        self.assertTrue(has_both)
+        self.assertLess(oe_ratio, 0.65)
+        self.assertFalse(is_valid)
+
+    def test_fits_transit_and_roman_schemas(self):
+        """Verify TESS and ROMAN FITS tables write required columns and TELESCOP."""
+        import astropy.io.fits as fits
+        t_fits = os.path.join(config.EXPORTS_DIR, "test_tess_schema.fits")
+        r_fits = os.path.join(config.EXPORTS_DIR, "test_roman_schema.fits")
+        t = np.linspace(0.0, 5.0, 50)
+        f = np.ones_like(t)
+        e = np.full_like(t, 0.001)
+        try:
+            export_tools.save_transit_fits_table(
+                t_fits, t, f, e, f, t * 24.0, "TIC_999", header_cards={"TICID": 999, "SECTOR": 55}
+            )
+            with fits.open(t_fits) as h_t:
+                self.assertEqual(h_t[0].header["TELESCOP"], "TESS")
+                self.assertIn("TIME_BTJD", h_t[1].columns.names)
+                self.assertIn("FLUX_ERR_NORM", h_t[1].columns.names)
+
+            export_tools.save_microlensing_fits_table(
+                r_fits, t, f, e, f, np.zeros_like(t), "ROMAN_999", header_cards={"T0_D": 0.0}
+            )
+            with fits.open(r_fits) as h_r:
+                self.assertEqual(h_r[0].header["TELESCOP"], "ROMAN")
+                self.assertIn("TIME_REL_D", h_r[1].columns.names)
+                self.assertIn("MAGNIFICATION", h_r[1].columns.names)
+                self.assertIn("RESIDUAL_SIGMA", h_r[1].columns.names)
+        finally:
+            for p_rm in (t_fits, r_fits):
+                if os.path.exists(p_rm):
+                    os.unlink(p_rm)
+
     def test_daemon_helpers(self):
         """Verify token generation, zip bundle, isolation, and mobile viewport tag."""
         token = exo_daemon.get_or_create_token()
@@ -309,6 +376,12 @@ class TestXWorldsPipeline(unittest.TestCase):
         with open(config.INDEX_HTML, "r", encoding="utf-8") as f_html:
             html_src = f_html.read()
         self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1.0">', html_src)
+
+        # Verify self-contained offline HTML report has zero fetch calls
+        offline_html = exo_daemon.build_offline_report_html(relative_paths=False).decode("utf-8")
+        self.assertNotIn("fetch(", offline_html)
+        zip_html = exo_daemon.build_offline_report_html(relative_paths=True).decode("utf-8")
+        self.assertNotIn("fetch(", zip_html)
 
 
 if __name__ == "__main__":

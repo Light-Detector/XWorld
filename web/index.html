@@ -39,6 +39,7 @@
       margin-right: 6px;
     }
     .badge-running { background: #d29922; color: #0d1117; }
+    .badge-stopped { background: #da3633; color: #ffffff; }
     .panel {
       background: #161b22;
       border: 1px solid #30363d;
@@ -85,11 +86,22 @@
       color: #c9d1d9;
       margin-bottom: 10px;
     }
+    .active-url-bar {
+      background: #0d1117;
+      border: 1px solid #21262d;
+      border-radius: 6px;
+      color: #7ee787;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      padding: 6px 8px;
+      margin-bottom: 10px;
+      word-break: break-all;
+    }
     .btn-row {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
     }
     .btn {
       display: inline-flex;
@@ -109,6 +121,8 @@
     }
     .btn:active { opacity: 0.85; }
     .btn-launch { background: #238636; }
+    .btn-warn { background: #9e6a03; }
+    .btn-muted { background: #30363d; }
     .btn-ecsv { background: #6e40c9; }
     .btn-zip { background: #0e7490; }
     .btn-stop { background: #da3633; }
@@ -136,6 +150,7 @@
     }
     .card-planet { border-left-color: #3fb950; }
     .card-anomaly { border-left-color: #f0883e; }
+    .card-rejected { border-left-color: #f85149; }
     .card-header {
       display: flex;
       justify-content: space-between;
@@ -161,6 +176,7 @@
     }
     .tag-planet { background: #23863633; color: #3fb950; }
     .tag-anomaly { background: #f0883e33; color: #f0883e; }
+    .tag-rejected { background: #da363333; color: #f85149; }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -213,7 +229,7 @@
       <span id="status-detail">Roman-Prep Transit &amp; Microlensing Pipeline</span>
     </p>
 
-    <div class="panel">
+    <div class="panel" id="control-panel">
       <h2 class="panel-title">Control Center</h2>
       <div class="field">
         <label for="scan-mode">Discovery Mode</label>
@@ -231,11 +247,11 @@
         </div>
         <div class="field">
           <label for="scan-offset">Offset</label>
-          <input id="scan-offset" type="number" value="240" min="0">
+          <input id="scan-offset" type="number" value="0" min="0">
         </div>
         <div class="field">
           <label for="scan-targets">Targets</label>
-          <input id="scan-targets" type="number" value="3" min="1" max="50">
+          <input id="scan-targets" type="number" value="1" min="1" max="50">
         </div>
       </div>
 
@@ -249,16 +265,24 @@
         <span>Use offline synthetic benchmark instead of live telescope data</span>
       </label>
 
+      <div id="active-mast-url" class="active-url-bar">Active Dynamic MAST URL: Ready</div>
+
       <div class="btn-row">
         <button class="btn btn-launch" type="button" onclick="launchScan()">Run Discovery Scan</button>
-        <button class="btn" type="button" onclick="refreshAll()">Refresh Data</button>
+        <button class="btn btn-warn" type="button" onclick="stopScan()">Stop Scan</button>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn btn-muted" type="button" onclick="clearCards()">Clear Cards</button>
+        <button class="btn" type="button" onclick="restoreCards()">Restore Cards</button>
+        <button class="btn btn-muted" type="button" onclick="refreshAll()">Refresh</button>
       </div>
 
       <div class="btn-row">
         <a class="btn btn-ecsv" href="/api/export_ecsv">Download ECSV</a>
         <a class="btn btn-zip" href="/api/export_zip">Download ZIP</a>
-        <a class="btn" href="/api/export_html">Export HTML</a>
-        <a class="btn btn-stop" href="/api/stop">Stop Server</a>
+        <a class="btn" href="/api/export_html">Offline HTML</a>
+        <button class="btn btn-stop" type="button" onclick="stopServer()">Stop Server</button>
       </div>
 
       <pre id="worker-log" class="log-box">Loading worker telemetry...</pre>
@@ -273,6 +297,9 @@
   </div>
 
   <script>
+    var formSyncedOnce = false;
+    var serverAlive = true;
+
     function escapeHtml(text) {
       var div = document.createElement("div");
       div.appendChild(document.createTextNode(String(text || "")));
@@ -302,14 +329,52 @@
         .then(function(msg) {
           var logBox = document.getElementById("worker-log");
           logBox.textContent = msg + "\n" + logBox.textContent;
-          setTimeout(refreshAll, 1200);
+          setTimeout(refreshAll, 1000);
         })
         .catch(function(err) {
           alert("Scan start failed: " + err);
         });
     }
 
+    function stopScan() {
+      fetch("/api/stop_scan")
+        .then(function(r) { return r.text(); })
+        .then(function(msg) {
+          var logBox = document.getElementById("worker-log");
+          logBox.textContent = msg + "\n" + logBox.textContent;
+          refreshAll();
+        })
+        .catch(function() {});
+    }
+
+    function clearCards() {
+      fetch("/api/clear")
+        .then(function() { refreshAll(); })
+        .catch(function() {});
+    }
+
+    function restoreCards() {
+      fetch("/api/restore")
+        .then(function() { refreshAll(); })
+        .catch(function() {});
+    }
+
+    function stopServer() {
+      fetch("/api/stop")
+        .then(function(r) { return r.text(); })
+        .then(function() {
+          serverAlive = false;
+          var badge = document.getElementById("status-badge");
+          badge.textContent = "STATUS: STOPPED";
+          badge.className = "badge badge-stopped";
+          document.getElementById("status-detail").textContent = "Daemon stopped cleanly. Run 'exo' in terminal to restart.";
+          document.getElementById("active-mast-url").textContent = "Server shutdown confirmed at " + new Date().toLocaleTimeString();
+        })
+        .catch(function() {});
+    }
+
     function refreshState() {
+      if (!serverAlive) { return; }
       fetch("/api/state")
         .then(function(r) { return r.json(); })
         .then(function(st) {
@@ -322,15 +387,31 @@
           } else {
             badge.className = "badge";
           }
+
           var modeLabel = st.mode ? (" | Mode: " + st.mode) : "";
           var targetLabel = (st.current_target && st.current_target !== "none") ? (" | Target: " + st.current_target) : "";
           var timeLabel = st.last_update ? (" | " + st.last_update) : "";
           detail.textContent = "Roman-Prep Engine" + modeLabel + targetLabel + timeLabel;
+
+          var urlBar = document.getElementById("active-mast-url");
+          var activeStr = st.active_url ? st.active_url : "Ready";
+          urlBar.textContent = "Active Dynamic MAST URL: " + activeStr;
+
+          if (!formSyncedOnce) {
+            if (st.mode) { document.getElementById("scan-mode").value = st.mode; }
+            if (st.sector !== undefined) { document.getElementById("scan-sector").value = st.sector; }
+            if (st.offset !== undefined) { document.getElementById("scan-offset").value = st.offset; }
+            if (st.targets !== undefined) { document.getElementById("scan-targets").value = st.targets; }
+            if (st.custom_url !== undefined) { document.getElementById("custom-url").value = st.custom_url; }
+            if (st.offline !== undefined) { document.getElementById("scan-offline").checked = Boolean(st.offline); }
+            formSyncedOnce = true;
+          }
         })
         .catch(function() {});
     }
 
     function refreshLogs() {
+      if (!serverAlive) { return; }
       fetch("/api/logs")
         .then(function(r) { return r.text(); })
         .then(function(txt) {
@@ -341,63 +422,24 @@
         .catch(function() {});
     }
 
-    function parseCsvRows(csvText) {
-      var lines = csvText.trim().split(/\r?\n/);
-      if (lines.length < 2) { return []; }
-      var rows = [];
-      for (var i = 1; i < lines.length; i++) {
-        var line = lines[i].trim();
-        if (!line) { continue; }
-        var cols = line.split(",");
-        if (cols.length >= 11) {
-          rows.push({
-            target: cols[0],
-            ra: cols[1],
-            dec: cols[2],
-            t0: cols[3],
-            period: cols[4],
-            depth: cols[5],
-            dur: cols[6],
-            sde: cols[7],
-            decision: cols[8],
-            image: cols[9],
-            fits: cols[10]
-          });
-        } else if (cols.length >= 9) {
-          rows.push({
-            target: cols[0],
-            ra: cols[1],
-            dec: cols[2],
-            t0: cols[3],
-            period: cols[5],
-            depth: cols[4],
-            dur: "-",
-            sde: "-",
-            decision: cols[6],
-            image: cols[7],
-            fits: cols[8]
-          });
-        }
-      }
-      return rows.reverse();
-    }
-
     function refreshCandidates() {
-      fetch("/api/candidates")
-        .then(function(r) { return r.text(); })
-        .then(function(csvText) {
-          var rows = parseCsvRows(csvText);
+      if (!serverAlive) { return; }
+      fetch("/api/candidates_json")
+        .then(function(r) { return r.json(); })
+        .then(function(records) {
+          var rows = records.slice().reverse();
           document.getElementById("cand-count").textContent = String(rows.length);
           var container = document.getElementById("cards-container");
           if (rows.length === 0) {
-            container.innerHTML = "<p class='subtitle'>No candidate records yet. Start a scan above.</p>";
+            container.innerHTML = "<p class='subtitle'>No candidate records yet. Start a scan or click Restore Cards.</p>";
             return;
           }
 
-          var html = "";
-          for (var i = 0; i < Math.min(rows.length, 30); i++) {
+          var htmlOut = "";
+          for (var i = 0; i < Math.min(rows.length, 40); i++) {
             var item = rows[i];
             var dec = item.decision || "";
+            var scanMode = item.scan_mode || "";
             var cardClass = "card";
             var tagClass = "tag";
             if (dec.indexOf("planet") >= 0 || dec.indexOf("sibling") >= 0 || dec.indexOf("monotransit") >= 0) {
@@ -406,42 +448,77 @@
             } else if (dec.indexOf("anomaly") >= 0 || dec.indexOf("microlensing") >= 0) {
               cardClass += " card-anomaly";
               tagClass += " tag-anomaly";
+            } else if (dec.indexOf("rejected") >= 0) {
+              cardClass += " card-rejected";
+              tagClass += " tag-rejected";
             }
 
-            var depFloat = parseFloat(item.depth);
-            var depthDisplay = isNaN(depFloat) ? escapeHtml(item.depth) : ((depFloat * 100.0).toFixed(3) + "% (" + Math.round(depFloat * 1000000.0) + " ppm)");
+            var isMicro = (dec.indexOf("microlensing") >= 0 || dec.indexOf("anomaly") >= 0 || scanMode === "microlensing");
+            var ampFloat = parseFloat(item.depth);
+            var durFloat = parseFloat(item.duration_days);
+            var depthDisplay = "";
+            var durDisplay = "";
+            var lblPeriod = "Period (d)";
+            var lblDepth = "Transit Depth";
+            var lblDur = "Duration";
+            var lblSig = "BLS SDE";
+            var sigDisplay = escapeHtml(item.sde);
 
-            html += "<div class='" + cardClass + "'>";
-            html += "  <div class='card-header'>";
-            html += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
-            html += "    <span class='" + tagClass + "'>" + escapeHtml(dec) + "</span>";
-            html += "  </div>";
-            html += "  <div class='metrics-grid'>";
-            html += "    <div class='metric-item'><span class='metric-label'>Period / tE (d)</span><span class='metric-val'>" + escapeHtml(item.period) + "</span></div>";
-            html += "    <div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + escapeHtml(item.t0) + "</span></div>";
-            html += "    <div class='metric-item'><span class='metric-label'>Depth / Amp</span><span class='metric-val'>" + depthDisplay + "</span></div>";
-            html += "    <div class='metric-item'><span class='metric-label'>SDE / Sigma</span><span class='metric-val'>" + escapeHtml(item.sde) + "</span></div>";
-            html += "    <div class='metric-item'><span class='metric-label'>RA (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + "</span></div>";
-            html += "    <div class='metric-item'><span class='metric-label'>Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.dec) + "</span></div>";
-            html += "  </div>";
-
-            if (item.image && item.image !== "none.png") {
-              html += "  <a href='/" + encodeURIComponent(item.image) + "' target='_blank'>";
-              html += "    <img class='plot-img' src='/" + encodeURIComponent(item.image) + "' alt='Diagnostic Plot' loading='lazy'>";
-              html += "  </a>";
+            if (isMicro) {
+              lblPeriod = "Timescale tE (d)";
+              lblDepth = "Magnification Peak";
+              lblDur = "Anomaly Duration";
+              lblSig = "Peak Deviation";
+              if (!isNaN(ampFloat)) {
+                var peakMag = (1.0 + ampFloat).toFixed(2);
+                depthDisplay = peakMag + "x Peak (+" + ampFloat.toFixed(2) + "x Amp)";
+              } else {
+                depthDisplay = escapeHtml(item.depth);
+              }
+              durDisplay = !isNaN(durFloat) ? ((durFloat * 24.0).toFixed(2) + " h") : escapeHtml(item.duration_days);
+              sigDisplay = escapeHtml(item.sde) + " sigma";
+            } else {
+              if (!isNaN(ampFloat)) {
+                depthDisplay = (ampFloat * 100.0).toFixed(3) + "% (" + Math.round(ampFloat * 1000000.0) + " ppm)";
+              } else {
+                depthDisplay = escapeHtml(item.depth);
+              }
+              durDisplay = !isNaN(durFloat) ? ((durFloat * 24.0).toFixed(2) + " h") : escapeHtml(item.duration_days);
             }
 
-            html += "  <div class='card-links'>";
-            if (item.image) {
-              html += "    <a class='file-link' href='/" + encodeURIComponent(item.image) + "' target='_blank'>View Plot</a>";
+            htmlOut += "<div class='" + cardClass + "'>";
+            htmlOut += "  <div class='card-header'>";
+            htmlOut += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
+            htmlOut += "    <span class='" + tagClass + "'>" + escapeHtml(dec) + "</span>";
+            htmlOut += "  </div>";
+            htmlOut += "  <div class='metrics-grid'>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblPeriod + "</span><span class='metric-val'>" + escapeHtml(item.period_days) + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + escapeHtml(item.t0_days) + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDepth + "</span><span class='metric-val'>" + depthDisplay + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDur + "</span><span class='metric-val'>" + durDisplay + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblSig + "</span><span class='metric-val'>" + sigDisplay + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + ", " + escapeHtml(item.dec) + "</span></div>";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + escapeHtml(scanMode) + " | " + escapeHtml(item.teff_k) + "</span></div>";
+            htmlOut += "  </div>";
+
+            if (item.image_path && item.image_path !== "none.png") {
+              htmlOut += "  <a href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>";
+              htmlOut += "    <img class='plot-img' src='/" + encodeURIComponent(item.image_path) + "' alt='Diagnostic Plot' loading='lazy'>";
+              htmlOut += "  </a>";
             }
-            if (item.fits) {
-              html += "    <a class='file-link' href='/" + encodeURIComponent(item.fits) + "'>Download FITS</a>";
+
+            htmlOut += "  <div class='card-links'>";
+            if (item.image_path && item.image_path !== "none.png") {
+              htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>View Plot</a>";
             }
-            html += "  </div>";
-            html += "</div>";
+            if (item.fits_path && item.fits_path !== "none.fits") {
+              htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.fits_path) + "'>Download FITS</a>";
+            }
+            htmlOut += "  </div>";
+            htmlOut += "</div>";
           }
-          container.innerHTML = html;
+          container.innerHTML = htmlOut;
         })
         .catch(function() {});
     }

@@ -1,12 +1,13 @@
 # =====================================================================
 # FILE: export_tools.py
 # WHAT IT IS: Pipeline data export and scientific visualization module
-# WHAT IT DOES: Generates diagnostic plots, FITS tables, CSV rows, and ECSV catalogs
-# HOW IT HELPS: Preserves discoveries in standardized formats for publication and web review
+# WHAT IT DOES: Generates 3-panel plots, TESS/Roman FITS, and deduplicated catalogs
+# HOW IT HELPS: Produces standardized science deliverables for web and archive use
 # =====================================================================
 
 import os
 import csv
+import math
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -18,68 +19,38 @@ try:
 except ImportError:
     import config
 
-
-# ---------------------------------------------------------------------
-# NAME: Exoplanet Diagnostic Transit Plot
-# FORMULA: phase = (((t - t0) + (0.5 * period)) % period) / period - 0.5
-# WHAT IT DOES: Creates a 2-panel figure showing the time series and phase-folded dip
-# HOW IT HELPS: Enables human review of candidate transit shapes and baseline stability
-# QUANTITIES:
-#   t        : Time array in days (NumPy 1D array of float64, days)
-#   f        : Detrended flux array (NumPy 1D array of float64)
-#   period   : Orbital period in days (float64, days)
-#   t0       : Transit center epoch in days (float64, days)
-#   target   : Target TIC star identifier (string)
-#   decision : Vetting decision label (string)
-#   png_path : Destination file path for PNG plot (string)
-# ---------------------------------------------------------------------
-def save_diagnostic_plot(t, f, period, t0, target, decision, png_path):
-    # Step 1: Create figure with two vertically stacked subplots
-    fig, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
-
-    # Step 2: Plot full unbinned light curve in top panel
-    axes[0].plot(t, f, ".", color="#58a6ff", markersize=2, alpha=0.6)
-    axes[0].set_xlabel("Time (Barycentric Julian Days)")
-    axes[0].set_ylabel("Normalized Flux")
-    axes[0].set_title(target + " - Full Light Curve (" + decision + ")")
-    axes[0].grid(True, linestyle="--", alpha=0.3)
-
-    # Step 3: Compute phase folding if period is valid
-    if period > config.TOLERANCE_ZERO:
-        folded = np.mod((t - t0) + (0.5 * period), period)
-        phase = (folded / period) - 0.5
-
-        # Plot folded transit in bottom panel
-        axes[1].plot(phase, f, ".", color="#f0883e", markersize=3, alpha=0.7)
-        axes[1].set_xlabel("Orbital Phase (Centered at 0.0)")
-        axes[1].set_ylabel("Normalized Flux")
-        axes[1].set_title("Phase-Folded Transit (Period: " + str(round(period, 4)) + " days)")
-        axes[1].set_xlim(-0.25, 0.25)
-        axes[1].grid(True, linestyle="--", alpha=0.3)
-    else:
-        # Fallback for monotransits or non-periodic candidates
-        axes[1].plot(t, f, ".", color="#f0883e", markersize=3, alpha=0.7)
-        axes[1].set_xlabel("Time (days)")
-        axes[1].set_ylabel("Normalized Flux")
-        axes[1].set_title("Single Transit Zoom")
-        axes[1].grid(True, linestyle="--", alpha=0.3)
-
-    # Step 4: Save plot to disk and release memory
-    fig.savefig(png_path, dpi=120)
-    plt.close(fig)
-    return png_path
+# Canonical 17-column catalog schema shared by CSV and ECSV exports
+CATALOG_HEADER = [
+    "target",
+    "ra",
+    "dec",
+    "t0_days",
+    "period_days",
+    "depth",
+    "duration_days",
+    "sde",
+    "oe_ratio",
+    "box_sharpness",
+    "mono_snr",
+    "teff_k",
+    "rstar_rsun",
+    "scan_mode",
+    "decision",
+    "image_path",
+    "fits_path"
+]
 
 
 # ---------------------------------------------------------------------
 # NAME: Dark-Theme Axis Formatter Helper
 # FORMULA: ax.set_facecolor("#161b22")
-# WHAT IT DOES: Applies consistent dark contrast styling to diagnostic axes
-# HOW IT HELPS: Keeps transit and microlensing plots uniform and readable on AMOLED
+# WHAT IT DOES: Applies consistent dark styling to Matplotlib axes
+# HOW IT HELPS: Keeps transit and microlensing plots crisp on mobile screens
 # QUANTITIES:
-#   ax : Matplotlib Axes object to style
+#   ax : Matplotlib Axes object to format
 # ---------------------------------------------------------------------
 def style_dark_axis(ax):
-    # Step 1: Set background and axis borders
+    # Step 1: Set background and axis border colors
     ax.set_facecolor("#161b22")
     ax.tick_params(colors="#8b949e", labelsize=8)
     for spine_name in ("top", "bottom", "left", "right"):
@@ -88,26 +59,98 @@ def style_dark_axis(ax):
 
 
 # ---------------------------------------------------------------------
+# NAME: Safe FITS Header Value Converter
+# FORMULA: safe_val = val if finite else 0.0
+# WHAT IT DOES: Converts header metadata values into valid FITS primitives
+# HOW IT HELPS: Prevents NaN or Infinity values from causing FITS write errors
+# QUANTITIES:
+#   val      : Input numeric or string value
+#   safe_val : Valid float, integer, or short string value for FITS header
+# ---------------------------------------------------------------------
+def safe_fits_card(val):
+    # Step 1: Pass clean integers and sanitized strings through
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int):
+        return int(val)
+    if isinstance(val, float):
+        if math.isfinite(val):
+            return float(val)
+        return 0.0
+    if val is None:
+        return "UNKNOWN"
+    clean_str = str(val).strip()
+    return clean_str[:68]
+
+
+# ---------------------------------------------------------------------
+# NAME: Exoplanet Diagnostic Transit Plot
+# FORMULA: phase = (((t - t0 + 0.5 * P) % P) / P) - 0.5
+# WHAT IT DOES: Creates a 2-panel figure showing time series and folded dip
+# HOW IT HELPS: Preserves two-panel diagnostic plot interface for callers
+# QUANTITIES:
+#   t        : Time array in days (NumPy 1D array of float64, d)
+#   f        : Detrended flux array (NumPy 1D array of float64)
+#   period   : Orbital period in days (float64, d)
+#   t0       : Transit center epoch in days (float64, d)
+#   target   : Target TIC star identifier (string)
+#   decision : Vetting decision label (string)
+#   png_path : Destination file path for PNG plot (string)
+# ---------------------------------------------------------------------
+def save_diagnostic_plot(t, f, period, t0, target, decision, png_path):
+    # Step 1: Create figure with two vertically stacked subplots
+    fig, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
+
+    # Step 2: Plot full light curve in top panel
+    axes[0].plot(t, f, ".", color="#58a6ff", markersize=2, alpha=0.6)
+    axes[0].set_xlabel("Time (BTJD - Days)")
+    axes[0].set_ylabel("Normalized Flux")
+    axes[0].set_title(target + " - Light Curve (" + decision + ")")
+    axes[0].grid(True, linestyle="--", alpha=0.3)
+
+    # Step 3: Plot folded transit or zoom
+    if period > config.TOLERANCE_ZERO:
+        folded = np.mod((t - t0) + (0.5 * period), period)
+        phase = (folded / period) - 0.5
+        axes[1].plot(phase, f, ".", color="#f0883e", markersize=3, alpha=0.7)
+        axes[1].set_xlabel("Orbital Phase (Centered at 0.0)")
+        axes[1].set_ylabel("Normalized Flux")
+        axes[1].set_title("Phase-Folded Transit (Period: " + str(round(period, 4)) + " d)")
+        axes[1].set_xlim(-0.25, 0.25)
+        axes[1].grid(True, linestyle="--", alpha=0.3)
+    else:
+        axes[1].plot(t, f, ".", color="#f0883e", markersize=3, alpha=0.7)
+        axes[1].set_xlabel("Time (d)")
+        axes[1].set_ylabel("Normalized Flux")
+        axes[1].set_title("Single Transit View")
+        axes[1].grid(True, linestyle="--", alpha=0.3)
+
+    # Step 4: Save figure and release handle
+    fig.savefig(png_path, dpi=120)
+    plt.close(fig)
+    return png_path
+
+
+# ---------------------------------------------------------------------
 # NAME: Three-Panel Transit Diagnostic Plot Generator
-# FORMULA: phase_hours = (((t - t0 + 0.5*P) % P) / P - 0.5) * P * 24.0
-# WHAT IT DOES: Saves a dark 3-panel plot of raw flux, BLS SDE, and folded dip
+# FORMULA: phase_hours = (((t - t0 + 0.5 * P) % P) / P - 0.5) * P * 24.0
+# WHAT IT DOES: Saves dark 3-panel plot of raw flux, BLS SDE, and folded dip
 # HOW IT HELPS: Visualizes candidate validity clearly on phone and desktop views
 # QUANTITIES:
-#   t               : Time array in days (NumPy 1D array of float64, days)
+#   t               : Time array in days (NumPy 1D array of float64, d)
 #   f               : Observed normalized flux array (NumPy 1D array of float64)
 #   trend_f         : Median trend curve array (NumPy 1D array or None)
-#   periods         : Trial period grid array (NumPy 1D array, days)
+#   periods         : Trial period grid array (NumPy 1D array, d)
 #   sdes            : Normalized SDE spectrum array (NumPy 1D array)
-#   best_p          : Best detected orbital period (float64, days)
-#   folded_t        : Folded time offset in hours (NumPy 1D array or None, hours)
+#   best_p          : Best detected orbital period (float64, d)
+#   folded_t        : Folded time offset in hours (NumPy 1D array or None, h)
 #   folded_f        : Folded detrended flux array (NumPy 1D array or None)
-#   best_t0         : Transit epoch time in days (float64, days)
+#   best_t0         : Transit epoch time in days (float64, d)
 #   depth           : Fractional transit depth (float64)
 #   sde             : Peak SDE value (float64)
 #   target_id       : Target TIC star identifier (string)
 #   decision        : Vetting decision string (string)
 #   output_png_path : Output PNG file path (string)
-#   output_png_path : Saved output path returned to caller (string)
 # ---------------------------------------------------------------------
 def save_three_panel_diagnostic_plot(
     t,
@@ -125,13 +168,14 @@ def save_three_panel_diagnostic_plot(
     decision,
     output_png_path
 ):
-    # Step 1: Initialize 3-panel stacked dark figure sized cleanly for mobile cards
+    # Step 1: Initialize 3-panel dark stacked figure
     fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
     fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
 
-    # Set title accent color by scientific verdict
     if "candidate" in decision or "YES" in decision:
         accent_color = "#3fb950"
+    elif "rejected" in decision:
+        accent_color = "#f85149"
     else:
         accent_color = "#58a6ff"
 
@@ -170,7 +214,7 @@ def save_three_panel_diagnostic_plot(
     ax2 = axes[1]
     style_dark_axis(ax2)
     if periods is not None and sdes is not None and len(periods) > 0:
-        ax2.plot(periods, sdes, "-", color="#39c5cf", linewidth=1.2)
+        ax2.plot(periods, sdes, "-", color="#39c5cf", linewidth=1.1)
     if best_p > config.TOLERANCE_ZERO:
         lbl_bls = "Period: " + str(round(best_p, 4)) + " d (SDE: " + str(round(sde, 1)) + ")"
         ax2.axvline(best_p, color="#f85149", linestyle="--", linewidth=1.2, label=lbl_bls)
@@ -200,11 +244,12 @@ def save_three_panel_diagnostic_plot(
 
     if best_p > config.TOLERANCE_ZERO and len(plot_hours) > 0:
         zoom_mask = (plot_hours >= -5.0) & (plot_hours <= 5.0)
-        if np.sum(zoom_mask) >= 5:
+        if int(np.sum(zoom_mask)) >= 5:
             ax3.plot(plot_hours[zoom_mask], plot_flux[zoom_mask], ".", color="#7ee787", markersize=2.5, alpha=0.75)
             ax3.set_xlim(-5.0, 5.0)
         else:
             ax3.plot(plot_hours, plot_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75)
+        ax3.axvline(0.0, color="#f85149", linestyle=":", linewidth=0.9, alpha=0.6)
     else:
         ax3.plot(plot_hours, plot_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75)
 
@@ -218,7 +263,7 @@ def save_three_panel_diagnostic_plot(
     ax3.set_xlabel("Hours from Mid-Transit", color="#c9d1d9", fontsize=8)
     ax3.set_ylabel("Detrended Flux", color="#c9d1d9", fontsize=8)
 
-    # Step 5: Save figure to disk and close figure handle cleanly
+    # Step 5: Save figure and close Matplotlib handle cleanly
     fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
     plt.close(fig)
     return output_png_path
@@ -226,15 +271,15 @@ def save_three_panel_diagnostic_plot(
 
 # ---------------------------------------------------------------------
 # NAME: Roman Microlensing Three-Panel Plot Generator
-# FORMULA: delta_flux = f - pspl_flux
-# WHAT IT DOES: Plots lensing curve, PSPL residuals, and sigma spike timeline
-# HOW IT HELPS: Presents planetary caustic anomalies clearly for Roman vetting
+# FORMULA: delta_mag = mag_obs - pspl_model
+# WHAT IT DOES: Plots magnification curve, PSPL residuals, and sigma timeline
+# HOW IT HELPS: Displays Roman caustic spikes clearly with unit-baseline wings
 # QUANTITIES:
-#   t               : Time array in days (NumPy 1D array of float64, days)
-#   f               : Observed flux array (NumPy 1D array of float64)
-#   err             : Flux uncertainty array (NumPy 1D array of float64)
-#   pspl_flux       : Fitted single-lens baseline flux array (NumPy 1D array)
-#   residuals       : Normalized sigma residual array (NumPy 1D array)
+#   t               : Relative time array in days (NumPy 1D array of float64, d)
+#   f               : Baseline-normalized magnification array (NumPy 1D array)
+#   err             : Normalized uncertainty array (NumPy 1D array of float64)
+#   pspl_flux       : Fitted single-lens PSPL baseline model (NumPy 1D array)
+#   residuals       : Normalized sigma residual array (NumPy 1D array, sigma)
 #   target_id       : Target event identifier (string)
 #   decision        : Vetting verdict string (string)
 #   output_png_path : Output PNG file path (string)
@@ -251,7 +296,7 @@ def save_microlensing_three_panel_plot(
     output_png_path,
     params=None
 ):
-    # Step 1: Create dark 3-panel stacked figure matching transit diagnostic style
+    # Step 1: Create dark 3-panel stacked figure
     fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
     fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
 
@@ -260,204 +305,575 @@ def save_microlensing_three_panel_plot(
     else:
         accent_color = "#58a6ff"
 
-    # Step 2: Panel 1 — Observed flux vs fitted Paczynski baseline curve
+    # Step 2: Panel 1 — Observed magnification vs PSPL Paczynski curve
     ax1 = axes[0]
     style_dark_axis(ax1)
-    ax1.errorbar(t, f, yerr=err, fmt=".", color="#c9d1d9", ecolor="#484f58", markersize=2.0, alpha=0.55, label="Observed Flux")
-    ax1.plot(t, pspl_flux, "--", color="#39c5cf", linewidth=1.3, label="Single-Lens Paczynski Fit")
+    ax1.errorbar(t, f, yerr=err, fmt=".", color="#c9d1d9", ecolor="#484f58", markersize=2.0, alpha=0.55, label="Observed Mag")
+    ax1.plot(t, pspl_flux, "--", color="#39c5cf", linewidth=1.3, label="Single-Lens PSPL Fit")
+    ax1.axhline(1.0, color="#8b949e", linestyle=":", linewidth=0.9, alpha=0.6)
 
     title_extra = ""
     if params is not None and "tE_days" in params and "u0" in params:
         title_extra = " | u0=" + str(round(params["u0"], 3)) + ", tE=" + str(round(params["tE_days"], 1)) + "d"
 
     ax1.set_title(
-        target_id + ": Roman-Cadence Microlensing (" + decision + ")" + title_extra,
+        target_id + ": Roman Microlensing (" + decision + ")" + title_extra,
         color=accent_color,
         fontsize=10
     )
-    ax1.set_xlabel("Time (Days)", color="#c9d1d9", fontsize=8)
-    ax1.set_ylabel("Normalized Flux", color="#c9d1d9", fontsize=8)
+    ax1.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
+    ax1.set_ylabel("Magnification", color="#c9d1d9", fontsize=8)
     leg1 = ax1.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
     for text_obj in leg1.get_texts():
         text_obj.set_color("#c9d1d9")
 
-    # Step 3: Panel 2 — Planetary deviation flux residuals
+    # Step 3: Panel 2 — Planetary deviation residuals
     ax2 = axes[1]
     style_dark_axis(ax2)
-    delta_flux = (f - pspl_flux)
-    ax2.plot(t, delta_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - PSPL")
+    delta_mag = (f - pspl_flux)
+    ax2.plot(t, delta_mag, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - PSPL")
     ax2.axhline(0.0, color="#39c5cf", linestyle="--", linewidth=1.0)
 
     anom_mask = (np.abs(residuals) >= 3.0)
-    if np.sum(anom_mask) > 0:
-        ax2.plot(t[anom_mask], delta_flux[anom_mask], ".", color="#f85149", markersize=3.5, label="Caustic Deviation (>3 sigma)")
+    if int(np.sum(anom_mask)) > 0:
+        ax2.plot(t[anom_mask], delta_mag[anom_mask], ".", color="#f85149", markersize=3.5, label="Caustic (>3 sigma)")
 
-    ax2.set_title("Planetary Deviation Residuals (Observed - Single Lens)", color=accent_color, fontsize=10)
-    ax2.set_xlabel("Time (Days)", color="#c9d1d9", fontsize=8)
-    ax2.set_ylabel("Delta Flux", color="#c9d1d9", fontsize=8)
+    ax2.set_title("Planetary Deviation Residuals (Observed - PSPL)", color=accent_color, fontsize=10)
+    ax2.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
+    ax2.set_ylabel("Delta Magnification", color="#c9d1d9", fontsize=8)
     leg2 = ax2.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
     for text_obj in leg2.get_texts():
         text_obj.set_color("#c9d1d9")
 
-    # Step 4: Panel 3 — Residual SNR significance timeline
+    # Step 4: Panel 3 — Residual SNR timeline
     ax3 = axes[2]
     style_dark_axis(ax3)
     abs_sigma = np.abs(residuals)
     ax3.plot(t, abs_sigma, "-", color="#f0883e", linewidth=1.1, label="|Residual| / Error")
     ax3.axhline(3.0, color="#f85149", linestyle="--", linewidth=1.1, label="3-Sigma Alert Threshold")
     ax3.set_title("Caustic Spike Significance Timeline", color=accent_color, fontsize=10)
-    ax3.set_xlabel("Time (Days)", color="#c9d1d9", fontsize=8)
+    ax3.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
     ax3.set_ylabel("Deviation (Sigma)", color="#c9d1d9", fontsize=8)
     leg3 = ax3.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
     for text_obj in leg3.get_texts():
         text_obj.set_color("#c9d1d9")
 
-    # Step 5: Save figure to disk and close figure handle cleanly
+    # Step 5: Save figure and release memory cleanly
     fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
     plt.close(fig)
     return output_png_path
 
 
 # ---------------------------------------------------------------------
-# NAME: Catalog CSV Row Appender
-# FORMULA: row = [target, ra, dec, t0, period, depth, dur, sde, decision, image, fits]
-# WHAT IT DOES: Formats candidate parameters and appends a row to candidates.csv
-# HOW IT HELPS: Maintains the cumulative discovered planet catalog
+# NAME: Legacy Catalog Row Normalizer
+# FORMULA: norm_row = padded 17-column list
+# WHAT IT DOES: Converts older 9-column or 11-column CSV rows to current schema
+# HOW IT HELPS: Keeps historical records intact while enforcing 17 columns
 # QUANTITIES:
-#   csv_path   : Path to candidates CSV file (string)
-#   target     : Target identifier (string)
-#   ra         : Right ascension in degrees (float64, deg)
-#   dec        : Declination in degrees (float64, deg)
-#   t0         : Transit center epoch in days (float64, days)
-#   period     : Orbital period in days (float64, days)
-#   depth      : Fractional transit depth (float64)
-#   dur        : Transit duration in days (float64, days)
-#   sde        : Signal Detection Efficiency score (float64)
-#   decision   : Vetting verdict (string)
-#   image_path : Relative path to diagnostic PNG plot (string)
-#   fits_path  : Relative path to source FITS file (string)
+#   row      : Input parsed CSV row list (list of strings)
+#   norm_row : Standardized 17-element string list
 # ---------------------------------------------------------------------
-def save_candidates_csv_row(csv_path, target, ra, dec, t0, period, depth, dur, sde, decision, image_path, fits_path):
-    # Step 1: Check if CSV file already exists
-    file_exists = os.path.exists(csv_path)
+def normalize_catalog_row(row):
+    # Step 1: Return 17-column rows unchanged
+    n_cols = len(row)
+    if n_cols >= 17:
+        return list(row[:17])
 
-    # Step 2: Open CSV in append mode
-    f = open(csv_path, "a", newline="")
-    writer = csv.writer(f)
+    # Step 2: Upgrade 11-column rows to 17-column layout
+    if n_cols == 11:
+        t_name = row[0]
+        scan_mode = "transit"
+        if "TOI_" in t_name:
+            scan_mode = "sibling"
+        elif "ROMAN" in t_name or "microlensing" in row[8]:
+            scan_mode = "microlensing"
+        elif t_name.startswith("TIC_"):
+            scan_mode = "sector"
 
-    # Step 3: Write header if creating new file
-    if not file_exists:
-        header = [
-            "target",
-            "ra",
-            "dec",
-            "t0_days",
-            "period_days",
-            "depth",
-            "duration_days",
-            "sde",
-            "decision",
-            "image_path",
-            "fits_path"
+        upgraded = [
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            row[6],
+            row[7],
+            "1.0",
+            "1.0",
+            "0.0",
+            "0.0",
+            "0.0",
+            scan_mode,
+            row[8],
+            row[9],
+            row[10]
         ]
-        writer.writerow(header)
+        return upgraded
 
-    # Step 4: Write row values formatted to standard precision
-    row = [
-        target,
-        str(round(ra, 4)),
-        str(round(dec, 4)),
-        str(round(t0, 4)),
-        str(round(period, 4)),
-        str(round(depth, 5)),
-        str(round(dur, 4)),
-        str(round(sde, 2)),
-        decision,
-        image_path,
-        fits_path
+    # Step 3: Upgrade 9-column legacy rows cleanly
+    if n_cols == 9:
+        upgraded = [
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[5],
+            row[4],
+            "0.0",
+            "0.0",
+            "1.0",
+            "1.0",
+            "0.0",
+            "0.0",
+            "0.0",
+            "legacy",
+            row[6],
+            row[7],
+            row[8]
+        ]
+        return upgraded
+
+    return None
+
+
+# ---------------------------------------------------------------------
+# NAME: Unique Candidate Counter
+# FORMULA: count = len(dedup_rows)
+# WHAT IT DOES: Counts exact unique target rows inside candidates.csv
+# HOW IT HELPS: Keeps state.json candidates_count synchronized with CSV catalog
+# QUANTITIES:
+#   csv_path : Path to candidates CSV file (string)
+#   count    : Count of unique data rows excluding CSV header (integer)
+# ---------------------------------------------------------------------
+def count_unique_candidates(csv_path):
+    # Step 1: Return zero if file does not exist
+    if not os.path.exists(csv_path):
+        return 0
+
+    # Step 2: Count unique non-header rows cleanly
+    seen_targets = []
+    f_in = open(csv_path, "r", newline="")
+    reader = csv.reader(f_in)
+    row_index = 0
+    for row in reader:
+        if row_index == 0 and len(row) > 0 and row[0] == "target":
+            row_index = (row_index + 1)
+            continue
+        row_index = (row_index + 1)
+        if len(row) > 0:
+            tgt = row[0].strip()
+            if len(tgt) > 0 and tgt not in seen_targets:
+                seen_targets.append(tgt)
+    f_in.close()
+
+    count = len(seen_targets)
+    return count
+
+
+# ---------------------------------------------------------------------
+# NAME: Deduplicated Catalog CSV Writer
+# FORMULA: rows_out = [header] + unique_existing_rows + [new_row]
+# WHAT IT DOES: Formats candidate fields and updates target row in place in CSV
+# HOW IT HELPS: Prevents duplicate target entries when targets are re-scanned
+# QUANTITIES:
+#   csv_path      : Path to candidates CSV file (string)
+#   target        : Target star or event identifier (string)
+#   ra            : Right ascension in degrees (float64, deg)
+#   dec           : Declination in degrees (float64, deg)
+#   t0            : Midpoint epoch in days (float64, d)
+#   period        : Period or Einstein timescale tE in days (float64, d)
+#   depth         : Transit fractional depth or excess mag amplitude (float64)
+#   dur           : Transit or caustic anomaly duration in days (float64, d)
+#   sde           : Peak SDE or microlensing sigma significance (float64)
+#   decision      : Classification verdict string (string)
+#   image_path    : Relative PNG filename (string)
+#   fits_path     : Relative FITS filename (string)
+#   oe_ratio      : Odd/Even depth ratio (float64)
+#   box_sharpness : Transit box sharpness ratio (float64)
+#   mono_snr      : Monotransit local SNR (float64)
+#   teff_k        : Stellar effective temperature in Kelvin (float64, K)
+#   rstar_rsun    : Stellar radius in solar radii (float64, solRad)
+#   scan_mode     : Discovery scan mode identifier (string)
+# ---------------------------------------------------------------------
+def save_candidates_csv_row(
+    csv_path,
+    target,
+    ra,
+    dec,
+    t0,
+    period,
+    depth,
+    dur,
+    sde,
+    decision,
+    image_path,
+    fits_path,
+    oe_ratio=1.0,
+    box_sharpness=1.0,
+    mono_snr=0.0,
+    teff_k=0.0,
+    rstar_rsun=0.0,
+    scan_mode="transit"
+):
+    # Step 1: Read and normalize existing catalog rows excluding matching target
+    clean_target = str(target).strip().replace(" ", "_")
+    preserved_rows = []
+    seen_targets = []
+
+    if os.path.exists(csv_path):
+        f_in = open(csv_path, "r", newline="")
+        reader = csv.reader(f_in)
+        is_first = True
+        for row in reader:
+            if is_first and len(row) > 0 and row[0] == "target":
+                is_first = False
+                continue
+            is_first = False
+            if len(row) == 0:
+                continue
+            existing_target = row[0].strip().replace(" ", "_")
+            if existing_target == clean_target:
+                continue
+            if existing_target in seen_targets:
+                continue
+            norm_row = normalize_catalog_row(row)
+            if norm_row is not None:
+                preserved_rows.append(norm_row)
+                seen_targets.append(existing_target)
+        f_in.close()
+
+    # Step 2: Format new 17-column row with clean tokens
+    clean_decision = str(decision).strip().replace(" ", "_")
+    clean_mode = str(scan_mode).strip().replace(" ", "_")
+    new_row = [
+        clean_target,
+        str(round(float(ra), 4)),
+        str(round(float(dec), 4)),
+        str(round(float(t0), 4)),
+        str(round(float(period), 4)),
+        str(round(float(depth), 5)),
+        str(round(float(dur), 4)),
+        str(round(float(sde), 2)),
+        str(round(float(oe_ratio), 3)),
+        str(round(float(box_sharpness), 3)),
+        str(round(float(mono_snr), 2)),
+        str(round(float(teff_k), 1)),
+        str(round(float(rstar_rsun), 3)),
+        clean_mode,
+        clean_decision,
+        str(image_path).strip(),
+        str(fits_path).strip()
     ]
-    writer.writerow(row)
-    f.close()
+    preserved_rows.append(new_row)
+
+    # Step 3: Rewrite canonical deduplicated CSV cleanly
+    f_out = open(csv_path, "w", newline="")
+    writer = csv.writer(f_out)
+    writer.writerow(CATALOG_HEADER)
+    for out_row in preserved_rows:
+        writer.writerow(out_row)
+    f_out.close()
+
+
+# ---------------------------------------------------------------------
+# NAME: Catalog Deduplication Utility
+# FORMULA: dedup_count = len(unique_rows)
+# WHAT IT DOES: Upgrades, deduplicates, and rewrites CSV and ECSV catalogs
+# HOW IT HELPS: Cleans existing historical catalogs safely without data loss
+# QUANTITIES:
+#   csv_path  : Path to candidates CSV file (string)
+#   ecsv_path : Path to output ECSV file (string)
+#   row_count : Exact unique data row count after deduplication (integer)
+# ---------------------------------------------------------------------
+def deduplicate_catalog_files(csv_path, ecsv_path):
+    # Step 1: Parse existing CSV rows retaining latest record per target
+    if not os.path.exists(csv_path):
+        return 0
+
+    latest_by_target = {}
+    ordered_targets = []
+
+    f_in = open(csv_path, "r", newline="")
+    reader = csv.reader(f_in)
+    is_first = True
+    for row in reader:
+        if is_first and len(row) > 0 and row[0] == "target":
+            is_first = False
+            continue
+        is_first = False
+        if len(row) == 0:
+            continue
+        norm_row = normalize_catalog_row(row)
+        if norm_row is None:
+            continue
+        tgt = norm_row[0].strip().replace(" ", "_")
+        if tgt not in latest_by_target:
+            ordered_targets.append(tgt)
+        latest_by_target[tgt] = norm_row
+    f_in.close()
+
+    # Step 2: Write clean canonical 17-column CSV
+    f_out = open(csv_path, "w", newline="")
+    writer = csv.writer(f_out)
+    writer.writerow(CATALOG_HEADER)
+    for tgt in ordered_targets:
+        writer.writerow(latest_by_target[tgt])
+    f_out.close()
+
+    # Step 3: Regenerate matching ECSV 1.0 catalog
+    export_ecsv_catalog(csv_path, ecsv_path)
+
+    row_count = len(ordered_targets)
+    return row_count
 
 
 # ---------------------------------------------------------------------
 # NAME: ECSV Scientific Catalog Generator
 # FORMULA: ecsv_header = "# %ECSV 1.0\n# ---\n..."
-# WHAT IT DOES: Converts candidates CSV to Enhanced CSV (ECSV) with metadata
+# WHAT IT DOES: Converts candidates CSV to Enhanced CSV with types and units
 # HOW IT HELPS: Adheres to Astropy and NASA MAST standards for publication
 # QUANTITIES:
 #   csv_path  : Input CSV path (string)
 #   ecsv_path : Output ECSV path (string)
 # ---------------------------------------------------------------------
 def export_ecsv_catalog(csv_path, ecsv_path):
-    # Step 1: Check if input CSV exists
+    # Step 1: Verify input CSV exists
     if not os.path.exists(csv_path):
         return
 
-    # Step 2: Read CSV rows
-    f_in = open(csv_path, "r")
+    # Step 2: Read CSV rows and normalize to canonical 17-column rows
+    f_in = open(csv_path, "r", newline="")
     reader = csv.reader(f_in)
-    rows = list(reader)
+    raw_rows = list(reader)
     f_in.close()
 
-    if len(rows) == 0:
+    if len(raw_rows) == 0:
         return
 
-    # Step 3: Write Astropy ECSV metadata header
-    f_out = open(ecsv_path, "w")
+    norm_data_rows = []
+    start_idx = 0
+    if len(raw_rows[0]) > 0 and raw_rows[0][0] == "target":
+        start_idx = 1
+
+    for idx in range(start_idx, len(raw_rows)):
+        norm_r = normalize_catalog_row(raw_rows[idx])
+        if norm_r is not None:
+            norm_data_rows.append(norm_r)
+
+    # Step 3: Write Astropy ECSV 1.0 YAML header with explicit physical units
+    f_out = open(ecsv_path, "w", encoding="utf-8")
     f_out.write("# %ECSV 1.0\n")
     f_out.write("# ---\n")
     f_out.write("# datatype:\n")
     f_out.write("# - {name: target, datatype: string}\n")
-    f_out.write("# - {name: ra, datatype: float64}\n")
-    f_out.write("# - {name: dec, datatype: float64}\n")
-    f_out.write("# - {name: t0_days, datatype: float64}\n")
-    f_out.write("# - {name: period_days, datatype: float64}\n")
+    f_out.write("# - {name: ra, datatype: float64, unit: deg}\n")
+    f_out.write("# - {name: dec, datatype: float64, unit: deg}\n")
+    f_out.write("# - {name: t0_days, datatype: float64, unit: d}\n")
+    f_out.write("# - {name: period_days, datatype: float64, unit: d}\n")
     f_out.write("# - {name: depth, datatype: float64}\n")
-    f_out.write("# - {name: duration_days, datatype: float64}\n")
+    f_out.write("# - {name: duration_days, datatype: float64, unit: d}\n")
     f_out.write("# - {name: sde, datatype: float64}\n")
+    f_out.write("# - {name: oe_ratio, datatype: float64}\n")
+    f_out.write("# - {name: box_sharpness, datatype: float64}\n")
+    f_out.write("# - {name: mono_snr, datatype: float64}\n")
+    f_out.write("# - {name: teff_k, datatype: float64, unit: K}\n")
+    f_out.write("# - {name: rstar_rsun, datatype: float64, unit: solRad}\n")
+    f_out.write("# - {name: scan_mode, datatype: string}\n")
     f_out.write("# - {name: decision, datatype: string}\n")
     f_out.write("# - {name: image_path, datatype: string}\n")
     f_out.write("# - {name: fits_path, datatype: string}\n")
+    f_out.write(" ".join(CATALOG_HEADER) + "\n")
 
-    # Step 4: Write space-delimited table rows
-    for row in rows:
-        row_str = " ".join(row)
-        f_out.write(row_str + "\n")
+    # Step 4: Write space-delimited data rows cleanly
+    for data_row in norm_data_rows:
+        f_out.write(" ".join(data_row) + "\n")
 
     f_out.close()
 
 
 # ---------------------------------------------------------------------
-# NAME: FITS Binary Table HLSP Generator
-# FORMULA: hdu = fits.BinTableHDU.from_columns(columns)
-# WHAT IT DOES: Packages processed time series into standard FITS table
-# HOW IT HELPS: Produces archive-grade High-Level Science Products (HLSP)
+# NAME: TESS Transit FITS Binary Table Generator
+# FORMULA: hdu = fits.BinTableHDU.from_columns(tess_columns)
+# WHAT IT DOES: Writes standardized TESS light curve and phase table with headers
+# HOW IT HELPS: Produces dimensionless flux and error arrays with full metadata
 # QUANTITIES:
-#   fits_path : Target FITS output path (string)
-#   t         : Time array (NumPy 1D array of float64, days)
-#   f         : Normalized flux array (NumPy 1D array of float64)
-#   err       : Flux uncertainty array (NumPy 1D array of float64)
-#   target    : Target star identifier (string)
+#   fits_path    : Output FITS file path (string)
+#   t_btjd       : Time array in BTJD days (NumPy 1D array of float64, d)
+#   f_norm       : Normalized baseline flux array (NumPy 1D array, dimensionless)
+#   f_err_norm   : Normalized flux error array (NumPy 1D array, dimensionless)
+#   f_detrended  : Detrended residual flux array (NumPy 1D array, dimensionless)
+#   phase_hr     : Transit phase offset in hours (NumPy 1D array, h)
+#   target       : Target TIC identifier string (string)
+#   header_cards : Optional dictionary of scientific FITS header keywords
 # ---------------------------------------------------------------------
-def save_fits_table(fits_path, t, f, err, target):
-    # Step 1: Create FITS table columns
-    col_t = fits.Column(name="TIME", format="D", unit="BJD - 2457000", array=t)
-    col_f = fits.Column(name="PDCSAP_FLUX", format="D", unit="e-/s", array=f)
-    col_e = fits.Column(name="PDCSAP_FLUX_ERR", format="D", unit="e-/s", array=err)
+def save_transit_fits_table(
+    fits_path,
+    t_btjd,
+    f_norm,
+    f_err_norm,
+    f_detrended,
+    phase_hr,
+    target,
+    header_cards=None
+):
+    # Step 1: Create standardized TESS table columns with units
+    col_t = fits.Column(name="TIME_BTJD", format="D", unit="d", array=t_btjd)
+    col_fn = fits.Column(name="FLUX_NORM", format="D", unit="dimensionless", array=f_norm)
+    col_en = fits.Column(name="FLUX_ERR_NORM", format="D", unit="dimensionless", array=f_err_norm)
+    col_fd = fits.Column(name="FLUX_DETRENDED", format="D", unit="dimensionless", array=f_detrended)
+    col_ph = fits.Column(name="PHASE_HR", format="D", unit="h", array=phase_hr)
 
-    cols = fits.ColDefs([col_t, col_f, col_e])
+    cols = fits.ColDefs([col_t, col_fn, col_en, col_fd, col_ph])
     table_hdu = fits.BinTableHDU.from_columns(cols)
-
-    # Step 2: Set header metadata
     table_hdu.header["EXTNAME"] = "LIGHTCURVE"
-    table_hdu.header["OBJECT"] = target
+    table_hdu.header["OBJECT"] = safe_fits_card(target)
 
+    # Step 2: Populate Primary HDU metadata
     primary_hdu = fits.PrimaryHDU()
     primary_hdu.header["TELESCOP"] = "TESS"
     primary_hdu.header["CREATOR"] = "ExoHunter Scientific Pipeline"
 
-    # Step 3: Write out HDU list
+    # Step 3: Populate required TESS scientific header cards
+    if header_cards is not None:
+        cards = header_cards
+    else:
+        cards = {}
+    tess_keys = [
+        "TICID",
+        "SECTOR",
+        "RA_OBJ",
+        "DEC_OBJ",
+        "TEFF",
+        "RAD",
+        "PERIOD",
+        "T0_BTJD",
+        "DUR_HR",
+        "DEPTHPPM",
+        "SDE",
+        "OERATIO",
+        "SHARPNES",
+        "MONOSNR",
+        "DISPOS"
+    ]
+    for key in tess_keys:
+        if key in ("DISPOS", "TICID"):
+            default_t_val = "UNKNOWN"
+        else:
+            default_t_val = 0.0
+        val = cards.get(key, default_t_val)
+        safe_val = safe_fits_card(val)
+        table_hdu.header[key] = safe_val
+        if key in ("RA_OBJ", "DEC_OBJ", "TEFF", "RAD", "TICID", "SECTOR"):
+            primary_hdu.header[key] = safe_val
+
+    # Step 4: Write FITS file to disk and close HDU handle
     hdulist = fits.HDUList([primary_hdu, table_hdu])
     hdulist.writeto(fits_path, overwrite=True)
     hdulist.close()
+
+
+# ---------------------------------------------------------------------
+# NAME: Roman Microlensing FITS Binary Table Generator
+# FORMULA: hdu = fits.BinTableHDU.from_columns(roman_columns)
+# WHAT IT DOES: Writes standardized Roman lensing time series and model table
+# HOW IT HELPS: Labels telescope as ROMAN and saves PSPL residual sigma arrays
+# QUANTITIES:
+#   fits_path    : Output FITS file path (string)
+#   t_rel_d      : Relative time array in days (NumPy 1D array of float64, d)
+#   mag          : Observed magnification array (NumPy 1D array, dimensionless)
+#   mag_err      : Magnification uncertainty array (NumPy 1D array, dimensionless)
+#   pspl_model   : Fitted PSPL model array (NumPy 1D array, dimensionless)
+#   resid_sigma  : Residual significance array (NumPy 1D array, sigma)
+#   target       : Microlensing event identifier (string)
+#   header_cards : Optional dictionary of microlensing FITS header keywords
+# ---------------------------------------------------------------------
+def save_microlensing_fits_table(
+    fits_path,
+    t_rel_d,
+    mag,
+    mag_err,
+    pspl_model,
+    resid_sigma,
+    target,
+    header_cards=None
+):
+    # Step 1: Create standardized Roman binary table columns with units
+    col_t = fits.Column(name="TIME_REL_D", format="D", unit="d", array=t_rel_d)
+    col_m = fits.Column(name="MAGNIFICATION", format="D", unit="dimensionless", array=mag)
+    col_e = fits.Column(name="MAG_ERR", format="D", unit="dimensionless", array=mag_err)
+    col_p = fits.Column(name="PSPL_MODEL", format="D", unit="dimensionless", array=pspl_model)
+    col_r = fits.Column(name="RESIDUAL_SIGMA", format="D", unit="sigma", array=resid_sigma)
+
+    cols = fits.ColDefs([col_t, col_m, col_e, col_p, col_r])
+    table_hdu = fits.BinTableHDU.from_columns(cols)
+    table_hdu.header["EXTNAME"] = "LIGHTCURVE"
+    table_hdu.header["OBJECT"] = safe_fits_card(target)
+
+    # Step 2: Set Primary HDU telescope metadata to ROMAN
+    primary_hdu = fits.PrimaryHDU()
+    primary_hdu.header["TELESCOP"] = "ROMAN"
+    primary_hdu.header["CREATOR"] = "ExoHunter Scientific Pipeline"
+
+    # Step 3: Populate required Roman scientific header cards
+    if header_cards is not None:
+        cards = header_cards
+    else:
+        cards = {}
+    roman_keys = [
+        "OBJECT",
+        "RA_OBJ",
+        "DEC_OBJ",
+        "T0_D",
+        "TE_D",
+        "U0",
+        "MAX_MAG",
+        "MAX_SIG",
+        "ANOM_PTS",
+        "ANOM_HR",
+        "DISPOS"
+    ]
+    for key in roman_keys:
+        if key == "OBJECT":
+            default_v = target
+        elif key == "DISPOS":
+            default_v = "UNKNOWN"
+        else:
+            default_v = 0.0
+        val = cards.get(key, default_v)
+        safe_val = safe_fits_card(val)
+        table_hdu.header[key] = safe_val
+        if key in ("OBJECT", "RA_OBJ", "DEC_OBJ"):
+            primary_hdu.header[key] = safe_val
+
+    # Step 4: Write FITS file to disk and close HDU handle
+    hdulist = fits.HDUList([primary_hdu, table_hdu])
+    hdulist.writeto(fits_path, overwrite=True)
+    hdulist.close()
+
+
+# ---------------------------------------------------------------------
+# NAME: FITS Binary Table HLSP Compatibility Wrapper
+# FORMULA: phase_hr = zeros_like(t)
+# WHAT IT DOES: Wraps standardized TESS FITS writer for legacy 5-arg callers
+# HOW IT HELPS: Maintains compatibility with existing tests and helper scripts
+# QUANTITIES:
+#   fits_path : Target FITS output path (string)
+#   t         : Time array in days (NumPy 1D array of float64, d)
+#   f         : Normalized flux array (NumPy 1D array of float64)
+#   err       : Normalized flux error array (NumPy 1D array of float64)
+#   target    : Target star identifier (string)
+# ---------------------------------------------------------------------
+def save_fits_table(fits_path, t, f, err, target):
+    # Step 1: Delegate five-argument calls to standardized TESS FITS writer
+    zeros_ph = np.zeros_like(t, dtype=np.float64)
+    save_transit_fits_table(
+        fits_path,
+        t,
+        f,
+        err,
+        f,
+        zeros_ph,
+        target,
+        header_cards={"TICID": target, "DISPOS": "legacy"}
+    )

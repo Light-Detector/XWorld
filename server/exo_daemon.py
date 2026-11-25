@@ -1,8 +1,8 @@
 # =====================================================================
 # FILE: exo_daemon.py
-# WHAT IT IS: Standard library web server and background process manager
-# WHAT IT DOES: Serves the web dashboard, exports data, and handles scanning runs
-# HOW IT HELPS: Provides detached HTTP interface without importing heavy science libraries
+# WHAT IT IS: Standard library HTTP server and background daemon manager
+# WHAT IT DOES: Serves dashboard UI, REST APIs, offline reports, and ZIP bundles
+# HOW IT HELPS: Runs lightweight web control center without scientific library RAM
 # =====================================================================
 
 import os
@@ -14,11 +14,15 @@ import secrets
 import io
 import zipfile
 import csv
+import base64
+import html
+import shutil
+import datetime
 import subprocess
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-# Base directory for the active project
+# Base project directory
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
@@ -27,27 +31,46 @@ from xworlds import config
 
 # Data and catalog paths
 CANDIDATES_CSV = config.CANDIDATES_CSV
+CANDIDATES_BACKUP_CSV = os.path.join(config.DATA_DIR, "candidates_backup.csv")
 STATE_JSON = config.STATE_JSON
 ECSV_FILE = config.CANDIDATES_ECSV
 INDEX_HTML = config.INDEX_HTML
 LOG_FILE = config.LOG_FILE
 
-# PID and security token paths
+# Process management PID and token paths
 PID_DAEMON = config.PID_DAEMON
 LOCAL_PID_DAEMON = config.LOCAL_PID_DAEMON
+PID_WORKER = config.PID_WORKER
+LOCAL_PID_WORKER = config.LOCAL_PID_WORKER
 AUTH_TOKEN_FILE = os.path.join(config.DATA_DIR, ".exo_daemon.token")
+
+
+# ---------------------------------------------------------------------
+# NAME: Indian Standard Time ISO String Builder
+# FORMULA: ist_now = utc_now + timedelta(hours=5, minutes=30)
+# WHAT IT DOES: Returns current Indian Standard Time timestamp string
+# HOW IT HELPS: Keeps state.json timestamps strictly consistent in +05:30 IST
+# QUANTITIES:
+#   iso_ist : ISO-8601 IST datetime string (string)
+# ---------------------------------------------------------------------
+def get_ist_iso_timestamp():
+    # Step 1: Compute UTC+05:30 offset cleanly with standard library
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist_tz)
+    iso_ist = now_ist.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+    return iso_ist
 
 
 # ---------------------------------------------------------------------
 # NAME: Security Authentication Token Management
 # FORMULA: token = secrets.token_hex(16)
-# WHAT IT DOES: Reads existing token from disk or generates a new 16-byte hex token
-# HOW IT HELPS: Secures administrative shutdown and process management endpoints
+# WHAT IT DOES: Reads existing token from disk or creates a new 16-byte token
+# HOW IT HELPS: Secures administrative shutdown endpoint access
 # QUANTITIES:
-#   token : Authentication token string (string)
+#   token : Hexadecimal authentication token string (string)
 # ---------------------------------------------------------------------
 def get_or_create_token():
-    # Step 1: Check if token already exists
+    # Step 1: Return existing token when present
     if os.path.exists(AUTH_TOKEN_FILE):
         try:
             f = open(AUTH_TOKEN_FILE, "r")
@@ -58,10 +81,8 @@ def get_or_create_token():
         except Exception:
             pass
 
-    # Step 2: Generate new cryptographically secure token
+    # Step 2: Generate new token and restrict file permissions
     token = secrets.token_hex(16)
-
-    # Step 3: Write token to disk with restricted permissions
     try:
         f = open(AUTH_TOKEN_FILE, "w")
         f.write(token)
@@ -75,15 +96,15 @@ def get_or_create_token():
 
 # ---------------------------------------------------------------------
 # NAME: Stale Daemon Process Cleanup
-# FORMULA: is_alive = (os.kill(old_pid, 0) == 0)
-# WHAT IT DOES: Terminates previously running daemon instances and clears locks
-# HOW IT HELPS: Prevents port 8080 conflicts and duplicate daemons
+# FORMULA: kill(old_pid, SIGTERM)
+# WHAT IT DOES: Terminates older daemon instances before binding port 8080
+# HOW IT HELPS: Prevents address-in-use conflicts during daemon startup
 # QUANTITIES:
-#   pf      : Path to PID file (string)
-#   old_pid : PID of old process (integer)
+#   pf      : PID file path (string)
+#   old_pid : Integer PID of previous instance (integer)
 # ---------------------------------------------------------------------
 def stop_previous_daemon_instances():
-    # Step 1: Check both global and local PID files
+    # Step 1: Scan both /tmp and local data PID files
     pid_files = [PID_DAEMON, LOCAL_PID_DAEMON]
     cur_pid = os.getpid()
 
@@ -104,42 +125,435 @@ def stop_previous_daemon_instances():
 
 
 # ---------------------------------------------------------------------
+# NAME: Candidate CSV Standard Parser
+# FORMULA: records = parse(candidates.csv)
+# WHAT IT DOES: Parses candidates.csv into normalized 17-field dictionaries
+# HOW IT HELPS: Unifies JSON API, offline HTML report, and ZIP index generation
+# QUANTITIES:
+#   records : List of normalized candidate dictionaries (list)
+# ---------------------------------------------------------------------
+def parse_candidates_dicts():
+    # Step 1: Return empty list if catalog file is missing
+    if not os.path.exists(CANDIDATES_CSV):
+        return []
+
+    records = []
+    seen_targets = []
+    f_in = open(CANDIDATES_CSV, "r", newline="", encoding="utf-8")
+    reader = csv.reader(f_in)
+    is_header = True
+
+    for row in reader:
+        if is_header and len(row) > 0 and row[0] == "target":
+            is_header = False
+            continue
+        is_header = False
+        if len(row) == 0:
+            continue
+
+        # Step 2: Normalize 17-column, 11-column, and 9-column rows uniformly
+        n_cols = len(row)
+        if n_cols >= 17:
+            rec = {
+                "target": row[0],
+                "ra": row[1],
+                "dec": row[2],
+                "t0_days": row[3],
+                "period_days": row[4],
+                "depth": row[5],
+                "duration_days": row[6],
+                "sde": row[7],
+                "oe_ratio": row[8],
+                "box_sharpness": row[9],
+                "mono_snr": row[10],
+                "teff_k": row[11],
+                "rstar_rsun": row[12],
+                "scan_mode": row[13],
+                "decision": row[14],
+                "image_path": row[15],
+                "fits_path": row[16]
+            }
+        elif n_cols == 11:
+            mode_val = "transit"
+            if "TOI_" in row[0]:
+                mode_val = "sibling"
+            elif "ROMAN" in row[0] or "microlensing" in row[8]:
+                mode_val = "microlensing"
+            elif row[0].startswith("TIC_"):
+                mode_val = "sector"
+
+            rec = {
+                "target": row[0],
+                "ra": row[1],
+                "dec": row[2],
+                "t0_days": row[3],
+                "period_days": row[4],
+                "depth": row[5],
+                "duration_days": row[6],
+                "sde": row[7],
+                "oe_ratio": "1.0",
+                "box_sharpness": "1.0",
+                "mono_snr": "0.0",
+                "teff_k": "0.0",
+                "rstar_rsun": "0.0",
+                "scan_mode": mode_val,
+                "decision": row[8],
+                "image_path": row[9],
+                "fits_path": row[10]
+            }
+        elif n_cols == 9:
+            rec = {
+                "target": row[0],
+                "ra": row[1],
+                "dec": row[2],
+                "t0_days": row[3],
+                "period_days": row[5],
+                "depth": row[4],
+                "duration_days": "0.0",
+                "sde": "0.0",
+                "oe_ratio": "1.0",
+                "box_sharpness": "1.0",
+                "mono_snr": "0.0",
+                "teff_k": "0.0",
+                "rstar_rsun": "0.0",
+                "scan_mode": "legacy",
+                "decision": row[6],
+                "image_path": row[7],
+                "fits_path": row[8]
+            }
+        else:
+            continue
+
+        t_key = rec["target"].strip()
+        if t_key in seen_targets:
+            # Replace older row with newest row in place
+            new_list = []
+            for old_item in records:
+                if old_item["target"].strip() != t_key:
+                    new_list.append(old_item)
+            records = new_list
+        else:
+            seen_targets.append(t_key)
+        records.append(rec)
+
+    f_in.close()
+    return records
+
+
+# ---------------------------------------------------------------------
+# NAME: Runtime State Dictionary Loader
+# FORMULA: st["candidates_count"] = len(parse_candidates_dicts())
+# WHAT IT DOES: Reads state.json and keeps candidates_count synchronized
+# HOW IT HELPS: Ensures dashboard status and unique catalog counts always match
+# QUANTITIES:
+#   st : Validated pipeline state dictionary (dict)
+# ---------------------------------------------------------------------
+def load_synchronized_state():
+    # Step 1: Load existing JSON file or build default idle state
+    st = {}
+    if os.path.exists(STATE_JSON):
+        try:
+            f = open(STATE_JSON, "r", encoding="utf-8")
+            st = json.load(f)
+            f.close()
+        except Exception:
+            st = {}
+
+    # Step 2: Populate required default keys cleanly
+    if "project" not in st:
+        st["project"] = config.PROJECT_NAME
+    if "status" not in st:
+        st["status"] = "idle"
+    if "mode" not in st:
+        st["mode"] = "sibling"
+    if "current_target" not in st:
+        st["current_target"] = "none"
+    if "sector" not in st:
+        st["sector"] = 55
+    if "offset" not in st:
+        st["offset"] = 0
+    if "targets" not in st:
+        st["targets"] = 1
+    if "custom_url" not in st:
+        st["custom_url"] = ""
+    if "offline" not in st:
+        st["offline"] = False
+    if "active_url" not in st:
+        st["active_url"] = ""
+
+    iso_ist = get_ist_iso_timestamp()
+    if "last_update" not in st or str(st["last_update"]).endswith("Z"):
+        st["last_update"] = iso_ist
+    if "last_scan" not in st or str(st["last_scan"]).endswith("Z"):
+        st["last_scan"] = st["last_update"]
+
+    records = parse_candidates_dicts()
+    st["candidates_count"] = len(records)
+    st["base_path"] = config.BASE_DIR
+
+    return st
+
+
+# ---------------------------------------------------------------------
+# NAME: Runtime State File Updater
+# FORMULA: state_json = merge(existing_state, updates)
+# WHAT IT DOES: Merges updates into state.json using consistent IST timestamps
+# HOW IT HELPS: Saves UI parameters and worker status cleanly from daemon calls
+# QUANTITIES:
+#   updates : Dictionary of fields to write to state.json (dict)
+# ---------------------------------------------------------------------
+def save_state_updates(updates):
+    # Step 1: Read current state
+    st = load_synchronized_state()
+    for k, v in updates.items():
+        st[k] = v
+
+    st["last_update"] = get_ist_iso_timestamp()
+
+    # Step 2: Persist updated state safely
+    f_out = open(STATE_JSON, "w", encoding="utf-8")
+    json.dump(st, f_out, indent=2)
+    f_out.close()
+
+
+# ---------------------------------------------------------------------
+# NAME: Static Offline HTML Discovery Report Generator
+# FORMULA: html_doc = static_template + embedded_cards
+# WHAT IT DOES: Builds standalone HTML with embedded Base64 plots or ZIP links
+# HOW IT HELPS: Eliminates broken fetch calls when opened offline on phone or PC
+# QUANTITIES:
+#   relative_paths : True for ZIP relative exports/ paths, False for Base64 PNGs
+#   html_bytes     : Encoded UTF-8 HTML document bytes (bytes)
+# ---------------------------------------------------------------------
+def build_offline_report_html(relative_paths=False):
+    # Step 1: Load normalized candidates newest-first
+    records = parse_candidates_dicts()
+    reversed_records = []
+    idx = len(records) - 1
+    while idx >= 0:
+        reversed_records.append(records[idx])
+        idx = (idx - 1)
+
+    gen_time = get_ist_iso_timestamp()
+    cards_html = []
+
+    for rec in reversed_records:
+        target_esc = html.escape(rec["target"])
+        dec_raw = rec["decision"]
+        dec_esc = html.escape(dec_raw)
+        mode_raw = rec["scan_mode"]
+
+        # Choose left stripe and tag color class
+        card_cls = "card"
+        tag_cls = "tag"
+        if "planet" in dec_raw or "sibling" in dec_raw or "monotransit" in dec_raw:
+            card_cls = "card card-planet"
+            tag_cls = "tag tag-planet"
+        elif "microlensing" in dec_raw or "anomaly" in dec_raw:
+            card_cls = "card card-anomaly"
+            tag_cls = "tag tag-anomaly"
+        elif "rejected" in dec_raw:
+            card_cls = "card card-rejected"
+            tag_cls = "tag tag-rejected"
+
+        is_micro = False
+        if "microlensing" in dec_raw or "anomaly" in dec_raw or mode_raw == "microlensing":
+            is_micro = True
+
+        # Format metric cells appropriately for transit vs microlensing
+        if is_micro:
+            try:
+                amp_val = float(rec["depth"])
+                peak_mag = (1.0 + amp_val)
+                amp_text = str(round(peak_mag, 2)) + "x Peak (+" + str(round(amp_val, 2)) + "x Amp)"
+            except Exception:
+                amp_text = html.escape(rec["depth"])
+            try:
+                anom_hr = (float(rec["duration_days"]) * 24.0)
+                dur_text = str(round(anom_hr, 2)) + " h"
+            except Exception:
+                dur_text = html.escape(rec["duration_days"])
+
+            lbl_p = "Timescale tE (d)"
+            lbl_d = "Magnification Peak"
+            lbl_dur = "Anomaly Duration"
+            lbl_sig = "Peak Deviation"
+            sig_val = html.escape(rec["sde"]) + " sigma"
+        else:
+            try:
+                dep_val = float(rec["depth"])
+                pct_val = round(dep_val * 100.0, 3)
+                ppm_val = int(round(dep_val * 1000000.0))
+                amp_text = str(pct_val) + "% (" + str(ppm_val) + " ppm)"
+            except Exception:
+                amp_text = html.escape(rec["depth"])
+            try:
+                dur_hr = (float(rec["duration_days"]) * 24.0)
+                dur_text = str(round(dur_hr, 2)) + " h"
+            except Exception:
+                dur_text = html.escape(rec["duration_days"])
+
+            lbl_p = "Period (d)"
+            lbl_d = "Transit Depth"
+            lbl_dur = "Duration"
+            lbl_sig = "BLS SDE"
+            sig_val = html.escape(rec["sde"])
+
+        # Resolve image source: Base64 inline or relative exports/ path
+        img_name = os.path.basename(rec["image_path"])
+        fits_name = os.path.basename(rec["fits_path"])
+        img_html = ""
+        fits_html = ""
+
+        if relative_paths:
+            if len(img_name) > 0 and img_name != "none.png":
+                rel_img = "exports/" + html.escape(img_name)
+                img_html = "<img class='plot-img' src='" + rel_img + "' alt='Diagnostic Plot'>"
+            if len(fits_name) > 0 and fits_name != "none.fits":
+                rel_fits = "exports/" + html.escape(fits_name)
+                fits_html = "<a class='file-link' href='" + rel_fits + "'>Download HLSP FITS</a>"
+        else:
+            full_img_path = os.path.join(config.EXPORTS_DIR, img_name)
+            if len(img_name) > 0 and os.path.exists(full_img_path):
+                f_img = open(full_img_path, "rb")
+                img_b64 = base64.b64encode(f_img.read()).decode("ascii")
+                f_img.close()
+                img_html = "<img class='plot-img' src='data:image/png;base64," + img_b64 + "' alt='Diagnostic Plot'>"
+            if len(fits_name) > 0:
+                fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
+
+        card_block = (
+            "<div class='" + card_cls + "'>"
+            + "<div class='card-header'>"
+            + "<div class='card-title'>" + target_esc + "</div>"
+            + "<span class='" + tag_cls + "'>" + dec_esc + "</span>"
+            + "</div>"
+            + "<div class='metrics-grid'>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_p + "</span><span class='metric-val'>" + html.escape(rec["period_days"]) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + html.escape(rec["t0_days"]) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_d + "</span><span class='metric-val'>" + amp_text + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_dur + "</span><span class='metric-val'>" + dur_text + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_sig + "</span><span class='metric-val'>" + sig_val + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + html.escape(rec["oe_ratio"]) + " | " + html.escape(rec["box_sharpness"]) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(rec["ra"]) + ", " + html.escape(rec["dec"]) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + html.escape(rec["teff_k"]) + "</span></div>"
+            + "</div>"
+            + img_html
+            + "<div class='card-links'>" + fits_html + "</div>"
+            + "</div>"
+        )
+        cards_html.append(card_block)
+
+    if len(cards_html) == 0:
+        cards_body = "<p class='subtitle'>No candidate rows in catalog.</p>"
+    else:
+        cards_body = "\n".join(cards_html)
+
+    full_html = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XWorlds Offline Discovery Report</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { background: #0d1117; color: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 12px; line-height: 1.4; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { color: #58a6ff; font-size: 20px; margin: 0 0 4px 0; }
+    .subtitle { color: #8b949e; font-size: 13px; margin: 0 0 12px 0; }
+    .card { background: #161b22; border: 1px solid #30363d; border-left: 4px solid #8b949e; border-radius: 8px; padding: 12px; margin-bottom: 14px; }
+    .card-planet { border-left-color: #3fb950; }
+    .card-anomaly { border-left-color: #f0883e; }
+    .card-rejected { border-left-color: #f85149; }
+    .card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+    .card-title { font-size: 15px; font-weight: 700; color: #f0f6fc; word-break: break-word; }
+    .tag { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; background: #30363d; color: #c9d1d9; white-space: nowrap; }
+    .tag-planet { background: #23863633; color: #3fb950; }
+    .tag-anomaly { background: #f0883e33; color: #f0883e; }
+    .tag-rejected { background: #da363333; color: #f85149; }
+    .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-size: 12px; margin-bottom: 10px; }
+    .metric-item { background: #0d1117; border: 1px solid #21262d; border-radius: 4px; padding: 5px 7px; }
+    .metric-label { color: #8b949e; font-size: 10px; display: block; }
+    .metric-val { color: #f0f6fc; font-weight: 600; }
+    .plot-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid #30363d; display: block; margin-bottom: 8px; }
+    .file-link { color: #58a6ff; font-size: 12px; font-weight: 600; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>XWorlds Scientific Discovery Report</h1>
+    <p class="subtitle">Static Offline Export | Candidates: """ + str(len(reversed_records)) + """ | Generated: """ + html.escape(gen_time) + """</p>
+    """ + cards_body + """
+  </div>
+</body>
+</html>
+"""
+    html_bytes = full_html.encode("utf-8")
+    return html_bytes
+
+
+# ---------------------------------------------------------------------
 # NAME: In-Memory Results Archive Generator
 # FORMULA: zip_bytes = buffer.getvalue()
-# WHAT IT DOES: Compresses all candidate catalogs, state, and reports to a zip buffer
-# HOW IT HELPS: Allows instant download of full discovery bundle in a single file
+# WHAT IT DOES: Packages catalogs, state, offline relative HTML, and exports in ZIP
+# HOW IT HELPS: Ensures unzipped discovery packages render cleanly offline
 # QUANTITIES:
 #   buf       : In-memory byte buffer (io.BytesIO)
-#   zip_bytes : Compressed zip file bytes (bytes)
+#   zip_bytes : Compressed zip archive bytes (bytes)
 # ---------------------------------------------------------------------
 def build_dynamic_zip_export():
     buf = io.BytesIO()
     zf = zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED)
 
+    # Step 1: Write cumulative CSV, ECSV, and synchronized state JSON
     files_map = {
         "candidates.csv": config.CANDIDATES_CSV,
         "state.json": config.STATE_JSON,
         "candidates_scientific.ecsv": config.CANDIDATES_ECSV,
-        "index.html": config.INDEX_HTML,
     }
-
     for fn, fp in files_map.items():
         if os.path.exists(fp):
             zf.write(fp, arcname=fn)
         else:
-            dummy_content = "# Data file: " + fn + "\n"
-            zf.writestr(fn, dummy_content)
+            zf.writestr(fn, "# Data file: " + fn + "\n")
 
+    # Step 2: Generate self-contained offline index.html using relative exports/ links
+    offline_zip_html = build_offline_report_html(relative_paths=True)
+    zf.writestr("index.html", offline_zip_html)
+
+    # Step 3: Add all PNG plots and HLSP FITS files under exports/
     if os.path.exists(config.EXPORTS_DIR):
         for root_dir, _, filenames in os.walk(config.EXPORTS_DIR):
             for fn in filenames:
                 if fn != ".gitkeep":
                     fpath = os.path.join(root_dir, fn)
-                    zf.write(fpath, arcname=os.path.join("exports", fn))
+                    zf.write(fpath, arcname=("exports/" + fn))
 
     zf.close()
     zip_bytes = buf.getvalue()
     return zip_bytes
+
+
+# ---------------------------------------------------------------------
+# NAME: HTTP Response Write Helper
+# FORMULA: headers + body -> socket
+# WHAT IT DOES: Sends status code, content headers, and byte payload cleanly
+# HOW IT HELPS: Eliminates repetitive header boilerplate across API routes
+# QUANTITIES:
+#   handler      : Active BaseHTTPRequestHandler instance
+#   content_type : MIME Content-Type string (string)
+#   body_bytes   : Response payload bytes (bytes)
+#   status_code  : HTTP status integer (integer)
+#   disposition  : Optional Content-Disposition header value or None
+# ---------------------------------------------------------------------
+def send_bytes_response(handler, content_type, body_bytes, status_code=200, disposition=None):
+    handler.send_response(status_code)
+    handler.send_header("Content-Type", content_type)
+    if disposition is not None:
+        handler.send_header("Content-Disposition", disposition)
+    handler.send_header("Content-Length", str(len(body_bytes)))
+    handler.end_headers()
+    handler.wfile.write(body_bytes)
 
 
 # ---------------------------------------------------------------------
@@ -155,11 +569,9 @@ class ExoHandler(SimpleHTTPRequestHandler):
         super().__init__(*a, directory=config.WEB_DIR, **kw)
 
     def log_message(self, *a):
-        # Suppress noisy console log lines
         pass
 
     def end_headers(self):
-        # Defensive HTTP security headers
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
@@ -169,42 +581,29 @@ class ExoHandler(SimpleHTTPRequestHandler):
         u = urlparse(self.path)
         p = u.path
 
-        # Step 1: Root and Index HTML endpoint
+        # Route 1: Live Web Dashboard HTML
         if p in ("/", "/index.html"):
             if os.path.exists(INDEX_HTML):
                 f = open(INDEX_HTML, "rb")
                 html_bytes = f.read()
                 f.close()
             else:
-                html_str = "<html><body style='background:#121212;color:#fff;'><h2>Exoplanet Control Center</h2><p>Server running.</p></body></html>"
-                html_bytes = html_str.encode("utf-8")
+                html_bytes = b"<html><body><h2>XWorlds</h2></body></html>"
+            send_bytes_response(self, "text/html; charset=utf-8", html_bytes)
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html_bytes)))
-            self.end_headers()
-            self.wfile.write(html_bytes)
-
-        # Step 2: Pipeline state JSON endpoint
+        # Route 2: Synchronized State JSON endpoint
         elif p == "/api/state":
-            if os.path.exists(STATE_JSON):
-                try:
-                    f = open(STATE_JSON, "r")
-                    st = json.load(f)
-                    f.close()
-                except Exception:
-                    st = {"status": "idle", "candidates_count": 0}
-            else:
-                st = {"status": "idle", "candidates_count": 0}
-
+            st = load_synchronized_state()
             state_bytes = json.dumps(st, indent=2).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(state_bytes)))
-            self.end_headers()
-            self.wfile.write(state_bytes)
+            send_bytes_response(self, "application/json", state_bytes)
 
-        # Step 3: Raw candidates CSV endpoint
+        # Route 3: Normalized Candidate Catalog JSON endpoint
+        elif p == "/api/candidates_json":
+            records = parse_candidates_dicts()
+            json_bytes = json.dumps(records).encode("utf-8")
+            send_bytes_response(self, "application/json", json_bytes)
+
+        # Route 4: Raw Candidates CSV endpoint
         elif p == "/api/candidates":
             if os.path.exists(CANDIDATES_CSV):
                 f = open(CANDIDATES_CSV, "rb")
@@ -212,70 +611,44 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 f.close()
             else:
                 csv_bytes = b"target,decision\n"
+            send_bytes_response(self, "text/csv; charset=utf-8", csv_bytes)
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Length", str(len(csv_bytes)))
-            self.end_headers()
-            self.wfile.write(csv_bytes)
-
-        # Step 4: ECSV scientific format download endpoint
+        # Route 5: ECSV Scientific Catalog Download
         elif p == "/api/export_ecsv":
             if os.path.exists(ECSV_FILE):
                 f = open(ECSV_FILE, "rb")
                 ecsv_bytes = f.read()
                 f.close()
-            elif os.path.exists(CANDIDATES_CSV):
-                lines = [
-                    "# %ECSV 1.0",
-                    "# ---",
-                    "# datatype:",
-                    "# - {name: target, datatype: string}",
-                    "# - {name: decision, datatype: string}"
-                ]
-                f = open(CANDIDATES_CSV, "r")
-                reader = csv.reader(f)
-                for row in reader:
-                    lines.append(" ".join(row))
-                f.close()
-                ecsv_bytes = "\n".join(lines).encode("utf-8")
             else:
                 ecsv_bytes = b"# %ECSV 1.0\n# ---\ntarget decision\n"
+            send_bytes_response(
+                self,
+                "text/plain; charset=utf-8",
+                ecsv_bytes,
+                disposition='attachment; filename="candidates_scientific.ecsv"'
+            )
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="candidates_scientific.ecsv"')
-            self.send_header("Content-Length", str(len(ecsv_bytes)))
-            self.end_headers()
-            self.wfile.write(ecsv_bytes)
-
-        # Step 5: Export HTML dashboard endpoint
+        # Route 6: Self-Contained Offline HTML Report (Base64 plots, zero fetch)
         elif p == "/api/export_html":
-            if os.path.exists(INDEX_HTML):
-                f = open(INDEX_HTML, "rb")
-                html_bytes = f.read()
-                f.close()
-            else:
-                html_bytes = b"<!DOCTYPE html><html><body><h2>Exoplanet Candidates</h2></body></html>"
+            offline_bytes = build_offline_report_html(relative_paths=False)
+            send_bytes_response(
+                self,
+                "text/html; charset=utf-8",
+                offline_bytes,
+                disposition='attachment; filename="candidates_export.html"'
+            )
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Disposition", 'attachment; filename="candidates_export.html"')
-            self.send_header("Content-Length", str(len(html_bytes)))
-            self.end_headers()
-            self.wfile.write(html_bytes)
-
-        # Step 6: Full ZIP bundle export endpoint
+        # Route 7: Complete Discovery ZIP Bundle
         elif p == "/api/export_zip":
             zip_bytes = build_dynamic_zip_export()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", 'attachment; filename="exoplanet_results.zip"')
-            self.send_header("Content-Length", str(len(zip_bytes)))
-            self.end_headers()
-            self.wfile.write(zip_bytes)
+            send_bytes_response(
+                self,
+                "application/zip",
+                zip_bytes,
+                disposition='attachment; filename="exoplanet_results.zip"'
+            )
 
-        # Step 7: Trigger worker scan endpoint with validated parameters
+        # Route 8: Launch Worker Discovery Scan
         elif p == "/api/scan":
             params = parse_qs(u.query)
             raw_mode = params.get("mode", ["sibling"])[0]
@@ -302,6 +675,18 @@ class ExoHandler(SimpleHTTPRequestHandler):
             custom_url = params.get("custom_url", [""])[0].strip()
             use_offline = params.get("offline", ["0"])[0] in ("1", "true")
 
+            save_state_updates(
+                {
+                    "mode": scan_mode,
+                    "sector": scan_sector,
+                    "offset": scan_offset,
+                    "targets": scan_targets,
+                    "custom_url": custom_url,
+                    "offline": use_offline,
+                    "status": "running"
+                }
+            )
+
             worker_script = os.path.join(config.SERVER_DIR, "exo_worker.py")
             cmd = [
                 sys.executable,
@@ -313,7 +698,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 "--offset",
                 str(scan_offset),
                 "--targets",
-                str(scan_targets),
+                str(scan_targets)
             ]
             if custom_url.startswith("https://"):
                 cmd.extend(["--custom-url", custom_url])
@@ -322,14 +707,73 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
             subprocess.Popen(cmd)
             msg = "OK: Worker scan launched (mode=" + scan_mode + ", targets=" + str(scan_targets) + ")\n"
-            resp_bytes = msg.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(resp_bytes)))
-            self.end_headers()
-            self.wfile.write(resp_bytes)
+            send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
 
-        # Step 7b: Live worker log streaming endpoint
+        # Route 9: Stop Active Worker Scan Only (Daemon Remains Running)
+        elif p == "/api/stop_scan":
+            killed_count = 0
+            pids_to_stop = []
+            for pf in (PID_WORKER, LOCAL_PID_WORKER):
+                if os.path.exists(pf):
+                    try:
+                        f_p = open(pf, "r")
+                        val = int(f_p.read().strip())
+                        f_p.close()
+                        if val > 1 and val not in pids_to_stop:
+                            pids_to_stop.append(val)
+                        os.unlink(pf)
+                    except Exception:
+                        pass
+
+            st = load_synchronized_state()
+            state_pid = st.get("pid")
+            if isinstance(state_pid, int) and state_pid > 1 and state_pid not in pids_to_stop:
+                pids_to_stop.append(state_pid)
+
+            cur_daemon_pid = os.getpid()
+            for wpid in pids_to_stop:
+                if wpid != cur_daemon_pid:
+                    try:
+                        os.kill(wpid, signal.SIGTERM)
+                        killed_count = (killed_count + 1)
+                    except Exception:
+                        pass
+
+            save_state_updates({"status": "idle", "pid": None, "current_target": "none"})
+            msg = "OK: Stopped active worker scan processes (" + str(killed_count) + ")\n"
+            send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
+
+        # Route 10: Clear Candidate Cards With Automatic CSV Backup
+        elif p == "/api/clear":
+            if os.path.exists(CANDIDATES_CSV):
+                try:
+                    shutil.copy2(CANDIDATES_CSV, CANDIDATES_BACKUP_CSV)
+                except Exception:
+                    pass
+                header_line = (
+                    "target,ra,dec,t0_days,period_days,depth,duration_days,sde,"
+                    + "oe_ratio,box_sharpness,mono_snr,teff_k,rstar_rsun,"
+                    + "scan_mode,decision,image_path,fits_path\n"
+                )
+                f_c = open(CANDIDATES_CSV, "w", encoding="utf-8")
+                f_c.write(header_line)
+                f_c.close()
+
+            save_state_updates({"candidates_count": 0})
+            send_bytes_response(self, "text/plain; charset=utf-8", b"OK: Cards cleared (backup saved)\n")
+
+        # Route 11: Restore Previous Candidate Cards From Backup CSV
+        elif p == "/api/restore":
+            if os.path.exists(CANDIDATES_BACKUP_CSV):
+                shutil.copy2(CANDIDATES_BACKUP_CSV, CANDIDATES_CSV)
+                restored_count = len(parse_candidates_dicts())
+                save_state_updates({"candidates_count": restored_count})
+                msg = "OK: Restored " + str(restored_count) + " candidate rows\n"
+            else:
+                msg = "No backup file available to restore.\n"
+            send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
+
+        # Route 12: Stream Live Worker IST Logs
         elif p == "/api/logs":
             if os.path.exists(LOG_FILE):
                 try:
@@ -342,15 +786,9 @@ class ExoHandler(SimpleHTTPRequestHandler):
                     log_text = "Log read error.\n"
             else:
                 log_text = "No worker logs recorded. Start a scan to view IST telemetry.\n"
+            send_bytes_response(self, "text/plain; charset=utf-8", log_text.encode("utf-8"))
 
-            log_bytes = log_text.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Length", str(len(log_bytes)))
-            self.end_headers()
-            self.wfile.write(log_bytes)
-
-        # Step 8: Clean shutdown endpoint
+        # Route 13: Graceful Daemon Shutdown
         elif p == "/api/stop":
             params = parse_qs(u.query)
             token = params.get("token", [None])[0]
@@ -359,30 +797,23 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
             expected_token = get_or_create_token()
             if token and not secrets.compare_digest(token, expected_token):
-                self.send_response(401)
-                self.end_headers()
-                self.wfile.write(b"Unauthorized: Invalid token.")
+                send_bytes_response(self, "text/plain", b"Unauthorized: Invalid token.", status_code=401)
                 return
 
-            resp_bytes = b"OK: Daemon shutting down\n"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(resp_bytes)))
-            self.end_headers()
-            self.wfile.write(resp_bytes)
-
+            send_bytes_response(self, "text/plain", b"OK: Daemon shutting down cleanly\n")
             for pf in (PID_DAEMON, LOCAL_PID_DAEMON):
                 if os.path.exists(pf):
                     try:
                         os.unlink(pf)
                     except Exception:
                         pass
-
             os.kill(os.getpid(), signal.SIGTERM)
 
-        # Step 9: Serve static assets (images, fits) safely
+        # Route 14: Serve Static Plots, FITS Files, and Web Assets Safely
         else:
             filename = p.lstrip("/")
+            if filename.startswith("exports/"):
+                filename = filename[len("exports/"):]
             export_path = os.path.join(config.EXPORTS_DIR, filename)
             data_path = os.path.join(config.DATA_DIR, filename)
             web_path = os.path.join(config.WEB_DIR, filename)
@@ -395,17 +826,18 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 target_path = web_path
 
             if target_path:
-                self.send_response(200)
                 if filename.endswith(".png"):
-                    self.send_header("Content-Type", "image/png")
+                    ctype = "image/png"
                 elif filename.endswith(".fits"):
-                    self.send_header("Content-Type", "application/fits")
+                    ctype = "application/fits"
                 elif filename.endswith(".csv"):
-                    self.send_header("Content-Type", "text/csv")
+                    ctype = "text/csv"
                 elif filename.endswith(".html"):
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    ctype = "text/html; charset=utf-8"
                 else:
-                    self.send_header("Content-Type", "application/octet-stream")
+                    ctype = "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(os.path.getsize(target_path)))
                 self.end_headers()
                 with open(target_path, "rb") as f:
@@ -419,35 +851,29 @@ class ExoHandler(SimpleHTTPRequestHandler):
 # NAME: POSIX Double-Fork Process Detachment
 # FORMULA: child_pid = os.fork()
 # WHAT IT DOES: Double-forks current process and redirects stdio to /dev/null
-# HOW IT HELPS: Runs server as an independent background daemon in PRoot
+# HOW IT HELPS: Runs HTTP server independently in mobile PRoot background
 # QUANTITIES:
 #   pid_str : Process ID of active daemon (string)
 # ---------------------------------------------------------------------
 def run_double_fork_daemon():
-    # Step 1: Clean up any previous running instances
     get_or_create_token()
     stop_previous_daemon_instances()
 
-    # Step 2: First fork to detach from parent
     first_pid = os.fork()
     if first_pid > 0:
         sys.exit(0)
 
-    # Step 3: Create new process session
     os.setsid()
 
-    # Step 4: Second fork to prevent acquiring controlling terminal
     second_pid = os.fork()
     if second_pid > 0:
         sys.exit(0)
 
-    # Step 5: Redirect standard file descriptors to /dev/null
     devnull_fd = os.open(os.devnull, os.O_RDWR)
     os.dup2(devnull_fd, 0)
     os.dup2(devnull_fd, 1)
     os.dup2(devnull_fd, 2)
 
-    # Step 6: Record PID in global and local PID files
     pid_str = str(os.getpid())
     try:
         f = open(PID_DAEMON, "w")
@@ -464,7 +890,6 @@ def run_double_fork_daemon():
     except Exception:
         pass
 
-    # Step 7: Launch HTTP server
     server = HTTPServer(("127.0.0.1", 8080), ExoHandler)
     server.serve_forever()
 

@@ -1,8 +1,8 @@
 # =====================================================================
 # FILE: data_fetch.py
 # WHAT IT IS: NASA data retrieval and TAP archive integration module
-# WHAT IT DOES: Slices manifests with curl, checks novelty, and loads FITS to RAM
-# HOW IT HELPS: Fetches observations reliably on mobile connections without disk wear
+# WHAT IT DOES: Slices manifests, queries TOI catalogs, and streams FITS to RAM
+# HOW IT HELPS: Acquires real telescope observations safely over mobile links
 # =====================================================================
 
 import os
@@ -23,8 +23,8 @@ except ImportError:
 # ---------------------------------------------------------------------
 # NAME: Byte-Range Manifest Slicing
 # FORMULA: span = (end_byte - start_byte) + 1
-# WHAT IT DOES: Downloads a specific byte slice of a remote manifest file using curl
-# HOW IT HELPS: Avoids downloading multi-megabyte sector files over mobile networks
+# WHAT IT DOES: Downloads a specific byte slice of a remote manifest via curl
+# HOW IT HELPS: Avoids downloading multi-megabyte sector files over mobile links
 # QUANTITIES:
 #   url        : Target manifest URL (string)
 #   start_byte : Starting byte position (integer)
@@ -33,16 +33,16 @@ except ImportError:
 #   output     : Downloaded manifest chunk text (string)
 # ---------------------------------------------------------------------
 def slice_manifest_range(url, start_byte, end_byte):
-    # Step 1: Compute the byte span for logging and verification
+    # Step 1: Compute the byte span for safety verification
     span = (end_byte - start_byte) + 1
     if span <= 0:
         print("Invalid byte range specified")
         return ""
 
-    # Step 2: Format the range argument string for curl
+    # Step 2: Format byte range argument for curl
     range_str = str(start_byte) + "-" + str(end_byte)
 
-    # Step 3: Run curl with timeout, redirect follow, and range arguments
+    # Step 3: Execute range request with redirect follow and mobile timeouts
     cmd = [
         "curl",
         "-s",
@@ -67,9 +67,9 @@ def slice_manifest_range(url, start_byte, end_byte):
 
 # ---------------------------------------------------------------------
 # NAME: NASA Exoplanet Archive Query Helper
-# FORMULA: row_count = len(result_table)
+# FORMULA: row_count = len(result_tab)
 # WHAT IT DOES: Queries NASA Exoplanet Archive tables via astroquery API
-# HOW IT HELPS: Centralizes archive access and avoids duplicate query logic
+# HOW IT HELPS: Centralizes archive requests and removes duplicate query code
 # QUANTITIES:
 #   table_name : Archive table identifier such as "ps" or "toi" (string)
 #   select_str : Comma-separated SQL column list (string)
@@ -77,7 +77,7 @@ def slice_manifest_range(url, start_byte, end_byte):
 #   result_tab : Astropy Table returned by archive or None
 # ---------------------------------------------------------------------
 def query_exoplanet_archive(table_name, select_str, where_str):
-    # Step 1: Import astroquery archive client lazily for worker startup speed
+    # Step 1: Import astroquery archive client lazily for fast daemon start
     try:
         from astroquery.ipac.nexsci.nasa_exoplanet_archive import NasaExoplanetArchive
         NasaExoplanetArchive.TIMEOUT = 10
@@ -95,15 +95,15 @@ def query_exoplanet_archive(table_name, select_str, where_str):
 # ---------------------------------------------------------------------
 # NAME: NASA Exoplanet Archive TAP Novelty Check
 # FORMULA: is_novel = (match_count == 0)
-# WHAT IT DOES: Queries the NASA Archive to check if the star has known planets
-# HOW IT HELPS: Skips already discovered planetary systems to prioritize new discoveries
+# WHAT IT DOES: Queries NASA Archive to check whether a star has known planets
+# HOW IT HELPS: Prioritizes uncataloged stars for new exoplanet discoveries
 # QUANTITIES:
 #   tic_id      : Target TESS Input Catalog identifier (string)
 #   match_count : Number of confirmed or TOI records returned (integer)
-#   is_novel    : True if star is not yet in the confirmed catalog (boolean)
+#   is_novel    : True when star is absent from confirmed and TOI catalogs (bool)
 # ---------------------------------------------------------------------
 def check_nasa_tap_novelty(tic_id):
-    # Step 1: Clean and format the target identifier
+    # Step 1: Extract numeric TIC identifier
     clean_id = str(tic_id).strip().replace("TIC", "").replace("_", "")
     match_count = 0
 
@@ -114,14 +114,14 @@ def check_nasa_tap_novelty(tic_id):
         if tab_ps is not None:
             match_count = (match_count + len(tab_ps))
 
-    # Step 3: Check TESS Objects of Interest table if still novel
+    # Step 3: Check TESS Objects of Interest table
     if match_count == 0 and clean_id.isdigit():
         where_toi = "tid = " + clean_id
         tab_toi = query_exoplanet_archive("toi", "tid", where_toi)
         if tab_toi is not None:
             match_count = (match_count + len(tab_toi))
 
-    # Step 4: Determine novelty flag
+    # Step 4: Set novelty verdict
     if match_count > 0:
         is_novel = False
     else:
@@ -133,22 +133,21 @@ def check_nasa_tap_novelty(tic_id):
 # ---------------------------------------------------------------------
 # NAME: In-Memory FITS Acquisition
 # FORMULA: buf_size = len(raw_bytes)
-# WHAT IT DOES: Loads a FITS light curve into an io.BytesIO stream in RAM
-# HOW IT HELPS: Avoids flash storage wear in PRoot and keeps RAM usage strictly bounded
+# WHAT IT DOES: Streams a remote or local FITS file into io.BytesIO RAM buffer
+# HOW IT HELPS: Prevents disk wear and maintains bounded PRoot memory footprint
 # QUANTITIES:
-#   url_or_path : Source location of the FITS file (string)
-#   raw_bytes   : Binary content of the FITS file (bytes)
-#   buf_size    : Length of binary buffer in bytes (integer)
-#   stream      : Memory stream containing FITS data (io.BytesIO)
+#   url_or_path : Local file path or HTTPS download link (string)
+#   raw_bytes   : Binary payload of downloaded FITS file (bytes)
+#   buf_size    : Payload byte length (integer)
+#   stream      : In-memory BytesIO stream or None on failure
 # ---------------------------------------------------------------------
 def fetch_fits_to_ram(url_or_path):
-    # Step 1: Check if input is a local file
+    # Step 1: Read bytes from local path or HTTPS endpoint via curl -L
     if os.path.exists(url_or_path):
         f = open(url_or_path, "rb")
         raw_bytes = f.read()
         f.close()
     elif url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-        # Step 2: Download remote FITS file via curl with redirect support
         cmd = [
             "curl",
             "-s",
@@ -168,7 +167,7 @@ def fetch_fits_to_ram(url_or_path):
     else:
         raw_bytes = b""
 
-    # Step 3: Verify FITS header signature and wrap bytes into io.BytesIO
+    # Step 2: Verify standard FITS header magic before wrapping in BytesIO
     buf_size = len(raw_bytes)
     if buf_size > 0 and raw_bytes.startswith(b"SIMPLE"):
         stream = io.BytesIO(raw_bytes)
@@ -179,30 +178,84 @@ def fetch_fits_to_ram(url_or_path):
 
 
 # ---------------------------------------------------------------------
-# NAME: FITS Light Curve In-Memory Reader
-# FORMULA: time_len = len(time_array)
-# WHAT IT DOES: Reads time, flux, and error arrays directly from an in-memory stream
-# HOW IT HELPS: Parses NASA HLSP light curves without leaving temporary files on disk
+# NAME: FITS Header Numeric Value Unpacker
+# FORMULA: val = float(hdr[key]) if finite else default_val
+# WHAT IT DOES: Extracts finite numeric values safely from FITS headers
+# HOW IT HELPS: Prevents missing or undefined FITS keywords from raising errors
+# QUANTITIES:
+#   hdr0        : Primary HDU header dictionary
+#   hdr1        : Table HDU header dictionary
+#   key         : FITS keyword string
+#   default_val : Fallback float when key is missing or non-finite (float64)
+#   val         : Validated finite floating-point number (float64)
+# ---------------------------------------------------------------------
+def read_header_float(hdr0, hdr1, key, default_val):
+    # Step 1: Look up key in Primary HDU first, then Table HDU
+    raw_val = None
+    if hdr0 is not None and key in hdr0:
+        raw_val = hdr0[key]
+    elif hdr1 is not None and key in hdr1:
+        raw_val = hdr1[key]
+
+    if raw_val is None:
+        return default_val
+
+    # Step 2: Convert numeric value and check finiteness
+    try:
+        val = float(raw_val)
+        if not math.isfinite(val):
+            return default_val
+        return val
+    except Exception:
+        return default_val
+
+
+# ---------------------------------------------------------------------
+# NAME: FITS Light Curve and Stellar Metadata Reader
+# FORMULA: valid = (~isnan(t)) & (~isnan(f)) & (f > 0) & (err > 0)
+# WHAT IT DOES: Extracts arrays plus RA, Dec, Teff, radius, and sector headers
+# HOW IT HELPS: Supplies true sky coordinates and stellar values for catalogs
 # QUANTITIES:
 #   stream : In-memory byte stream of the FITS file (io.BytesIO)
-#   t      : Time values array (NumPy 1D array of float64, days)
+#   t      : Time values array (NumPy 1D array of float64, d)
 #   f      : Flux values array (NumPy 1D array of float64, e-/s)
 #   err    : Flux uncertainty array (NumPy 1D array of float64, e-/s)
+#   meta   : Dictionary with ra, dec, teff, rad, sector, ticid keys (dict)
 # ---------------------------------------------------------------------
-def read_fits_light_curve(stream):
-    # Step 1: Verify valid stream
+def read_fits_light_curve_with_meta(stream):
+    # Step 1: Verify input stream exists
     if stream is None:
-        return None, None, None
+        return None, None, None, {}
 
-    # Step 2: Open FITS HDU list directly from RAM
+    # Step 2: Open FITS HDUs directly from RAM
     stream.seek(0)
     hdulist = fits.open(stream)
-
-    # Step 3: Extract light curve table (HDU 1 for standard Kepler/TESS HLSP)
+    hdr0 = hdulist[0].header
+    hdr1 = hdulist[1].header
     data_table = hdulist[1].data
-    hdulist.close()
 
-    # Step 4: Extract time, flux, and uncertainty columns
+    # Step 3: Read stellar metadata from headers
+    ra_obj = read_header_float(hdr0, hdr1, "RA_OBJ", 0.0)
+    dec_obj = read_header_float(hdr0, hdr1, "DEC_OBJ", 0.0)
+    teff_obj = read_header_float(hdr0, hdr1, "TEFF", 0.0)
+    rad_obj = read_header_float(hdr0, hdr1, "RAD", 0.0)
+    if rad_obj <= 0.0:
+        rad_obj = read_header_float(hdr0, hdr1, "RADIUS", 0.0)
+    sec_float = read_header_float(hdr0, hdr1, "SECTOR", 0.0)
+    sector_num = int(round(sec_float))
+    tic_float = read_header_float(hdr0, hdr1, "TICID", 0.0)
+    tic_num = int(round(tic_float))
+
+    meta = {
+        "ra": ra_obj,
+        "dec": dec_obj,
+        "teff": teff_obj,
+        "rstar": rad_obj,
+        "sector": sector_num,
+        "ticid": tic_num
+    }
+
+    # Step 4: Extract TIME, FLUX, and FLUX_ERR data columns
     t_col = None
     f_col = None
     e_col = None
@@ -210,20 +263,21 @@ def read_fits_light_curve(stream):
     col_names = data_table.columns.names
     for name in col_names:
         upper_name = name.upper()
-        if upper_name == "TIME":
+        if upper_name in ("TIME", "TIME_BTJD"):
             t_col = data_table[name]
-        elif upper_name in ("PDCSAP_FLUX", "SAP_FLUX", "FLUX"):
+        elif upper_name in ("PDCSAP_FLUX", "SAP_FLUX", "FLUX", "FLUX_NORM"):
             if f_col is None:
                 f_col = data_table[name]
-        elif upper_name in ("PDCSAP_FLUX_ERR", "SAP_FLUX_ERR", "FLUX_ERR"):
+        elif upper_name in ("PDCSAP_FLUX_ERR", "SAP_FLUX_ERR", "FLUX_ERR", "FLUX_ERR_NORM"):
             if e_col is None:
                 e_col = data_table[name]
 
-    # Fallback default arrays if columns missing
-    if t_col is None or f_col is None:
-        return None, None, None
+    hdulist.close()
 
-    # Step 5: Convert to clean 1D float arrays and filter NaNs
+    if t_col is None or f_col is None:
+        return None, None, None, meta
+
+    # Step 5: Convert to clean 1D float64 arrays and filter NaNs
     t = np.array(t_col, dtype=np.float64)
     f = np.array(f_col, dtype=np.float64)
     if e_col is not None:
@@ -231,17 +285,34 @@ def read_fits_light_curve(stream):
     else:
         err = np.full_like(f, 0.001, dtype=np.float64)
 
-    valid_mask = (~np.isnan(t)) & (~np.isnan(f)) & (f > 0.0)
+    valid_mask = (~np.isnan(t)) & (~np.isnan(f)) & (~np.isnan(err)) & (f > 0.0) & (err > 0.0)
     t = t[valid_mask]
     f = f[valid_mask]
     err = err[valid_mask]
 
+    return t, f, err, meta
+
+
+# ---------------------------------------------------------------------
+# NAME: FITS Light Curve In-Memory Reader
+# FORMULA: time_len = len(t)
+# WHAT IT DOES: Reads time, flux, and error arrays directly from RAM stream
+# HOW IT HELPS: Keeps three-tuple interface intact for existing pipeline callers
+# QUANTITIES:
+#   stream : In-memory byte stream of the FITS file (io.BytesIO)
+#   t      : Time values array (NumPy 1D array of float64, d)
+#   f      : Flux values array (NumPy 1D array of float64, e-/s)
+#   err    : Flux uncertainty array (NumPy 1D array of float64, e-/s)
+# ---------------------------------------------------------------------
+def read_fits_light_curve(stream):
+    # Step 1: Delegate to full metadata reader and return three data arrays
+    t, f, err, _ = read_fits_light_curve_with_meta(stream)
     return t, f, err
 
 
 # ---------------------------------------------------------------------
 # NAME: Table Numeric Value Unpacker
-# FORMULA: val = float(raw_cell) if valid else default_val
+# FORMULA: val = float(raw_cell) if finite else default_val
 # WHAT IT DOES: Converts Astropy table cells to finite floats safely
 # HOW IT HELPS: Prevents masked or NaN values from crashing archive parsing
 # QUANTITIES:
@@ -265,13 +336,225 @@ def safe_float_cell(raw_cell, default_val):
 
 
 # ---------------------------------------------------------------------
+# NAME: TOI Row Parser Helper
+# FORMULA: epoch_btjd = epoch_raw - 2457000.0; dur_days = dur_hr / 24.0
+# WHAT IT DOES: Converts an Astropy TOI row into a standardized target dictionary
+# HOW IT HELPS: Guarantees TIC ID and orbital ephemeris originate from the same row
+# QUANTITIES:
+#   row   : Astropy Table row from NASA Exoplanet Archive toi table
+#   entry : Standardized target dictionary or None when fields are invalid
+# ---------------------------------------------------------------------
+def parse_toi_archive_row(row):
+    # Step 1: Read TIC ID and required transit parameters
+    tid_raw = row["tid"]
+    if tid_raw is None or np.ma.is_masked(tid_raw):
+        return None
+
+    period_val = safe_float_cell(row["pl_orbper"], -1.0)
+    mid_val = safe_float_cell(row["pl_tranmid"], -1.0)
+    durh_val = safe_float_cell(row["pl_trandurh"], -1.0)
+    if period_val <= config.TOLERANCE_ZERO or durh_val <= config.TOLERANCE_ZERO or mid_val < 0.0:
+        return None
+
+    # Step 2: Convert BJD epoch to TESS BTJD
+    if mid_val > 2450000.0:
+        epoch_btjd = (mid_val - 2457000.0)
+    else:
+        epoch_btjd = mid_val
+
+    # Step 3: Convert transit duration to days and depth to fraction
+    dur_days = (durh_val / 24.0)
+    dep_ppm = safe_float_cell(row["pl_trandep"], 1000.0)
+    dep_frac = (dep_ppm / 1000000.0)
+    ra_deg = safe_float_cell(row["ra"], 0.0)
+    dec_deg = safe_float_cell(row["dec"], 0.0)
+
+    teff_k = 0.0
+    if "st_teff" in row.colnames:
+        teff_k = safe_float_cell(row["st_teff"], 0.0)
+
+    rstar_sun = 0.0
+    if "st_rad" in row.colnames:
+        rstar_sun = safe_float_cell(row["st_rad"], 0.0)
+
+    disp_str = "PC"
+    if "tfopwg_disp" in row.colnames:
+        disp_str = str(row["tfopwg_disp"])
+
+    entry = {
+        "tic_id": "TIC_" + str(int(tid_raw)),
+        "tid": int(tid_raw),
+        "toi": str(row["toi"]),
+        "period": period_val,
+        "epoch": epoch_btjd,
+        "duration": dur_days,
+        "depth": dep_frac,
+        "ra": ra_deg,
+        "dec": dec_deg,
+        "teff": teff_k,
+        "rstar": rstar_sun,
+        "disposition": disp_str,
+        "source": "nasa_archive"
+    }
+    return entry
+
+
+# ---------------------------------------------------------------------
+# NAME: Verified Offline Fallback TOI Catalog
+# FORMULA: returns fixed verified TOI dictionary list
+# WHAT IT DOES: Supplies vetted multi-planet fallback targets with true TIC IDs
+# HOW IT HELPS: Ensures TOI-1233 points to TIC 260647166 and works offline
+# QUANTITIES:
+#   fallback_list : List of verified TOI dictionaries (list)
+# ---------------------------------------------------------------------
+def get_verified_toi_fallback():
+    # Step 1: Construct exact matched TIC IDs and ephemerides in BTJD and days
+    fallback_list = [
+        {
+            "tic_id": "TIC_260647166",
+            "tid": 260647166,
+            "toi": "1233.01",
+            "period": 14.1756,
+            "epoch": 1574.273,
+            "duration": 0.145,
+            "depth": 0.0012,
+            "ra": 186.574,
+            "dec": -51.363,
+            "teff": 5703.0,
+            "rstar": 0.88,
+            "disposition": "CP",
+            "source": "offline_fallback"
+        },
+        {
+            "tic_id": "TIC_307210830",
+            "tid": 307210830,
+            "toi": "175.01",
+            "period": 3.6906,
+            "epoch": 1326.271,
+            "duration": 0.052,
+            "depth": 0.0016,
+            "ra": 124.532,
+            "dec": -68.313,
+            "teff": 3415.0,
+            "rstar": 0.31,
+            "disposition": "CP",
+            "source": "offline_fallback"
+        },
+        {
+            "tic_id": "TIC_259377017",
+            "tid": 259377017,
+            "toi": "270.01",
+            "period": 5.6601,
+            "epoch": 1358.955,
+            "duration": 0.089,
+            "depth": 0.0029,
+            "ra": 68.416,
+            "dec": -51.956,
+            "teff": 3506.0,
+            "rstar": 0.38,
+            "disposition": "CP",
+            "source": "offline_fallback"
+        }
+    ]
+    return fallback_list
+
+
+# ---------------------------------------------------------------------
+# NAME: All Known Sibling TOIs Lookup per Host Star
+# FORMULA: filter_query = "tid = " + str(tid)
+# WHAT IT DOES: Fetches every known TOI transit ephemeris sharing a host TIC ID
+# HOW IT HELPS: Ensures all known planets are masked before searching for new ones
+# QUANTITIES:
+#   tid     : Numeric TESS Input Catalog star ID (integer)
+#   offline : Use local fallback table without HTTP requests (boolean)
+#   planets : List of known TOI dictionaries for the target star (list)
+# ---------------------------------------------------------------------
+def fetch_all_tois_for_tic(tid, offline=False):
+    # Step 1: Parse integer TIC ID
+    clean_tid = int(str(tid).strip().replace("TIC", "").replace("_", ""))
+    planets = []
+
+    # Step 2: Query NASA Exoplanet Archive for all TOIs on this TIC ID
+    if not offline:
+        select_cols = "tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
+        where_clause = "tid=" + str(clean_tid)
+        tab = query_exoplanet_archive("toi", select_cols, where_clause)
+        if tab is not None and len(tab) > 0:
+            for row in tab:
+                parsed = parse_toi_archive_row(row)
+                if parsed is not None:
+                    planets.append(parsed)
+
+    # Step 3: Supply complete known multi-planet fallback sets when offline or empty
+    if len(planets) == 0:
+        known_multi = {
+            307210830: [
+                {"tic_id": "TIC_307210830", "tid": 307210830, "toi": "175.01", "period": 3.690677, "epoch": 1326.271, "duration": 0.052, "depth": 0.0016, "ra": 124.532, "dec": -68.313},
+                {"tic_id": "TIC_307210830", "tid": 307210830, "toi": "175.02", "period": 7.450724, "epoch": 1329.365, "duration": 0.068, "depth": 0.0019, "ra": 124.532, "dec": -68.313},
+                {"tic_id": "TIC_307210830", "tid": 307210830, "toi": "175.03", "period": 2.253113, "epoch": 1325.445, "duration": 0.042, "depth": 0.0005, "ra": 124.532, "dec": -68.313}
+            ],
+            259377017: [
+                {"tic_id": "TIC_259377017", "tid": 259377017, "toi": "270.01", "period": 5.660573, "epoch": 1358.955, "duration": 0.089, "depth": 0.0029, "ra": 68.416, "dec": -51.956},
+                {"tic_id": "TIC_259377017", "tid": 259377017, "toi": "270.02", "period": 11.37957, "epoch": 1363.260, "duration": 0.112, "depth": 0.0020, "ra": 68.416, "dec": -51.956},
+                {"tic_id": "TIC_259377017", "tid": 259377017, "toi": "270.03", "period": 3.360154, "epoch": 1359.354, "duration": 0.067, "depth": 0.0010, "ra": 68.416, "dec": -51.956}
+            ],
+            260647166: [
+                {"tic_id": "TIC_260647166", "tid": 260647166, "toi": "1233.01", "period": 14.1756, "epoch": 1574.273, "duration": 0.145, "depth": 0.0012, "ra": 186.574, "dec": -51.363},
+                {"tic_id": "TIC_260647166", "tid": 260647166, "toi": "1233.02", "period": 19.5917, "epoch": 1586.565, "duration": 0.165, "depth": 0.0015, "ra": 186.574, "dec": -51.363},
+                {"tic_id": "TIC_260647166", "tid": 260647166, "toi": "1233.03", "period": 6.2037, "epoch": 1572.110, "duration": 0.118, "depth": 0.0007, "ra": 186.574, "dec": -51.363},
+                {"tic_id": "TIC_260647166", "tid": 260647166, "toi": "1233.04", "period": 3.7952, "epoch": 1572.390, "duration": 0.095, "depth": 0.0005, "ra": 186.574, "dec": -51.363}
+            ]
+        }
+        if clean_tid in known_multi:
+            planets = known_multi[clean_tid]
+
+    return planets
+
+
+# ---------------------------------------------------------------------
+# NAME: Specific TOI Identifier Lookup Helper
+# FORMULA: where = "toi = " + str(numeric_toi)
+# WHAT IT DOES: Fetches exact star and ephemeris data for one named TOI ID
+# HOW IT HELPS: Enables direct validation of specific targets like TOI_175.01
+# QUANTITIES:
+#   toi_label : Named TOI label such as "TOI_175.01" or "175.01" (string)
+#   offline   : Use fallback catalog when True (boolean)
+#   target    : Matched target dictionary or None
+# ---------------------------------------------------------------------
+def fetch_single_toi_by_name(toi_label, offline=False):
+    # Step 1: Extract numeric TOI string
+    clean_toi = str(toi_label).upper().replace("TOI", "").replace("_", "").strip()
+    if len(clean_toi) == 0:
+        return None
+
+    # Step 2: Query NASA Archive TOI table when online
+    if not offline:
+        select_cols = "tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
+        where_clause = "toi=" + clean_toi
+        tab = query_exoplanet_archive("toi", select_cols, where_clause)
+        if tab is not None and len(tab) > 0:
+            parsed = parse_toi_archive_row(tab[0])
+            if parsed is not None:
+                return parsed
+
+    # Step 3: Check curated fallback targets
+    fallback_items = get_verified_toi_fallback()
+    for item in fallback_items:
+        if item["toi"] == clean_toi:
+            return item
+
+    return None
+
+
+# ---------------------------------------------------------------------
 # NAME: NASA TOI Single-Planet Catalog Query
 # FORMULA: epoch_btjd = bjd_epoch - 2457000.0; dur_days = dur_hours / 24.0
 # WHAT IT DOES: Fetches TESS Objects of Interest with primary orbit parameters
 # HOW IT HELPS: Supplies real host stars and transit windows for sibling hunting
 # QUANTITIES:
-#   limit       : Maximum number of TOI rows to return (integer)
-#   targets     : List of TOI dictionaries with period, epoch, duration (list)
+#   limit   : Maximum number of TOI rows to return (integer)
+#   offline : Use vetted fallback catalog when True (boolean)
+#   targets : List of TOI dictionaries with consistent TIC and orbit values
 # ---------------------------------------------------------------------
 def fetch_toi_target_catalog(limit=20, offline=False):
     # Step 1: Validate target limit count
@@ -286,97 +569,23 @@ def fetch_toi_target_catalog(limit=20, offline=False):
         select_cols = (
             "top "
             + str(select_limit)
-            + " tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,ra,dec,tfopwg_disp"
+            + " tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
         )
         where_clause = "tfopwg_disp='PC'"
         tab = query_exoplanet_archive("toi", select_cols, where_clause)
     else:
         tab = None
 
-    # Step 3: Parse Astropy Table rows into standardized dictionaries
+    # Step 3: Parse rows ensuring TIC ID and orbital parameters stay coupled
     if tab is not None and len(tab) > 0:
         for row in tab:
-            tid_raw = row["tid"]
-            if tid_raw is None or np.ma.is_masked(tid_raw):
-                continue
+            parsed = parse_toi_archive_row(row)
+            if parsed is not None:
+                targets.append(parsed)
 
-            period_val = safe_float_cell(row["pl_orbper"], -1.0)
-            mid_val = safe_float_cell(row["pl_tranmid"], -1.0)
-            durh_val = safe_float_cell(row["pl_trandurh"], -1.0)
-            if period_val <= config.TOLERANCE_ZERO or durh_val <= config.TOLERANCE_ZERO or mid_val < 0.0:
-                continue
-
-            # Convert BJD epoch to TESS BTJD when full BJD is returned
-            if mid_val > 2400000.0:
-                epoch_btjd = (mid_val - 2457000.0)
-            else:
-                epoch_btjd = mid_val
-
-            # Convert duration in hours to days and depth in ppm to fraction
-            dur_days = (durh_val / 24.0)
-            dep_ppm = safe_float_cell(row["pl_trandep"], 1000.0)
-            dep_frac = (dep_ppm / 1000000.0)
-            ra_deg = safe_float_cell(row["ra"], 0.0)
-            dec_deg = safe_float_cell(row["dec"], 0.0)
-
-            entry = {
-                "tic_id": "TIC_" + str(int(tid_raw)),
-                "tid": int(tid_raw),
-                "toi": str(row["toi"]),
-                "period": period_val,
-                "epoch": epoch_btjd,
-                "duration": dur_days,
-                "depth": dep_frac,
-                "ra": ra_deg,
-                "dec": dec_deg,
-                "disposition": str(row["tfopwg_disp"]),
-                "source": "nasa_archive"
-            }
-            targets.append(entry)
-
-    # Step 4: Use vetted fallback catalog when offline or empty
+    # Step 4: Use verified fallback catalog when offline or empty
     if len(targets) == 0:
-        fallback_catalog = [
-            {
-                "tic_id": "TIC_260128333",
-                "tid": 260128333,
-                "toi": "1233.01",
-                "period": 14.1755,
-                "epoch": 1574.273,
-                "duration": 0.145,
-                "depth": 0.0012,
-                "ra": 186.574,
-                "dec": -51.363,
-                "disposition": "CP",
-                "source": "offline_fallback"
-            },
-            {
-                "tic_id": "TIC_307210830",
-                "tid": 307210830,
-                "toi": "175.01",
-                "period": 3.6906,
-                "epoch": 1326.271,
-                "duration": 0.052,
-                "depth": 0.0016,
-                "ra": 124.532,
-                "dec": -68.313,
-                "disposition": "CP",
-                "source": "offline_fallback"
-            },
-            {
-                "tic_id": "TIC_259377017",
-                "tid": 259377017,
-                "toi": "270.01",
-                "period": 5.6601,
-                "epoch": 1358.955,
-                "duration": 0.089,
-                "depth": 0.0029,
-                "ra": 68.416,
-                "dec": -51.956,
-                "disposition": "CP",
-                "source": "offline_fallback"
-            }
-        ]
+        fallback_catalog = get_verified_toi_fallback()
         targets = fallback_catalog[:safe_limit]
 
     return targets[:safe_limit]
@@ -384,14 +593,15 @@ def fetch_toi_target_catalog(limit=20, offline=False):
 
 # ---------------------------------------------------------------------
 # NAME: MAST Sector Manifest Byte-Range Slicer
-# FORMULA: start_byte = max(0, (offset * 180) - 512)
+# FORMULA: start_byte = max(0, (offset * 185) - 512)
 # WHAT IT DOES: Fetches a bounded slice of a TESS sector curl manifest
-# HOW IT HELPS: Selects unvetted star FITS URLs without downloading whole manifests
+# HOW IT HELPS: Selects unvetted star FITS URLs without downloading whole files
 # QUANTITIES:
-#   sector : TESS sector integer number (integer)
-#   offset : Target row offset inside sector manifest (integer)
-#   count  : Number of target entries to extract (integer)
-#   items  : List of dictionaries containing tic_id and MAST URL (list)
+#   sector  : TESS sector integer number (integer)
+#   offset  : Target row offset inside sector manifest (integer)
+#   count   : Number of target entries to extract (integer)
+#   offline : Return deterministic fallback item when True (boolean)
+#   items   : List of dictionaries containing tic_id and MAST URL (list)
 # ---------------------------------------------------------------------
 def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
     # Step 1: Compute byte-range bounds to cover requested lines
@@ -420,13 +630,13 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
 
     end_byte = (start_byte + span_bytes)
 
-    # Step 2: Retrieve byte slice using curl range request when online
+    # Step 2: Retrieve byte slice via curl range request when online
     if not offline:
         raw_slice = slice_manifest_range(manifest_url, start_byte, end_byte)
     else:
         raw_slice = ""
-    items = []
 
+    items = []
     if len(raw_slice) > 0:
         lines = raw_slice.splitlines()
         if skip_first_partial and len(lines) > 1:
@@ -489,7 +699,7 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
 # NAME: MAST Single-Star FITS URL Resolver
 # FORMULA: uri = product["dataURI"]
 # WHAT IT DOES: Finds one public TESS 1D light curve FITS URL for a TIC ID
-# HOW IT HELPS: Enables targeted in-memory streaming of known TOIs for sibling search
+# HOW IT HELPS: Streams real NASA TOI light curves into RAM for sibling search
 # QUANTITIES:
 #   tic_id   : Target TIC identifier string (string)
 #   fits_url : Direct HTTPS download link for light curve FITS or empty string
