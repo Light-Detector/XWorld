@@ -167,3 +167,39 @@ def test_flux_and_time_reference_invariance():
     assert abs(fit["t0_days"]) < 0.03
     assert fit["u0"] == pytest.approx(0.15, rel=0.1)
     assert fit["tE_days"] == pytest.approx(12.0, rel=0.1)
+
+
+@pytest.mark.parametrize(
+    "mode,expected_verdict",
+    [
+        ("sibling", "sibling_candidate"),
+        ("sector", "planet_candidate"),
+        ("microlensing", "microlensing_anomaly"),
+    ],
+)
+def test_dual_mode_exo_worker_offline(tmp_path, mode, expected_verdict):
+    """Verify worker executes sibling, sector, and microlensing scans cleanly."""
+    cmd = [
+        sys.executable,
+        "server/exo_worker.py",
+        "--mode",
+        mode,
+        "--targets",
+        "1",
+        "--offline",
+        "--output-dir",
+        str(tmp_path),
+    ]
+    completed = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    csv_text = (tmp_path / "candidates.csv").read_text()
+    assert expected_verdict in csv_text
+    assert (tmp_path / "candidates_scientific.ecsv").exists()
+    log_text = (tmp_path / "pipeline.log").read_text()
+    assert "IST]" in log_text
+    state_obj = json.loads((tmp_path / "state.json").read_text())
+    assert state_obj["status"] == "idle"
+    assert state_obj["mode"] == mode
+    png_files = list((tmp_path / "exports").glob("*.png"))
+    assert len(png_files) >= 1
+

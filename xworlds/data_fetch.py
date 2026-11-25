@@ -273,22 +273,25 @@ def safe_float_cell(raw_cell, default_val):
 #   limit       : Maximum number of TOI rows to return (integer)
 #   targets     : List of TOI dictionaries with period, epoch, duration (list)
 # ---------------------------------------------------------------------
-def fetch_toi_target_catalog(limit=20):
+def fetch_toi_target_catalog(limit=20, offline=False):
     # Step 1: Validate target limit count
     safe_limit = int(limit)
     if safe_limit <= 0:
         safe_limit = 1
 
-    # Step 2: Query NASA Exoplanet Archive TOI table via astroquery
-    select_limit = (safe_limit * 2)
-    select_cols = (
-        "top "
-        + str(select_limit)
-        + " tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,ra,dec,tfopwg_disp"
-    )
-    where_clause = "tfopwg_disp='PC'"
-    tab = query_exoplanet_archive("toi", select_cols, where_clause)
+    # Step 2: Query NASA Exoplanet Archive TOI table when online
     targets = []
+    if not offline:
+        select_limit = (safe_limit * 2)
+        select_cols = (
+            "top "
+            + str(select_limit)
+            + " tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,ra,dec,tfopwg_disp"
+        )
+        where_clause = "tfopwg_disp='PC'"
+        tab = query_exoplanet_archive("toi", select_cols, where_clause)
+    else:
+        tab = None
 
     # Step 3: Parse Astropy Table rows into standardized dictionaries
     if tab is not None and len(tab) > 0:
@@ -390,7 +393,7 @@ def fetch_toi_target_catalog(limit=20):
 #   count  : Number of target entries to extract (integer)
 #   items  : List of dictionaries containing tic_id and MAST URL (list)
 # ---------------------------------------------------------------------
-def fetch_sector_manifest_slice(sector, offset=0, count=15):
+def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
     # Step 1: Compute byte-range bounds to cover requested lines
     safe_sector = int(sector)
     safe_offset = max(0, int(offset))
@@ -417,8 +420,11 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15):
 
     end_byte = (start_byte + span_bytes)
 
-    # Step 2: Retrieve byte slice using curl range request
-    raw_slice = slice_manifest_range(manifest_url, start_byte, end_byte)
+    # Step 2: Retrieve byte slice using curl range request when online
+    if not offline:
+        raw_slice = slice_manifest_range(manifest_url, start_byte, end_byte)
+    else:
+        raw_slice = ""
     items = []
 
     if len(raw_slice) > 0:

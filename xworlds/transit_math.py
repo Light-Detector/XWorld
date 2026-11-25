@@ -141,76 +141,49 @@ def box_least_squares_spectrum(t, f, p_min, p_max):
     if n < config.MIN_POINTS_REQUIRED:
         return empty_grid, empty_grid, 0.0, 0.0, 0.0, 0.0, 0.0
 
-    # Step 2: Establish period grid
+    # Step 2: Establish effective period and duration search limits
     baseline = float(t[-1] - t[0])
     if baseline <= 0.0:
         return empty_grid, empty_grid, 0.0, 0.0, 0.0, 0.0, 0.0
 
-    if p_max > (baseline / 2.0):
-        p_max_eff = (baseline / 2.0)
+    p_max_cap = (baseline * 0.49)
+    if p_max > p_max_cap:
+        p_max_eff = p_max_cap
     else:
         p_max_eff = p_max
 
     if p_max_eff <= p_min:
-        p_max_eff = (p_min + 1.0)
+        p_max_eff = (p_min + 0.5)
 
-    # 120 trial periods distributed linearly in frequency
-    f_min = (1.0 / p_max_eff)
-    f_max = (1.0 / p_min)
-    freqs = np.linspace(f_min, f_max, 120)
-    periods = (1.0 / freqs)
-    powers = np.zeros(len(freqs), dtype=np.float64)
+    # Guarantee every trial duration stays strictly below p_min
+    dur_upper = min(config.DURATION_MAX, (p_min * 0.45))
+    dur_lower = min(config.DURATION_MIN, (dur_upper * 0.5))
+    dur_grid = np.linspace(dur_lower, dur_upper, 6)
 
-    best_p = p_min
-    best_t0 = float(t[0])
-    best_depth = 0.0
-    best_dur = 0.05
-    max_power = -1.0
+    # Step 3: Execute high-resolution Astropy BoxLeastSquares periodogram
+    from astropy.timeseries import BoxLeastSquares
 
-    # Step 3: Loop through trial frequencies
-    for idx in range(len(freqs)):
-        freq = freqs[idx]
-        cur_p = (1.0 / freq)
+    bls_model = BoxLeastSquares(t, f)
+    bls_result = bls_model.autopower(
+        dur_grid,
+        minimum_period=p_min,
+        maximum_period=p_max_eff,
+        frequency_factor=1.5
+    )
 
-        # Trial duration is roughly 3% of the period
-        cur_dur = (0.03 * cur_p)
-        if cur_dur < config.DURATION_MIN:
-            cur_dur = config.DURATION_MIN
-        if cur_dur > config.DURATION_MAX:
-            cur_dur = config.DURATION_MAX
+    periods = np.asarray(bls_result.period, dtype=np.float64)
+    powers = np.asarray(bls_result.power, dtype=np.float64)
+    if len(powers) == 0:
+        return empty_grid, empty_grid, 0.0, 0.0, 0.0, 0.0, 0.0
 
-        phase = np.mod(t - t[0], cur_p) / cur_p
-        phase_bins = np.linspace(0.05, 0.95, 10)
-        dur_phase = (cur_dur / cur_p)
+    best_idx = int(np.argmax(powers))
+    max_power = float(powers[best_idx])
+    best_p = float(periods[best_idx])
+    best_t0 = float(bls_result.transit_time[best_idx])
+    best_depth = float(bls_result.depth[best_idx])
+    best_dur = float(bls_result.duration[best_idx])
 
-        for p_center in phase_bins:
-            p_start = (p_center - (dur_phase / 2.0))
-            p_end = (p_center + (dur_phase / 2.0))
-
-            in_transit = (phase >= p_start) & (phase <= p_end)
-            out_transit = ~in_transit
-
-            n_in = np.sum(in_transit)
-            n_out = np.sum(out_transit)
-
-            if n_in >= 3 and n_out >= 3:
-                f_in = np.mean(f[in_transit])
-                f_out = np.mean(f[out_transit])
-                depth = (f_out - f_in)
-
-                if depth > 0.0:
-                    q = (float(n_in) / float(n))
-                    cur_power = (depth * depth) * (q * (1.0 - q))
-                    if cur_power > powers[idx]:
-                        powers[idx] = cur_power
-                        if cur_power > max_power:
-                            max_power = cur_power
-                            best_p = cur_p
-                            best_t0 = float(t[0] + (p_center * cur_p))
-                            best_depth = float(depth)
-                            best_dur = float(cur_dur)
-
-    # Step 4: Normalize spectrum to SDE units
+    # Step 4: Normalize power spectrum to Signal Detection Efficiency (SDE)
     mean_p = float(np.mean(powers))
     std_p = float(np.std(powers))
     if std_p > config.TOLERANCE_ZERO:
@@ -220,7 +193,7 @@ def box_least_squares_spectrum(t, f, p_min, p_max):
         sde_curve = np.zeros_like(powers)
         best_sde = 0.0
 
-    # Sort period axis ascending for clean plotting
+    # Sort period grid ascending for plotting
     sort_idx = np.argsort(periods)
     periods_sorted = periods[sort_idx]
     sde_sorted = sde_curve[sort_idx]
