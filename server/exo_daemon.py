@@ -30,6 +30,7 @@ CANDIDATES_CSV = config.CANDIDATES_CSV
 STATE_JSON = config.STATE_JSON
 ECSV_FILE = config.CANDIDATES_ECSV
 INDEX_HTML = config.INDEX_HTML
+LOG_FILE = config.LOG_FILE
 
 # PID and security token paths
 PID_DAEMON = config.PID_DAEMON
@@ -274,16 +275,80 @@ class ExoHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(zip_bytes)
 
-        # Step 7: Trigger worker scan endpoint
+        # Step 7: Trigger worker scan endpoint with validated parameters
         elif p == "/api/scan":
+            params = parse_qs(u.query)
+            raw_mode = params.get("mode", ["sibling"])[0]
+            if raw_mode in ("sibling", "sector", "microlensing"):
+                scan_mode = raw_mode
+            else:
+                scan_mode = "sibling"
+
+            try:
+                scan_sector = max(1, min(999, int(params.get("sector", ["55"])[0])))
+            except Exception:
+                scan_sector = 55
+
+            try:
+                scan_offset = max(0, int(params.get("offset", ["0"])[0]))
+            except Exception:
+                scan_offset = 0
+
+            try:
+                scan_targets = max(1, min(50, int(params.get("targets", ["1"])[0])))
+            except Exception:
+                scan_targets = 1
+
+            custom_url = params.get("custom_url", [""])[0].strip()
+            use_offline = params.get("offline", ["0"])[0] in ("1", "true")
+
             worker_script = os.path.join(config.SERVER_DIR, "exo_worker.py")
-            subprocess.Popen([sys.executable, worker_script])
-            resp_bytes = b"OK: Worker scan launched in background\n"
+            cmd = [
+                sys.executable,
+                worker_script,
+                "--mode",
+                scan_mode,
+                "--sector",
+                str(scan_sector),
+                "--offset",
+                str(scan_offset),
+                "--targets",
+                str(scan_targets),
+            ]
+            if custom_url.startswith("https://"):
+                cmd.extend(["--custom-url", custom_url])
+            if use_offline:
+                cmd.append("--offline")
+
+            subprocess.Popen(cmd)
+            msg = "OK: Worker scan launched (mode=" + scan_mode + ", targets=" + str(scan_targets) + ")\n"
+            resp_bytes = msg.encode("utf-8")
             self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(resp_bytes)))
             self.end_headers()
             self.wfile.write(resp_bytes)
+
+        # Step 7b: Live worker log streaming endpoint
+        elif p == "/api/logs":
+            if os.path.exists(LOG_FILE):
+                try:
+                    f_log = open(LOG_FILE, "r", encoding="utf-8")
+                    all_lines = f_log.readlines()
+                    f_log.close()
+                    tail_lines = all_lines[-80:]
+                    log_text = "".join(tail_lines)
+                except Exception:
+                    log_text = "Log read error.\n"
+            else:
+                log_text = "No worker logs recorded. Start a scan to view IST telemetry.\n"
+
+            log_bytes = log_text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(log_bytes)))
+            self.end_headers()
+            self.wfile.write(log_bytes)
 
         # Step 8: Clean shutdown endpoint
         elif p == "/api/stop":

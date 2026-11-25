@@ -2,159 +2,458 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>XWorlds — Exoplanet Scientific Discovery Platform</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XWorlds — Roman &amp; TESS Discovery Center</title>
   <style>
+    * { box-sizing: border-box; }
     body {
       background: #0d1117;
       color: #c9d1d9;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       margin: 0;
-      padding: 24px;
+      padding: 12px;
+      line-height: 1.4;
     }
-    h1 { color: #58a6ff; margin-bottom: 4px; }
-    .subtitle { color: #8b949e; font-size: 15px; margin-top: 0; margin-bottom: 16px; }
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    h1 {
+      color: #58a6ff;
+      font-size: 20px;
+      margin: 0 0 4px 0;
+    }
+    .subtitle {
+      color: #8b949e;
+      font-size: 13px;
+      margin: 0 0 12px 0;
+    }
     .badge {
       display: inline-block;
-      padding: 4px 10px;
-      border-radius: 12px;
+      padding: 2px 8px;
+      border-radius: 10px;
       background: #238636;
-      color: #fff;
-      font-size: 13px;
-      font-weight: bold;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 700;
+      margin-right: 6px;
     }
+    .badge-running { background: #d29922; color: #0d1117; }
     .panel {
       background: #161b22;
       border: 1px solid #30363d;
       border-radius: 8px;
-      padding: 18px;
-      margin-top: 18px;
+      padding: 12px;
+      margin-bottom: 14px;
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-top: 14px;
+    .panel-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #f0f6fc;
+      margin: 0 0 10px 0;
     }
-    th, td {
-      border: 1px solid #30363d;
-      padding: 10px 14px;
-      text-align: left;
-    }
-    th { background: #21262d; color: #f0f6fc; }
-    tr:nth-child(even) { background: #1c2128; }
-    .btn {
-      display: inline-block;
-      padding: 8px 16px;
-      margin-right: 8px;
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
       margin-bottom: 8px;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      margin-bottom: 8px;
+    }
+    .field label {
+      font-size: 11px;
+      color: #8b949e;
+      margin-bottom: 3px;
+    }
+    .field input, .field select {
+      background: #0d1117;
+      color: #f0f6fc;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 8px;
+      font-size: 13px;
+      width: 100%;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #c9d1d9;
+      margin-bottom: 10px;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      padding: 8px 12px;
       background: #1f6feb;
-      color: #fff;
+      color: #ffffff;
       text-decoration: none;
       border-radius: 6px;
-      font-weight: 500;
+      font-size: 13px;
+      font-weight: 600;
       border: none;
       cursor: pointer;
+      flex: 1 1 auto;
     }
-    .btn:hover { background: #388bfd; }
-    .btn-green { background: #238636; }
-    .btn-green:hover { background: #2ea043; }
-    .btn-danger { background: #da3633; }
-    .btn-danger:hover { background: #f85149; }
+    .btn:active { opacity: 0.85; }
+    .btn-launch { background: #238636; }
+    .btn-ecsv { background: #6e40c9; }
+    .btn-zip { background: #0e7490; }
+    .btn-stop { background: #da3633; }
+    .log-box {
+      background: #010409;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      color: #8b949e;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      padding: 8px;
+      max-height: 150px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0;
+    }
+    .card {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-left: 4px solid #8b949e;
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .card-planet { border-left-color: #3fb950; }
+    .card-anomaly { border-left-color: #f0883e; }
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #f0f6fc;
+      word-break: break-word;
+    }
     .tag {
       display: inline-block;
-      padding: 2px 8px;
+      padding: 2px 7px;
       border-radius: 4px;
-      font-size: 12px;
-      font-weight: bold;
-      background: #388bfd33;
-      color: #58a6ff;
+      font-size: 11px;
+      font-weight: 700;
+      background: #30363d;
+      color: #c9d1d9;
+      white-space: nowrap;
     }
     .tag-planet { background: #23863633; color: #3fb950; }
-    .tag-anomaly { background: #d2992233; color: #d29922; }
-    a.file-link { color: #58a6ff; text-decoration: none; }
-    a.file-link:hover { text-decoration: underline; }
+    .tag-anomaly { background: #f0883e33; color: #f0883e; }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      font-size: 12px;
+      margin-bottom: 10px;
+    }
+    .metric-item {
+      background: #0d1117;
+      border: 1px solid #21262d;
+      border-radius: 4px;
+      padding: 5px 7px;
+    }
+    .metric-label { color: #8b949e; font-size: 10px; display: block; }
+    .metric-val { color: #f0f6fc; font-weight: 600; }
+    .plot-img {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      display: block;
+      margin-bottom: 8px;
+      background: #0d1117;
+    }
+    .card-links {
+      display: flex;
+      gap: 12px;
+      font-size: 12px;
+    }
+    .file-link {
+      color: #58a6ff;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    @media (min-width: 720px) {
+      .cards-list {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 14px;
+      }
+      .card { margin-bottom: 0; }
+    }
   </style>
 </head>
 <body>
-  <h1>XWorlds Control Center</h1>
-  <p class="subtitle"><span class="badge">STATUS: LIVE</span> Planetary Discovery &amp; Transit Analysis Platform</p>
+  <div class="container">
+    <h1>XWorlds Discovery Center</h1>
+    <p class="subtitle">
+      <span id="status-badge" class="badge">STATUS: IDLE</span>
+      <span id="status-detail">Roman-Prep Transit &amp; Microlensing Pipeline</span>
+    </p>
 
-  <div class="panel">
-    <h3>Data Exports &amp; Control Actions</h3>
-    <a class="btn btn-green" href="/api/scan">Trigger 1-Star Scan</a>
-    <a class="btn" href="/api/export_ecsv">Download ECSV</a>
-    <a class="btn" href="/api/export_html">Export HTML Report</a>
-    <a class="btn" href="/api/export_zip">Export Complete ZIP Bundle</a>
-    <a class="btn btn-danger" href="/api/stop">Stop Daemon</a>
+    <div class="panel">
+      <h2 class="panel-title">Control Center</h2>
+      <div class="field">
+        <label for="scan-mode">Discovery Mode</label>
+        <select id="scan-mode">
+          <option value="sibling">Mask-and-Strip Sibling Hunter (TESS TOIs)</option>
+          <option value="sector">Blind TESS Sector Manifest Slicer (MAST)</option>
+          <option value="microlensing">Roman-Cadence Microlensing Anomaly Engine</option>
+        </select>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="scan-sector">Sector</label>
+          <input id="scan-sector" type="number" value="55" min="1" max="999">
+        </div>
+        <div class="field">
+          <label for="scan-offset">Offset</label>
+          <input id="scan-offset" type="number" value="240" min="0">
+        </div>
+        <div class="field">
+          <label for="scan-targets">Targets</label>
+          <input id="scan-targets" type="number" value="3" min="1" max="50">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="custom-url">Optional Custom MAST FITS URL (HTTPS)</label>
+        <input id="custom-url" type="text" placeholder="https://mast.stsci.edu/...">
+      </div>
+
+      <label class="check-row">
+        <input id="scan-offline" type="checkbox">
+        <span>Use offline synthetic benchmark instead of live telescope data</span>
+      </label>
+
+      <div class="btn-row">
+        <button class="btn btn-launch" type="button" onclick="launchScan()">Run Discovery Scan</button>
+        <button class="btn" type="button" onclick="refreshAll()">Refresh Data</button>
+      </div>
+
+      <div class="btn-row">
+        <a class="btn btn-ecsv" href="/api/export_ecsv">Download ECSV</a>
+        <a class="btn btn-zip" href="/api/export_zip">Download ZIP</a>
+        <a class="btn" href="/api/export_html">Export HTML</a>
+        <a class="btn btn-stop" href="/api/stop">Stop Server</a>
+      </div>
+
+      <pre id="worker-log" class="log-box">Loading worker telemetry...</pre>
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">Discovery Candidates (<span id="cand-count">0</span>)</h2>
+      <div id="cards-container" class="cards-list">
+        <p class="subtitle">Loading candidates catalog...</p>
+      </div>
+    </div>
   </div>
 
-  <div class="panel">
-    <h3>Discovered Planetary Candidates</h3>
-    <table>
-      <thead>
-        <tr>
-          <th>Target</th>
-          <th>RA (deg)</th>
-          <th>Dec (deg)</th>
-          <th>Epoch (days)</th>
-          <th>Period (days)</th>
-          <th>Depth</th>
-          <th>SDE</th>
-          <th>Verdict</th>
-          <th>Diagnostic Plot</th>
-          <th>HLSP FITS</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td><strong>TIC_987654321</strong></td>
-          <td>271.8281</td>
-          <td>-28.4590</td>
-          <td>1.2304</td>
-          <td>3.5153</td>
-          <td>0.00769</td>
-          <td>10.5</td>
-          <td><span class="tag tag-planet">planet_candidate</span></td>
-          <td><a class="file-link" href="/TIC_987654321.png" target="_blank">TIC_987654321.png</a></td>
-          <td><a class="file-link" href="/hlsp_exo_tic_987654321.fits">hlsp_exo_tic_987654321.fits</a></td>
-        </tr>
-        <tr>
-          <td><strong>ROMAN_001</strong></td>
-          <td>268.9102</td>
-          <td>-28.1122</td>
-          <td>25.6120</td>
-          <td>22.1000</td>
-          <td>0.00890</td>
-          <td>9.8</td>
-          <td><span class="tag tag-planet">planet_candidate</span></td>
-          <td><span class="tag">roman_results.png</span></td>
-          <td><span class="tag">hlsp_exo_tic99887766.fits</span></td>
-        </tr>
-        <tr>
-          <td><strong>OGLE_2026_01</strong></td>
-          <td>269.4510</td>
-          <td>-29.8901</td>
-          <td>31.2050</td>
-          <td>14.7500</td>
-          <td>0.02100</td>
-          <td>8.4</td>
-          <td><span class="tag tag-anomaly">microlensing_alert</span></td>
-          <td><span class="tag">ogle_real_alert.png</span></td>
-          <td><span class="tag">hlsp_exo_tic55443322.fits</span></td>
-        </tr>
-        <tr>
-          <td><strong>TIC_12345678</strong></td>
-          <td>270.1234</td>
-          <td>-29.4567</td>
-          <td>12.3450</td>
-          <td>18.5200</td>
-          <td>0.01420</td>
-          <td>7.9</td>
-          <td><span class="tag tag-anomaly">anomaly_candidate</span></td>
-          <td><span class="tag">TIC_12345678.png</span></td>
-          <td><span class="tag">hlsp_exo_tic12345678.fits</span></td>
-        </tr>
-      </tbody>
-    </table>
-  </div>
+  <script>
+    function escapeHtml(text) {
+      var div = document.createElement("div");
+      div.appendChild(document.createTextNode(String(text || "")));
+      return div.innerHTML;
+    }
+
+    function launchScan() {
+      var mode = document.getElementById("scan-mode").value;
+      var sector = document.getElementById("scan-sector").value || "55";
+      var offset = document.getElementById("scan-offset").value || "0";
+      var targets = document.getElementById("scan-targets").value || "1";
+      var customUrl = document.getElementById("custom-url").value.trim();
+      var offline = document.getElementById("scan-offline").checked ? "1" : "0";
+
+      var url = "/api/scan?mode=" + encodeURIComponent(mode)
+        + "&sector=" + encodeURIComponent(sector)
+        + "&offset=" + encodeURIComponent(offset)
+        + "&targets=" + encodeURIComponent(targets)
+        + "&offline=" + offline;
+
+      if (customUrl.length > 0) {
+        url += "&custom_url=" + encodeURIComponent(customUrl);
+      }
+
+      fetch(url)
+        .then(function(r) { return r.text(); })
+        .then(function(msg) {
+          var logBox = document.getElementById("worker-log");
+          logBox.textContent = msg + "\n" + logBox.textContent;
+          setTimeout(refreshAll, 1200);
+        })
+        .catch(function(err) {
+          alert("Scan start failed: " + err);
+        });
+    }
+
+    function refreshState() {
+      fetch("/api/state")
+        .then(function(r) { return r.json(); })
+        .then(function(st) {
+          var badge = document.getElementById("status-badge");
+          var detail = document.getElementById("status-detail");
+          var statusText = String(st.status || "idle").toUpperCase();
+          badge.textContent = "STATUS: " + statusText;
+          if (st.status === "running") {
+            badge.className = "badge badge-running";
+          } else {
+            badge.className = "badge";
+          }
+          var modeLabel = st.mode ? (" | Mode: " + st.mode) : "";
+          var targetLabel = (st.current_target && st.current_target !== "none") ? (" | Target: " + st.current_target) : "";
+          var timeLabel = st.last_update ? (" | " + st.last_update) : "";
+          detail.textContent = "Roman-Prep Engine" + modeLabel + targetLabel + timeLabel;
+        })
+        .catch(function() {});
+    }
+
+    function refreshLogs() {
+      fetch("/api/logs")
+        .then(function(r) { return r.text(); })
+        .then(function(txt) {
+          var box = document.getElementById("worker-log");
+          box.textContent = txt;
+          box.scrollTop = box.scrollHeight;
+        })
+        .catch(function() {});
+    }
+
+    function parseCsvRows(csvText) {
+      var lines = csvText.trim().split(/\r?\n/);
+      if (lines.length < 2) { return []; }
+      var rows = [];
+      for (var i = 1; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line) { continue; }
+        var cols = line.split(",");
+        if (cols.length >= 11) {
+          rows.push({
+            target: cols[0],
+            ra: cols[1],
+            dec: cols[2],
+            t0: cols[3],
+            period: cols[4],
+            depth: cols[5],
+            dur: cols[6],
+            sde: cols[7],
+            decision: cols[8],
+            image: cols[9],
+            fits: cols[10]
+          });
+        } else if (cols.length >= 9) {
+          rows.push({
+            target: cols[0],
+            ra: cols[1],
+            dec: cols[2],
+            t0: cols[3],
+            period: cols[5],
+            depth: cols[4],
+            dur: "-",
+            sde: "-",
+            decision: cols[6],
+            image: cols[7],
+            fits: cols[8]
+          });
+        }
+      }
+      return rows.reverse();
+    }
+
+    function refreshCandidates() {
+      fetch("/api/candidates")
+        .then(function(r) { return r.text(); })
+        .then(function(csvText) {
+          var rows = parseCsvRows(csvText);
+          document.getElementById("cand-count").textContent = String(rows.length);
+          var container = document.getElementById("cards-container");
+          if (rows.length === 0) {
+            container.innerHTML = "<p class='subtitle'>No candidate records yet. Start a scan above.</p>";
+            return;
+          }
+
+          var html = "";
+          for (var i = 0; i < Math.min(rows.length, 30); i++) {
+            var item = rows[i];
+            var dec = item.decision || "";
+            var cardClass = "card";
+            var tagClass = "tag";
+            if (dec.indexOf("planet") >= 0 || dec.indexOf("sibling") >= 0 || dec.indexOf("monotransit") >= 0) {
+              cardClass += " card-planet";
+              tagClass += " tag-planet";
+            } else if (dec.indexOf("anomaly") >= 0 || dec.indexOf("microlensing") >= 0) {
+              cardClass += " card-anomaly";
+              tagClass += " tag-anomaly";
+            }
+
+            var depFloat = parseFloat(item.depth);
+            var depthDisplay = isNaN(depFloat) ? escapeHtml(item.depth) : ((depFloat * 100.0).toFixed(3) + "% (" + Math.round(depFloat * 1000000.0) + " ppm)");
+
+            html += "<div class='" + cardClass + "'>";
+            html += "  <div class='card-header'>";
+            html += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
+            html += "    <span class='" + tagClass + "'>" + escapeHtml(dec) + "</span>";
+            html += "  </div>";
+            html += "  <div class='metrics-grid'>";
+            html += "    <div class='metric-item'><span class='metric-label'>Period / tE (d)</span><span class='metric-val'>" + escapeHtml(item.period) + "</span></div>";
+            html += "    <div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + escapeHtml(item.t0) + "</span></div>";
+            html += "    <div class='metric-item'><span class='metric-label'>Depth / Amp</span><span class='metric-val'>" + depthDisplay + "</span></div>";
+            html += "    <div class='metric-item'><span class='metric-label'>SDE / Sigma</span><span class='metric-val'>" + escapeHtml(item.sde) + "</span></div>";
+            html += "    <div class='metric-item'><span class='metric-label'>RA (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + "</span></div>";
+            html += "    <div class='metric-item'><span class='metric-label'>Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.dec) + "</span></div>";
+            html += "  </div>";
+
+            if (item.image && item.image !== "none.png") {
+              html += "  <a href='/" + encodeURIComponent(item.image) + "' target='_blank'>";
+              html += "    <img class='plot-img' src='/" + encodeURIComponent(item.image) + "' alt='Diagnostic Plot' loading='lazy'>";
+              html += "  </a>";
+            }
+
+            html += "  <div class='card-links'>";
+            if (item.image) {
+              html += "    <a class='file-link' href='/" + encodeURIComponent(item.image) + "' target='_blank'>View Plot</a>";
+            }
+            if (item.fits) {
+              html += "    <a class='file-link' href='/" + encodeURIComponent(item.fits) + "'>Download FITS</a>";
+            }
+            html += "  </div>";
+            html += "</div>";
+          }
+          container.innerHTML = html;
+        })
+        .catch(function() {});
+    }
+
+    function refreshAll() {
+      refreshState();
+      refreshLogs();
+      refreshCandidates();
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 4000);
+  </script>
 </body>
 </html>
