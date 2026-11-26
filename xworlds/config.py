@@ -54,8 +54,8 @@ SHARPNESS_MIN = 1.05
 MIN_POINTS_REQUIRED = 100
 
 # Network and scanning defaults
-SECTOR_DEFAULT = 1
-BATCH_LIMIT = 1
+SECTOR_DEFAULT = 108
+BATCH_LIMIT = 15
 NASA_TAP_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 
 

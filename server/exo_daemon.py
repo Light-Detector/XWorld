@@ -127,7 +127,7 @@ def stop_previous_daemon_instances():
 # ---------------------------------------------------------------------
 # NAME: Candidate CSV Standard Parser
 # FORMULA: records = parse(candidates.csv)
-# WHAT IT DOES: Parses candidates.csv into normalized 22-field dictionaries
+# WHAT IT DOES: Parses candidates.csv into normalized 26-field dictionaries
 # HOW IT HELPS: Unifies JSON API, offline HTML report, and ZIP index generation
 # QUANTITIES:
 #   records : List of normalized candidate dictionaries (list)
@@ -151,7 +151,7 @@ def parse_candidates_dicts():
         if len(row) == 0:
             continue
 
-        # Step 2: Normalize 22-column, 17-column, 11-column, and 9-column rows uniformly
+        # Step 2: Normalize 26, 22, 17, 11, and 9-column rows uniformly
         n_cols = len(row)
         if n_cols >= 22:
             rcomp_s = row[17].strip()
@@ -169,6 +169,26 @@ def parse_candidates_dicts():
             vsx_s = row[21].strip()
             if len(vsx_s) == 0:
                 vsx_s = "none"
+            if n_cols >= 26:
+                exofop_s = row[22].strip()
+                if len(exofop_s) == 0:
+                    exofop_s = "none"
+                msec_s = row[23].strip()
+                if len(msec_s) == 0:
+                    msec_s = "none"
+                xsec_raw = row[24].strip()
+                try:
+                    xsec_s = str(int(float(xsec_raw)))
+                except Exception:
+                    xsec_s = "0"
+                hlsp_s = row[25].strip()
+                if len(hlsp_s) == 0:
+                    hlsp_s = "none"
+            else:
+                exofop_s = "none"
+                msec_s = "none"
+                xsec_s = "0"
+                hlsp_s = "none"
             rec = {
                 "target": row[0],
                 "ra": row[1],
@@ -191,7 +211,11 @@ def parse_candidates_dicts():
                 "secondary_snr": secsnr_s,
                 "centroid_sigma": centsig_s,
                 "simbad_type": simbad_s,
-                "vsx_type": vsx_s
+                "vsx_type": vsx_s,
+                "exofop_status": exofop_s,
+                "multisector_status": msec_s,
+                "extra_sectors_checked": xsec_s,
+                "hlsp_source": hlsp_s
             }
         elif n_cols >= 17:
             rec = {
@@ -216,7 +240,11 @@ def parse_candidates_dicts():
                 "secondary_snr": "0.0",
                 "centroid_sigma": "0.0",
                 "simbad_type": "none",
-                "vsx_type": "none"
+                "vsx_type": "none",
+                "exofop_status": "none",
+                "multisector_status": "none",
+                "extra_sectors_checked": "0",
+                "hlsp_source": "none"
             }
         elif n_cols == 11:
             mode_val = "transit"
@@ -249,7 +277,11 @@ def parse_candidates_dicts():
                 "secondary_snr": "0.0",
                 "centroid_sigma": "0.0",
                 "simbad_type": "none",
-                "vsx_type": "none"
+                "vsx_type": "none",
+                "exofop_status": "none",
+                "multisector_status": "none",
+                "extra_sectors_checked": "0",
+                "hlsp_source": "none"
             }
         elif n_cols == 9:
             rec = {
@@ -274,7 +306,11 @@ def parse_candidates_dicts():
                 "secondary_snr": "0.0",
                 "centroid_sigma": "0.0",
                 "simbad_type": "none",
-                "vsx_type": "none"
+                "vsx_type": "none",
+                "exofop_status": "none",
+                "multisector_status": "none",
+                "extra_sectors_checked": "0",
+                "hlsp_source": "none"
             }
         else:
             continue
@@ -324,11 +360,11 @@ def load_synchronized_state():
     if "current_target" not in st:
         st["current_target"] = "none"
     if "sector" not in st:
-        st["sector"] = 55
+        st["sector"] = 108
     if "offset" not in st:
         st["offset"] = 0
     if "targets" not in st:
-        st["targets"] = 1
+        st["targets"] = 15
     if "custom_url" not in st:
         st["custom_url"] = ""
     if "offline" not in st:
@@ -401,7 +437,7 @@ def build_offline_report_html(relative_paths=False):
         # Choose left stripe and tag color class
         card_cls = "card"
         tag_cls = "tag"
-        if "planet" in dec_raw or "sibling" in dec_raw or "monotransit" in dec_raw:
+        if "planet" in dec_raw or "sibling" in dec_raw or "monotransit" in dec_raw or "ctoi" in dec_raw or "ffp" in dec_raw:
             card_cls = "card card-planet"
             tag_cls = "tag tag-planet"
         elif "microlensing" in dec_raw or "anomaly" in dec_raw:
@@ -412,7 +448,9 @@ def build_offline_report_html(relative_paths=False):
             tag_cls = "tag tag-rejected"
 
         is_micro = False
-        if "microlensing" in dec_raw or "anomaly" in dec_raw or mode_raw == "microlensing":
+        if "microlensing" in dec_raw or mode_raw in ("microlensing", "ogle") or "ffp" in dec_raw or "pspl" in dec_raw:
+            is_micro = True
+        elif "anomaly" in dec_raw and mode_raw not in ("sibling", "sector", "faint"):
             is_micro = True
 
         # Format metric cells appropriately for transit vs microlensing
@@ -477,12 +515,25 @@ def build_offline_report_html(relative_paths=False):
             if len(fits_name) > 0:
                 fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
 
+        src_esc = html.escape(rec.get("hlsp_source", "none"))
         if is_micro:
             extra_metrics_html = ""
         else:
             rcomp_esc = html.escape(rec.get("r_comp_rjup", "0.0"))
             simbad_esc = html.escape(rec.get("simbad_type", "none"))
             vsx_esc = html.escape(rec.get("vsx_type", "none"))
+            exofop_esc = html.escape(rec.get("exofop_status", "none"))
+            msec_raw = rec.get("multisector_status", "none")
+            xsec_raw = rec.get("extra_sectors_checked", "0")
+            try:
+                xsec_n = int(float(xsec_raw))
+            except Exception:
+                xsec_n = 0
+            if xsec_n > 0:
+                msec_disp = msec_raw + " (" + str(xsec_n) + ")"
+            else:
+                msec_disp = msec_raw
+            msec_esc = html.escape(msec_disp)
             extra_metrics_html = (
                 "<div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>"
                 + rcomp_esc
@@ -491,6 +542,12 @@ def build_offline_report_html(relative_paths=False):
                 + simbad_esc
                 + " / "
                 + vsx_esc
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>"
+                + exofop_esc
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>"
+                + msec_esc
                 + "</span></div>"
             )
 
@@ -508,6 +565,7 @@ def build_offline_report_html(relative_paths=False):
             + "<div class='metric-item'><span class='metric-label'>" + lbl_sig + "</span><span class='metric-val'>" + sig_val + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + html.escape(rec["oe_ratio"]) + " | " + html.escape(rec["box_sharpness"]) + "</span></div>"
             + extra_metrics_html
+            + "<div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + src_esc + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(rec["ra"]) + ", " + html.escape(rec["dec"]) + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + html.escape(rec["teff_k"]) + "</span></div>"
             + "</div>"
@@ -660,7 +718,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+        self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data:")
         super().end_headers()
 
     def do_GET(self):
@@ -676,6 +734,37 @@ class ExoHandler(SimpleHTTPRequestHandler):
             else:
                 html_bytes = b"<html><body><h2>XWorlds</h2></body></html>"
             send_bytes_response(self, "text/html; charset=utf-8", html_bytes)
+
+        # Route 1b: Android PWA Web Manifest, Service Worker, and App Icon
+        elif p == "/manifest.json":
+            man_path = os.path.join(config.WEB_DIR, "manifest.json")
+            if os.path.exists(man_path):
+                f = open(man_path, "rb")
+                man_bytes = f.read()
+                f.close()
+            else:
+                man_bytes = b'{"name":"XWorlds","display":"standalone","start_url":"/"}'
+            send_bytes_response(self, "application/manifest+json; charset=utf-8", man_bytes)
+
+        elif p == "/sw.js":
+            sw_path = os.path.join(config.WEB_DIR, "sw.js")
+            if os.path.exists(sw_path):
+                f = open(sw_path, "rb")
+                sw_bytes = f.read()
+                f.close()
+            else:
+                sw_bytes = b""
+            send_bytes_response(self, "application/javascript; charset=utf-8", sw_bytes)
+
+        elif p == "/icon.svg":
+            icon_path = os.path.join(config.WEB_DIR, "icon.svg")
+            if os.path.exists(icon_path):
+                f = open(icon_path, "rb")
+                icon_bytes = f.read()
+                f.close()
+            else:
+                icon_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"></svg>'
+            send_bytes_response(self, "image/svg+xml", icon_bytes)
 
         # Route 2: Synchronized State JSON endpoint
         elif p == "/api/state":
@@ -738,15 +827,15 @@ class ExoHandler(SimpleHTTPRequestHandler):
         elif p == "/api/scan":
             params = parse_qs(u.query)
             raw_mode = params.get("mode", ["sibling"])[0]
-            if raw_mode in ("sibling", "sector", "microlensing"):
+            if raw_mode in ("sibling", "sector", "faint", "microlensing", "ogle"):
                 scan_mode = raw_mode
             else:
                 scan_mode = "sibling"
 
             try:
-                scan_sector = max(1, min(999, int(params.get("sector", ["55"])[0])))
+                scan_sector = max(1, min(999, int(params.get("sector", ["108"])[0])))
             except Exception:
-                scan_sector = 55
+                scan_sector = 108
 
             try:
                 scan_offset = max(0, int(params.get("offset", ["0"])[0]))
@@ -754,9 +843,9 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 scan_offset = 0
 
             try:
-                scan_targets = max(1, min(50, int(params.get("targets", ["1"])[0])))
+                scan_targets = max(1, min(50, int(params.get("targets", ["15"])[0])))
             except Exception:
-                scan_targets = 1
+                scan_targets = 15
 
             custom_url = params.get("custom_url", [""])[0].strip()
             use_offline = params.get("offline", ["0"])[0] in ("1", "true")

@@ -369,7 +369,14 @@ class TestXWorldsPipeline(unittest.TestCase):
         daemon_path = os.path.join(config.SERVER_DIR, "exo_daemon.py")
         with open(daemon_path, "r", encoding="utf-8") as f_daemon:
             daemon_src = f_daemon.read()
-        for heavy_pkg in ("import numpy", "import scipy", "import astropy", "import matplotlib"):
+        for heavy_pkg in (
+            "import numpy",
+            "import scipy",
+            "import astropy",
+            "import matplotlib",
+            "import VBMicrolensing",
+            "import emcee"
+        ):
             self.assertNotIn(heavy_pkg, daemon_src)
 
         # Ensure mobile dashboard carries required viewport meta tag
@@ -752,7 +759,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(verdict, "rejected_background_eb")
 
     def test_stage_d_catalog_vetting_and_queries(self):
-        """Verify Stage D SIMBAD/VSX rules, curl mocks, skip logic, and 22-column schemas."""
+        """Verify Stage D SIMBAD/VSX rules, curl mocks, skip logic, and 26-column schemas."""
         import json
         import tempfile
         from unittest.mock import patch
@@ -821,7 +828,9 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(v_var, "rejected_known_variable")
 
             with patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
-                 patch.object(data_fetch, "query_vsx_type", return_value="EP"):
+                 patch.object(data_fetch, "query_vsx_type", return_value="EP"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
                 v_ep = exo_worker.evaluate_transit_signal(
                     "TIC_STAGED_EP", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
@@ -834,7 +843,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                 self.assertIn("CENTSIG", h_ep[1].header)
 
             with patch.object(data_fetch, "query_simbad_otype", return_value="catalog_offline"), \
-                 patch.object(data_fetch, "query_vsx_type", return_value="catalog_offline"):
+                 patch.object(data_fetch, "query_vsx_type", return_value="catalog_offline"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
                 v_off = exo_worker.evaluate_transit_signal(
                     "TIC_STAGED_OFF", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
@@ -856,24 +867,38 @@ class TestXWorldsPipeline(unittest.TestCase):
                 self.assertEqual(h_q[1].header["SIMBAD"], "skipped")
                 self.assertEqual(h_q[1].header["VSXTYPE"], "skipped")
 
-            # Verify ECSV reads space-containing "EP (Known Exoplanet)" and jupiterRad unit cleanly
+            # Verify ECSV reads space-containing "EP (Known Exoplanet)", int64 XSECTORS, and jupiterRad
             tab = Table.read(out_paths["candidates_ecsv"], format="ascii.ecsv")
             self.assertEqual(len(tab), 5)
+            self.assertEqual(len(tab.colnames), 26)
             self.assertEqual(str(tab["r_comp_rjup"].unit), "jupiterRad")
+            self.assertEqual(tab["extra_sectors_checked"].dtype.kind, "i")
             ep_idx = list(tab["target"]).index("TIC_STAGED_EP")
             self.assertEqual(str(tab["vsx_type"][ep_idx]), "EP (Known Exoplanet)")
+            self.assertEqual(str(tab["exofop_status"][ep_idx]), "clear_novel")
+            self.assertEqual(str(tab["hlsp_source"][ep_idx]), "SPOC")
 
-        # Step 4: Verify 17-column legacy backfill in CSV/ECSV and daemon UI HTML
+        # Step 4: Verify 17-column and 22-column legacy backfill to 26 cols in CSV/ECSV and UI HTML
         row_17 = [
             "TIC_OLD17", "10.0", "20.0", "1.0", "3.5", "0.01", "0.1", "10.0",
             "0.98", "1.5", "0.0", "5500.0", "0.9", "sector", "planet_candidate",
             "none.png", "none.fits"
         ]
         backfilled = export_tools.normalize_catalog_row(row_17)
-        self.assertEqual(len(backfilled), 22)
+        self.assertEqual(len(backfilled), 26)
         self.assertEqual(backfilled[17], "0.0")
         self.assertEqual(backfilled[20], "none")
         self.assertEqual(backfilled[21], "none")
+        self.assertEqual(backfilled[22], "none")
+        self.assertEqual(backfilled[23], "none")
+        self.assertEqual(backfilled[24], "0")
+        self.assertEqual(backfilled[25], "none")
+
+        row_22 = list(row_17) + ["0.5", "0.0", "0.0", "*", "none"]
+        backfilled_22 = export_tools.normalize_catalog_row(row_22)
+        self.assertEqual(len(backfilled_22), 26)
+        self.assertEqual(backfilled_22[24], "0")
+        self.assertEqual(backfilled_22[25], "none")
 
         with tempfile.TemporaryDirectory() as tmp_ui:
             csv_ui = os.path.join(tmp_ui, "candidates.csv")
@@ -896,13 +921,668 @@ class TestXWorldsPipeline(unittest.TestCase):
                 self.assertEqual(recs[0]["r_comp_rjup"], "0.0")
                 self.assertEqual(recs[0]["simbad_type"], "none")
                 self.assertEqual(recs[0]["vsx_type"], "none")
+                self.assertEqual(recs[0]["exofop_status"], "none")
+                self.assertEqual(recs[0]["multisector_status"], "none")
+                self.assertEqual(recs[0]["extra_sectors_checked"], "0")
+                self.assertEqual(recs[0]["hlsp_source"], "none")
                 rep_html = exo_daemon.build_offline_report_html(relative_paths=False).decode("utf-8")
                 self.assertIn("R_comp (Rjup)", rep_html)
                 self.assertIn("SIMBAD / VSX", rep_html)
+                self.assertIn("ExoFOP", rep_html)
+                self.assertIn("Multi-Sector", rep_html)
+                self.assertIn("Source", rep_html)
                 self.assertNotIn("fetch(", rep_html)
             finally:
                 exo_daemon.CANDIDATES_CSV = orig_csv
                 exo_daemon.ECSV_FILE = orig_ecsv
+
+    def test_phase0_median_filter_edges_and_low_sde_giant(self):
+        """Verify nearest median filter edges, low-SDE giant gating, and defaults."""
+        import tempfile
+
+        self.assertEqual(config.SECTOR_DEFAULT, 108)
+        self.assertEqual(config.BATCH_LIMIT, 15)
+
+        t1 = np.linspace(0.0, 12.0, 600)
+        t2 = np.linspace(13.0, 25.0, 600)
+        t_edge = np.concatenate([t1, t2])
+        f_edge = np.concatenate([
+            1.02 - (0.003 * t1),
+            0.98 + (0.003 * (t2 - 13.0))
+        ])
+        err_edge = np.full_like(t_edge, 0.0005, dtype=np.float64)
+        _, _, _, _, f_det = transit_math.detrend_by_orbit_segments(
+            t_edge, f_edge, err_edge, gap_days=0.20, kernel_size=101
+        )
+        self.assertGreater(float(np.min(f_det)), 0.990)
+        self.assertLess(abs(float(f_det[0]) - 1.0), 0.006)
+        self.assertLess(abs(float(f_det[-1]) - 1.0), 0.006)
+
+        rng = np.random.RandomState(42)
+        t_low = np.linspace(0.0, 26.0, 900)
+        f_low = 1.0 + rng.normal(0.0, 0.0012, len(t_low))
+        phase_mask = (np.mod(t_low - 1.0, 4.2) < 0.08)
+        f_low[phase_mask] -= 0.0005
+        err_low = np.full_like(t_low, 0.0012, dtype=np.float64)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta = {
+                "ra": 45.0,
+                "dec": -20.0,
+                "teff": 4200.0,
+                "rstar": 30.0,
+                "sector": 108,
+                "ticid": 990001
+            }
+            verdict = exo_worker.evaluate_transit_signal(
+                "TIC_PHASE0_GIANT", meta, t_low, f_low, err_low,
+                out_paths, scan_mode="sector", offline=True
+            )
+            self.assertEqual(verdict, "no_transit")
+
+    def test_phase1_exofop_vetting_and_queries(self):
+        """Verify Stage E1 ExoFOP query parsing, classifier rules, and selective worker gate."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        # Step 1: Verify direct Stage E1 classifier rules
+        self.assertEqual(
+            transit_math.apply_exofop_vetting("planet_candidate", "known_fp"),
+            "rejected_exofop_fp"
+        )
+        self.assertEqual(
+            transit_math.apply_exofop_vetting("planet_candidate", "known_ctoi"),
+            "known_ctoi_match"
+        )
+        self.assertEqual(
+            transit_math.apply_exofop_vetting("planet_candidate", "known_toi"),
+            "rejected_alias"
+        )
+        self.assertEqual(
+            transit_math.apply_exofop_vetting("planet_candidate", "clear_novel"),
+            "planet_candidate"
+        )
+        self.assertEqual(
+            transit_math.apply_exofop_vetting("sibling_candidate", "catalog_offline"),
+            "sibling_candidate"
+        )
+
+        # Step 2: Verify ExoFOP HTML AG-Grid rowData parsing and period matching
+        class FakeProc:
+            def __init__(self, rc, out_txt):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = ""
+
+        html_fp = (
+            "<html><script>\n"
+            + "var rowData = "
+            + json.dumps([{"toi": "TOI 1031.01", "ctoi": "TIC 304021498.01", "disp_tess": "EB", "disp_tfop": "FP"}])
+            + ";\n"
+            + "var rowData2 = [];\n"
+            + "var rowData3 = "
+            + json.dumps([{"prov": "toi"}, {"name": "TIC 304021498.01", "toi": "TOI 1031.01", "per": 5.6526}])
+            + ";\n"
+            + "</script></html>"
+        )
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, html_fp)):
+            self.assertEqual(data_fetch.query_exofop_tess(304021498, 5.65), "known_fp")
+            self.assertEqual(data_fetch.query_exofop_tess(304021498, 12.40), "clear_novel")
+
+        html_toi = (
+            "<html><script>\n"
+            + "var rowData = "
+            + json.dumps([{"toi": "TOI 144.01", "ctoi": "TIC 261136679.01", "disp_tess": "CP", "disp_tfop": "CP"}])
+            + ";\n"
+            + "var rowData2 = [];\n"
+            + "var rowData3 = "
+            + json.dumps([{"prov": "toi"}, {"name": "TIC 261136679.01", "toi": "TOI 144.01", "per": 6.2678}])
+            + ";\n"
+            + "</script></html>"
+        )
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, html_toi)):
+            self.assertEqual(data_fetch.query_exofop_tess("TIC 261136679", 6.27), "known_toi")
+            self.assertEqual(data_fetch.query_exofop_tess("TIC 261136679", 3.134), "known_toi")
+            self.assertEqual(data_fetch.query_exofop_tess("TIC 261136679", 11.50), "clear_novel")
+
+        html_ctoi = (
+            "<html><script>\n"
+            + "var rowData = [];\n"
+            + "var rowData2 = "
+            + json.dumps([{"ctoi": "TIC 65610.01", "cdisp": "PC", "tdisp": ""}])
+            + ";\n"
+            + "var rowData3 = "
+            + json.dumps([{"prov": "ctoi"}, {"name": "TIC 65610.01", "per": 5.8828}])
+            + ";\n"
+            + "</script></html>"
+        )
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, html_ctoi)):
+            self.assertEqual(data_fetch.query_exofop_tess(65610, 5.88), "known_ctoi")
+
+        html_empty = "<html><script>var rowData = [];\nvar rowData2 = [];</script></html>"
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, html_empty)):
+            self.assertEqual(data_fetch.query_exofop_tess(2001, 3.52), "clear_novel")
+
+        with patch.object(data_fetch.subprocess, "run", side_effect=OSError("timeout")):
+            self.assertEqual(data_fetch.query_exofop_tess(2001, 3.52), "catalog_offline")
+
+        # Step 3: Verify selective Stage E1 worker gating and quiet skip
+        t, f = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+        err = np.full_like(f, 0.0015, dtype=np.float64)
+        meta = {"ra": 45.0, "dec": 15.0, "teff": 5600.0, "rstar": 0.95, "sector": 108, "ticid": 445566}
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            cases = [
+                ("TIC_E1_FP", "known_fp", "rejected_exofop_fp"),
+                ("TIC_E1_CTOI", "known_ctoi", "known_ctoi_match"),
+                ("TIC_E1_TOI", "known_toi", "rejected_alias"),
+                ("TIC_E1_NOVEL", "clear_novel", "planet_candidate"),
+                ("TIC_E1_OFF", "catalog_offline", "planet_candidate"),
+            ]
+            for tid, exo_st, exp_dec in cases:
+                with patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                     patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                     patch.object(data_fetch, "query_exofop_tess", return_value=exo_st), \
+                     patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
+                    verdict = exo_worker.evaluate_transit_signal(
+                        tid, meta, t, f, err, out_paths, scan_mode="sector", offline=False
+                    )
+                    self.assertEqual(verdict, exp_dec)
+
+            rng = np.random.RandomState(77)
+            f_quiet = 1.0 + rng.normal(0.0, 0.001, len(t))
+            with patch.object(data_fetch, "query_simbad_otype", return_value="none") as m_sim, \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none") as m_vsx, \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel") as m_exo:
+                v_q = exo_worker.evaluate_transit_signal(
+                    "TIC_E1_QUIET", meta, t, f_quiet, err, out_paths, scan_mode="sector", offline=False
+                )
+                self.assertEqual(v_q, "no_transit")
+                m_sim.assert_not_called()
+                m_vsx.assert_not_called()
+                m_exo.assert_not_called()
+
+    def test_phase2_multisector_ram_verification(self):
+        """Verify Stage E2 multi-sector URL query, RAM streaming, repeat rejection, and Pmax."""
+        import io
+        import json
+        import tempfile
+        from unittest.mock import patch
+        import astropy.io.fits as fits
+
+        # Step 1: Verify MAST multi-sector CAOM URL discovery filtering and limit
+        class FakeProc:
+            def __init__(self, rc, out_txt):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = ""
+
+        mast_json = json.dumps({
+            "status": "COMPLETE",
+            "data": [
+                {"sequence_number": 27, "dataURL": "mast:TESS/product/s27-s_lc.fits"},
+                {"sequence_number": 28, "dataURL": "mast:TESS/product/s28-a_fast-lc.fits"},
+                {"sequence_number": 28, "dataURL": "mast:TESS/product/s28-s_lc.fits"},
+                {"sequence_number": 31, "dataURL": "mast:TESS/product/s31-s_lc.fits"},
+                {"sequence_number": 61, "dataURL": "mast:TESS/product/s61-s_lc.fits"},
+                {"sequence_number": 95, "dataURL": "mast:TESS/product/s95-s_lc.fits"},
+            ]
+        })
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, mast_json)):
+            found = data_fetch.fetch_other_tess_sector_urls("TIC_261136679", 27, max_sectors=3)
+            got_secs = []
+            for item in found:
+                got_secs.append(item["sector"])
+            self.assertEqual(got_secs, [95, 61, 31])
+
+        with patch.object(data_fetch.subprocess, "run", side_effect=OSError("offline")):
+            self.assertEqual(data_fetch.fetch_other_tess_sector_urls(261136679, 27), [])
+
+        # Step 2: Verify direct confirmed_repeat, rejected_non_repeating, and second_dip_Pmax_*
+        rng = np.random.RandomState(101)
+        t_ext = np.linspace(35.0, 62.0, 900)
+        f_rep = 1.0 + rng.normal(0.0, 0.001, len(t_ext))
+        ph_rep = np.abs(t_ext - (1.25 + (np.round((t_ext - 1.25) / 3.52) * 3.52)))
+        f_rep[ph_rep <= 0.06] -= 0.012
+        chk_rep = transit_math.check_periodic_repeat_in_sector(t_ext, f_rep, 3.52, 1.25, 0.12, 0.012)
+        self.assertEqual(chk_rep["status"], "repeat_confirmed")
+        d_rep, st_rep, n_rep = transit_math.evaluate_multisector_candidate("planet_candidate", [chk_rep])
+        self.assertEqual(d_rep, "planet_candidate")
+        self.assertEqual(st_rep, "confirmed_repeat")
+        self.assertEqual(n_rep, 1)
+
+        f_flat = 1.0 + rng.normal(0.0, 0.001, len(t_ext))
+        chk_miss = transit_math.check_periodic_repeat_in_sector(t_ext, f_flat, 3.52, 1.25, 0.12, 0.012)
+        self.assertEqual(chk_miss["status"], "non_repeating")
+        d_miss, st_miss, n_miss = transit_math.evaluate_multisector_candidate("planet_candidate", [chk_miss])
+        self.assertEqual(d_miss, "rejected_non_repeating")
+        self.assertEqual(st_miss, "rejected_non_repeating")
+        self.assertEqual(n_miss, 1)
+
+        t_mono = np.linspace(2040.0, 2066.0, 900)
+        f_mono = 1.0 + rng.normal(0.0, 0.0008, len(t_mono))
+        f_mono[np.abs(t_mono - 2058.5) <= 0.09] -= 0.015
+        chk_mono = transit_math.check_periodic_repeat_in_sector(t_mono, f_mono, 0.0, 2010.0, 0.18, 0.015)
+        self.assertTrue(chk_mono["status"].startswith("second_dip_Pmax_"))
+        d_mo, st_mo, n_mo = transit_math.evaluate_multisector_candidate("monotransit_candidate", [chk_mono])
+        self.assertEqual(d_mo, "monotransit_candidate")
+        self.assertTrue(st_mo.startswith("second_dip_Pmax_"))
+        self.assertEqual(n_mo, 1)
+
+        # Step 3: Verify full RAM-streamed FITS evaluation inside evaluate_transit_signal
+        def build_ram_fits_bytes(t_arr, f_arr, tic_id_val=556677):
+            p_hdr = fits.Header()
+            p_hdr["TICID"] = tic_id_val
+            p_hdr["SECTOR"] = 109
+            p_hdr["RA_OBJ"] = 50.0
+            p_hdr["DEC_OBJ"] = -15.0
+            p_hdr["TEFF"] = 5600.0
+            p_hdr["RADIUS"] = 0.95
+            col_t = fits.Column(name="TIME", format="D", array=t_arr)
+            col_f = fits.Column(name="PDCSAP_FLUX", format="D", array=f_arr)
+            col_e = fits.Column(name="PDCSAP_FLUX_ERR", format="D", array=np.full_like(f_arr, 0.0012))
+            col_q = fits.Column(name="QUALITY", format="J", array=np.zeros(len(t_arr), dtype=np.int32))
+            hdul = fits.HDUList([
+                fits.PrimaryHDU(header=p_hdr),
+                fits.BinTableHDU.from_columns([col_t, col_f, col_e, col_q])
+            ])
+            buf = io.BytesIO()
+            hdul.writeto(buf)
+            return buf.getvalue()
+
+        t_p, f_p = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0012)
+        err_p = np.full_like(f_p, 0.0012, dtype=np.float64)
+        meta_p = {"ra": 50.0, "dec": -15.0, "teff": 5600.0, "rstar": 0.95, "sector": 108, "ticid": 556677}
+        fits_rep_bytes = build_ram_fits_bytes(t_ext, f_rep)
+        fits_flat_bytes = build_ram_fits_bytes(t_ext, f_flat)
+        sec_stub = [{"sector": 109, "url": "https://mast.example.test/s109.fits"}]
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            with patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=sec_stub), \
+                 patch.object(data_fetch, "fetch_fits_to_ram", side_effect=lambda _: io.BytesIO(fits_rep_bytes)):
+                v_rep = exo_worker.evaluate_transit_signal(
+                    "TIC_E2_REP", meta_p, t_p, f_p, err_p, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_rep, "planet_candidate")
+
+            with patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=sec_stub), \
+                 patch.object(data_fetch, "fetch_fits_to_ram", side_effect=lambda _: io.BytesIO(fits_flat_bytes)):
+                v_miss = exo_worker.evaluate_transit_signal(
+                    "TIC_E2_MISS", meta_p, t_p, f_p, err_p, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(v_miss, "rejected_non_repeating")
+
+            rng_q = np.random.RandomState(55)
+            f_quiet = 1.0 + rng_q.normal(0.0, 0.001, len(t_p))
+            with patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=sec_stub) as m_sec:
+                v_q = exo_worker.evaluate_transit_signal(
+                    "TIC_E2_QUIET", meta_p, t_p, f_quiet, err_p, out_paths, scan_mode="sector", offline=False
+                )
+                self.assertEqual(v_q, "no_transit")
+                m_sec.assert_not_called()
+
+    def test_phase3_faint_hlsp_qlp_tglc(self):
+        """Verify Stage B faint HLSP manifest slicing, QLP/TGLC FITS parsing, and mode."""
+        import http.server
+        import io
+        import tempfile
+        import threading
+        import urllib.request
+        from unittest.mock import patch
+        import astropy.io.fits as fits
+        from server import exo_daemon
+
+        # Step 1: Verify QLP and TGLC manifest parsing with quoted URLs and offline fallback
+        qlp_sh = (
+            "#!/bin/sh\n"
+            + "curl -f --create-dirs --output 's0055/hlsp_qlp_tess_ffi_s0055-0000000005114860_tess_v01_llc.fits' "
+            + "'https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/qlp/s0055/5114860_llc.fits'\n"
+            + "curl -f --create-dirs --output 's0055/hlsp_qlp_tess_ffi_s0055-0000000005114862_tess_v01_llc.fits' "
+            + "'https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/qlp/s0055/5114862_llc.fits'\n"
+        )
+        tglc_sh = (
+            "#!/bin/sh\n"
+            + "curl -f --create-dirs --output 's0055/hlsp_tglc_tess_ffi_gaiaid-1738568371618586752-s0055-cam1-ccd1_tess_v1_llc.fits' "
+            + "'https://archive.stsci.edu/hlsps/tglc/s0055/hlsp_tglc_tess_ffi_gaiaid-1738568371618586752-s0055-cam1-ccd1_tess_v1_llc.fits'\n"
+        )
+
+        def fake_slice(url, start_b, end_b):
+            if "qlp" in url:
+                return qlp_sh
+            return tglc_sh
+
+        with patch.object(data_fetch, "slice_manifest_range", side_effect=fake_slice):
+            items = data_fetch.fetch_faint_hlsp_targets(55, offset=0, count=3, offline=False)
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0]["hlsp_source"], "QLP")
+        self.assertEqual(items[0]["tic_id"], "TIC_5114860")
+        self.assertEqual(items[1]["hlsp_source"], "TGLC")
+        self.assertEqual(items[1]["tic_id"], "GAIA_1738568371618586752")
+
+        off_items = data_fetch.fetch_faint_hlsp_targets(108, offset=0, count=2, offline=True)
+        self.assertEqual(len(off_items), 2)
+        self.assertEqual(off_items[0]["source"], "offline_fallback")
+
+        # Step 2: Build QLP and error-free TGLC FITS bytes and validate parser
+        t_arr, f_arr = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0020)
+        err_arr = np.full_like(f_arr, 0.0020, dtype=np.float64)
+
+        hdr_qlp = fits.Header()
+        hdr_qlp["TICID"] = 5114860
+        hdr_qlp["SECTOR"] = 26
+        hdr_qlp["RA_OBJ"] = 269.44
+        hdr_qlp["DEC_OBJ"] = 13.54
+        hdr_qlp["TEFF"] = 5841.0
+        hdr_qlp["RADIUS"] = 1.11
+        hdr_qlp["TESSMAG"] = 13.8
+        hdr_qlp["ORIGIN"] = "MIT/QLP"
+        hdul_qlp = fits.HDUList([
+            fits.PrimaryHDU(header=hdr_qlp),
+            fits.BinTableHDU.from_columns([
+                fits.Column(name="TIME", format="D", array=t_arr),
+                fits.Column(name="KSPSAP_FLUX", format="D", array=f_arr),
+                fits.Column(name="KSPSAP_FLUX_ERR", format="D", array=err_arr),
+                fits.Column(name="QUALITY", format="J", array=np.zeros(len(t_arr), dtype=np.int32))
+            ])
+        ])
+        buf_qlp = io.BytesIO()
+        hdul_qlp.writeto(buf_qlp)
+        tq, fq, eq, mq = data_fetch.parse_hlsp_lightcurve(buf_qlp.getvalue())
+        self.assertEqual(mq["hlsp_source"], "QLP")
+        self.assertEqual(mq["ticid"], 5114860)
+        self.assertGreater(len(tq), 500)
+
+        hdr_tglc = fits.Header()
+        hdr_tglc["TICID"] = "352626643"
+        hdr_tglc["SECTOR"] = 55
+        hdr_tglc["RA_OBJ"] = 321.83
+        hdr_tglc["DEC_OBJ"] = 5.83
+        hdr_tglc["TESSMAG"] = 14.59
+        hdr_tglc["ORIGIN"] = "UCSB/TGLC"
+        hdul_tglc = fits.HDUList([
+            fits.PrimaryHDU(header=hdr_tglc),
+            fits.BinTableHDU.from_columns([
+                fits.Column(name="time", format="D", array=t_arr),
+                fits.Column(name="cal_psf_flux", format="D", array=f_arr),
+                fits.Column(name="TESS_flags", format="J", array=np.zeros(len(t_arr), dtype=np.int32))
+            ])
+        ])
+        buf_tglc = io.BytesIO()
+        hdul_tglc.writeto(buf_tglc)
+        tglc_bytes = buf_tglc.getvalue()
+        tt, ft, et, mt = data_fetch.parse_hlsp_lightcurve(tglc_bytes)
+        self.assertEqual(mt["hlsp_source"], "TGLC")
+        self.assertEqual(mt["ticid"], 352626643)
+        med_est = float(np.median(et))
+        self.assertGreater(med_est, 0.0012)
+        self.assertLess(med_est, 0.0032)
+
+        # Step 3: Run worker scan_faint_hlsp_targets cleanly with online TGLC stream mock
+        stub_targets = [{
+            "tic_id": "GAIA_1738568371618586752",
+            "url": "https://archive.stsci.edu/hlsps/tglc/test.fits",
+            "sector": 55,
+            "hlsp_source": "TGLC",
+            "source": "hlsp_manifest"
+        }]
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", return_value=stub_targets), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram", return_value=io.BytesIO(tglc_bytes)), \
+                 patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
+                found_online = exo_worker.scan_faint_hlsp_targets(
+                    55, 0, 1, "", False, out_paths
+                )
+            self.assertEqual(found_online, 1)
+
+            found_offline = exo_worker.scan_faint_hlsp_targets(
+                108, 0, 1, "", True, out_paths
+            )
+            self.assertGreaterEqual(found_offline, 1)
+
+        # Step 4: Verify daemon /api/scan accepts mode=faint cleanly
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_st = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            try:
+                exo_daemon.STATE_JSON = os.path.join(tmp_d, "state.json")
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates.ecsv")
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                    resp = urllib.request.urlopen(
+                        "http://127.0.0.1:" + str(port) + "/api/scan?mode=faint&sector=55&targets=2&offline=1"
+                    )
+                    body = resp.read().decode("utf-8")
+                    self.assertIn("mode=faint", body)
+                    m_popen.assert_called_once()
+                httpd.shutdown()
+                httpd.server_close()
+            finally:
+                exo_daemon.STATE_JSON = orig_st
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+
+    def test_phase4_ogle_microlensing_engine(self):
+        """Verify Stage E3 OGLE EWS alerts, VBMicrolensing+emcee fits, FFP/wing classes, and mode."""
+        import http.server
+        import tempfile
+        import threading
+        import time
+        import urllib.request
+        from unittest.mock import patch
+        import astropy.io.fits as fits
+        from xworlds import microlensing_math
+        from server import exo_daemon
+        from lab.demonstration.simulate import simulate_light_curve
+
+        # Step 1: Verify OGLE EWS HTML alert parsing and HMS/DMS conversion
+        class FakeProc:
+            def __init__(self, rc, out_txt):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = ""
+
+        ews_html = (
+            "<HTML><BODY><H1>OGLE-IV EWS 2026 SEASON</H1><TABLE>"
+            + '<TR class="trow"><TD><TD><A HREF="blg-0001.html" TARGET="event">2026-BLG-0001</A>'
+            + "<TD>BLG499.21<TD ALIGN=\"RIGHT\">4189<TD>17:19:55.45<TD>-30:16:43.4"
+            + "<TD>2461065.105<TD>2026-01-24.61<TD>42.900<TD>0.182<TD>5.551<TD>1.861<TD>1.000<TD>17.971<TD>17.971</TR>"
+            + "</TABLE></BODY></HTML>"
+        )
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ews_html)):
+            alerts = data_fetch.fetch_ogle_ews_alerts(count=2)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["event_id"], "OGLE-2026-BLG-0001")
+        self.assertAlmostEqual(alerts[0]["ra"], 259.981, places=2)
+        self.assertAlmostEqual(alerts[0]["dec"], -30.2787, places=2)
+        self.assertAlmostEqual(alerts[0]["tE_guess"], 42.9, places=2)
+        self.assertIn("2026/blg-0001/phot.dat", alerts[0]["phot_url"])
+
+        with patch.object(data_fetch.subprocess, "run", side_effect=OSError("offline")):
+            self.assertEqual(data_fetch.fetch_ogle_ews_alerts(count=2), [])
+
+        # Step 2: Verify OGLE phot.dat magnitude-to-flux conversion
+        phot_lines = []
+        for idx_p in range(40):
+            h_v = 2461000.0 + float(idx_p)
+            m_v = 18.0
+            if idx_p == 20:
+                m_v = 17.0
+            phot_lines.append(str(h_v) + " " + str(m_v) + " 0.020 1.2 120.0")
+        h_arr, f_arr, e_arr = data_fetch.parse_ogle_photometry("\n".join(phot_lines))
+        self.assertEqual(len(h_arr), 40)
+        self.assertAlmostEqual(float(np.max(f_arr)), 2.511886, places=3)
+        self.assertGreater(float(np.min(e_arr)), 0.0)
+
+        # Step 3: Verify VBMicrolensing + emcee fit speed and all 4 microlensing classes
+        rng = np.random.RandomState(42)
+        t_grid = np.linspace(-45.0, 45.0, 600)
+        e_grid = np.full_like(t_grid, 0.012, dtype=np.float64)
+
+        # 3a: Normal PSPL
+        a_norm = microlensing_math.vb_pspl_magnification(t_grid, 0.0, 0.25, 12.0)
+        f_norm = (0.8 * a_norm) + 0.2 + rng.normal(0.0, 0.012, len(t_grid))
+        t0_wall = time.time()
+        fit_norm = microlensing_math.fit_pspl_emcee(t_grid, f_norm, e_grid, seed=42)
+        self.assertLess((time.time() - t0_wall), 15.0)
+        cls_norm = microlensing_math.classify_microlensing_event(
+            fit_norm["t_sorted"], fit_norm["flux_norm"], fit_norm["err_norm"], fit_norm, fit_norm["pspl_model"]
+        )
+        self.assertEqual(cls_norm["decision"], "pspl_normal")
+
+        # 3b: Wing Anomaly at |t - t0| = 2.2 * tE (> 1.5 * tE)
+        f_wing = (0.8 * a_norm) + 0.2 + (0.45 * np.exp(-0.5 * ((t_grid - 26.0) / 0.5) ** 2)) + rng.normal(0.0, 0.012, len(t_grid))
+        fit_wing = microlensing_math.fit_pspl_emcee(t_grid, f_wing, e_grid, t0_init=0.0, u0_init=0.25, tE_init=12.0, seed=42)
+        cls_wing = microlensing_math.classify_microlensing_event(
+            fit_wing["t_sorted"], fit_wing["flux_norm"], fit_wing["err_norm"], fit_wing, fit_wing["pspl_model"]
+        )
+        self.assertEqual(cls_wing["decision"], "microlensing_wing_anomaly")
+        self.assertTrue(cls_wing["is_wing_anomaly"])
+
+        # 3c: Free-Floating Planet (tE < 3.0 d)
+        t_ffp = np.linspace(-25.0, 25.0, 800)
+        e_ffp = np.full_like(t_ffp, 0.010, dtype=np.float64)
+        a_ffp = microlensing_math.vb_pspl_magnification(t_ffp, 0.0, 0.18, 1.45)
+        f_ffp = (0.85 * a_ffp) + 0.15 + rng.normal(0.0, 0.010, len(t_ffp))
+        fit_ffp = microlensing_math.fit_pspl_emcee(t_ffp, f_ffp, e_ffp, seed=42)
+        cls_ffp = microlensing_math.classify_microlensing_event(
+            fit_ffp["t_sorted"], fit_ffp["flux_norm"], fit_ffp["err_norm"], fit_ffp, fit_ffp["pspl_model"]
+        )
+        self.assertLess(fit_ffp["tE_days"], 3.0)
+        self.assertEqual(cls_ffp["decision"], "ffp_candidate")
+        self.assertTrue(cls_ffp["is_ffp"])
+
+        # 3d: Binary planetary caustic anomaly (Roman synthetic benchmark)
+        rt, rf, re, rq, _ = simulate_light_curve(kind="planet", seed=42, cadence_minutes=30.0)
+        ok_r = (rq == 0) & np.isfinite(rt) & np.isfinite(rf)
+        fit_rom = microlensing_math.fit_pspl_emcee(rt[ok_r], rf[ok_r], re[ok_r], seed=42)
+        cls_rom = microlensing_math.classify_microlensing_event(
+            fit_rom["t_sorted"], fit_rom["flux_norm"], fit_rom["err_norm"], fit_rom, fit_rom["pspl_model"]
+        )
+        self.assertEqual(cls_rom["decision"], "microlensing_anomaly")
+
+        # Step 4: Verify configurable TELESCOP header ("OGLE" vs "ROMAN") and mode dispatch
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            ogle_fits = os.path.join(tmp_d, "test_ogle_tel.fits")
+            export_tools.save_microlensing_fits_table(
+                ogle_fits, t_grid, f_norm, e_grid, fit_norm["pspl_model"], cls_norm["resid_sigma"],
+                "OGLE-2026-BLG-0001", telescop="OGLE"
+            )
+            with fits.open(ogle_fits) as h_og:
+                self.assertEqual(h_og[0].header["TELESCOP"], "OGLE")
+
+            live_alerts = [{
+                "event_id": "OGLE-2026-BLG-0001",
+                "ra": 259.981,
+                "dec": -30.2787,
+                "t0_guess": 2461000.0,
+                "tE_guess": 12.0,
+                "u0_guess": 0.25,
+                "phot_url": "https://ogle.example.test/phot.dat",
+                "alt_phot_url": ""
+            }]
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=live_alerts), \
+                 patch.object(data_fetch, "fetch_ogle_photometry", return_value=(t_grid + 2461000.0, f_wing, e_grid)):
+                n_live = exo_worker.scan_ogle_microlensing_targets(1, "", False, out_paths)
+            self.assertEqual(n_live, 1)
+            out_ogle_fits = os.path.join(out_paths["exports_dir"], "hlsp_exo_ogle-2026-blg-0001.fits")
+            with fits.open(out_ogle_fits) as h_live:
+                self.assertEqual(h_live[0].header["TELESCOP"], "OGLE")
+                self.assertEqual(h_live[0].header["HLSPSRC"], "OGLE")
+                self.assertEqual(h_live[1].header["HLSPSRC"], "OGLE")
+                self.assertEqual(h_live[1].header["DISPOS"], "microlensing_wing_anomaly")
+
+            n_off = exo_worker.scan_ogle_microlensing_targets(1, "", True, out_paths)
+            self.assertEqual(n_off, 1)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_st = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            try:
+                exo_daemon.STATE_JSON = os.path.join(tmp_d, "state.json")
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates.ecsv")
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                    resp = urllib.request.urlopen(
+                        "http://127.0.0.1:" + str(port) + "/api/scan?mode=ogle&targets=2&offline=1"
+                    )
+                    body = resp.read().decode("utf-8")
+                    self.assertIn("mode=ogle", body)
+                    m_popen.assert_called_once()
+                httpd.shutdown()
+                httpd.server_close()
+            finally:
+                exo_daemon.STATE_JSON = orig_st
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+
+    def test_phase5_pwa_wrapper(self):
+        """Verify Stage F PWA manifest, service worker, icon MIME types, and offline boundary."""
+        import http.server
+        import json
+        import threading
+        import urllib.request
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = "http://127.0.0.1:" + str(port)
+            r_idx = urllib.request.urlopen(base + "/")
+            self.assertEqual(r_idx.status, 200)
+            idx_html = r_idx.read().decode("utf-8")
+            self.assertIn('<link rel="manifest" href="/manifest.json">', idx_html)
+            self.assertIn('serviceWorker.register("/sw.js")', idx_html)
+            self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1.0">', idx_html)
+
+            r_man = urllib.request.urlopen(base + "/manifest.json")
+            self.assertEqual(r_man.status, 200)
+            self.assertIn("application/manifest+json", r_man.headers.get("Content-Type", ""))
+            man_data = json.loads(r_man.read().decode("utf-8"))
+            self.assertEqual(man_data.get("display"), "standalone")
+            self.assertEqual(man_data.get("orientation"), "portrait")
+            self.assertEqual(man_data.get("start_url"), "/")
+            self.assertEqual(man_data["icons"][0]["src"], "/icon.svg")
+
+            r_sw = urllib.request.urlopen(base + "/sw.js")
+            self.assertEqual(r_sw.status, 200)
+            self.assertIn("application/javascript", r_sw.headers.get("Content-Type", ""))
+            sw_txt = r_sw.read().decode("utf-8")
+            self.assertIn('startsWith("/api/")', sw_txt)
+
+            r_ico = urllib.request.urlopen(base + "/icon.svg")
+            self.assertEqual(r_ico.status, 200)
+            self.assertIn("image/svg+xml", r_ico.headers.get("Content-Type", ""))
+            self.assertIn("<svg", r_ico.read().decode("utf-8"))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_static_style_and_stdlib_isolation(self):
         """Verify strict coding rules, stdlib daemon isolation, and doc blocks."""
@@ -917,6 +1597,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         core_files = [
             os.path.join(BASE_DIR, "xworlds", "config.py"),
             os.path.join(BASE_DIR, "xworlds", "transit_math.py"),
+            os.path.join(BASE_DIR, "xworlds", "microlensing_math.py"),
             os.path.join(BASE_DIR, "xworlds", "data_fetch.py"),
             os.path.join(BASE_DIR, "xworlds", "export_tools.py"),
             os.path.join(BASE_DIR, "server", "exo_worker.py"),

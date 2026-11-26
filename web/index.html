@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0d1117">
+  <meta name="mobile-web-app-capable" content="yes">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <title>XWorlds — Roman &amp; TESS Discovery Center</title>
   <style>
     * { box-sizing: border-box; }
@@ -236,14 +240,16 @@
         <select id="scan-mode">
           <option value="sibling">Mask-and-Strip Sibling Hunter (TESS TOIs)</option>
           <option value="sector">Blind TESS Sector Manifest Slicer (MAST)</option>
+          <option value="faint">Faint Star 1D HLSP Hunter (QLP / TGLC)</option>
           <option value="microlensing">Roman-Cadence Microlensing Anomaly Engine</option>
+          <option value="ogle">Live OGLE Bulge Microlensing Hunter (EWS)</option>
         </select>
       </div>
 
       <div class="form-grid">
         <div class="field">
           <label for="scan-sector">Sector</label>
-          <input id="scan-sector" type="number" value="55" min="1" max="999">
+          <input id="scan-sector" type="number" value="108" min="1" max="999">
         </div>
         <div class="field">
           <label for="scan-offset">Offset</label>
@@ -251,7 +257,7 @@
         </div>
         <div class="field">
           <label for="scan-targets">Targets</label>
-          <input id="scan-targets" type="number" value="1" min="1" max="50">
+          <input id="scan-targets" type="number" value="15" min="1" max="50">
         </div>
       </div>
 
@@ -308,9 +314,9 @@
 
     function launchScan() {
       var mode = document.getElementById("scan-mode").value;
-      var sector = document.getElementById("scan-sector").value || "55";
+      var sector = document.getElementById("scan-sector").value || "108";
       var offset = document.getElementById("scan-offset").value || "0";
-      var targets = document.getElementById("scan-targets").value || "1";
+      var targets = document.getElementById("scan-targets").value || "15";
       var customUrl = document.getElementById("custom-url").value.trim();
       var offline = document.getElementById("scan-offline").checked ? "1" : "0";
 
@@ -442,7 +448,7 @@
             var scanMode = item.scan_mode || "";
             var cardClass = "card";
             var tagClass = "tag";
-            if (dec.indexOf("planet") >= 0 || dec.indexOf("sibling") >= 0 || dec.indexOf("monotransit") >= 0) {
+            if (dec.indexOf("planet") >= 0 || dec.indexOf("sibling") >= 0 || dec.indexOf("monotransit") >= 0 || dec.indexOf("ctoi") >= 0 || dec.indexOf("ffp") >= 0) {
               cardClass += " card-planet";
               tagClass += " tag-planet";
             } else if (dec.indexOf("anomaly") >= 0 || dec.indexOf("microlensing") >= 0) {
@@ -453,7 +459,7 @@
               tagClass += " tag-rejected";
             }
 
-            var isMicro = (dec.indexOf("microlensing") >= 0 || dec.indexOf("anomaly") >= 0 || scanMode === "microlensing");
+            var isMicro = (dec.indexOf("microlensing") >= 0 || scanMode === "microlensing" || scanMode === "ogle" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanMode !== "sibling" && scanMode !== "sector" && scanMode !== "faint"));
             var ampFloat = parseFloat(item.depth);
             var durFloat = parseFloat(item.duration_days);
             var depthDisplay = "";
@@ -498,13 +504,21 @@
             htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDur + "</span><span class='metric-val'>" + durDisplay + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblSig + "</span><span class='metric-val'>" + sigDisplay + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
+            var srcVal = (item.hlsp_source && item.hlsp_source !== "") ? item.hlsp_source : "none";
             if (!isMicro) {
               var rCompVal = (item.r_comp_rjup !== undefined && item.r_comp_rjup !== "") ? item.r_comp_rjup : "0.0";
               var simbadVal = (item.simbad_type && item.simbad_type !== "") ? item.simbad_type : "none";
               var vsxVal = (item.vsx_type && item.vsx_type !== "") ? item.vsx_type : "none";
+              var exoFopVal = (item.exofop_status && item.exofop_status !== "") ? item.exofop_status : "none";
+              var msecVal = (item.multisector_status && item.multisector_status !== "") ? item.multisector_status : "none";
+              var xSecNum = parseInt(item.extra_sectors_checked || "0", 10);
+              var msecDisplay = (xSecNum > 0) ? (msecVal + " (" + xSecNum + ")") : msecVal;
               htmlOut += "    <div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>" + escapeHtml(rCompVal) + "</span></div>";
               htmlOut += "    <div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>" + escapeHtml(simbadVal + " / " + vsxVal) + "</span></div>";
+              htmlOut += "    <div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>" + escapeHtml(exoFopVal) + "</span></div>";
+              htmlOut += "    <div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>" + escapeHtml(msecDisplay) + "</span></div>";
             }
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + escapeHtml(srcVal) + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + ", " + escapeHtml(item.dec) + "</span></div>";
             htmlOut += "    <div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + escapeHtml(scanMode) + " | " + escapeHtml(item.teff_k) + "</span></div>";
             htmlOut += "  </div>";
@@ -538,6 +552,10 @@
 
     refreshAll();
     setInterval(refreshAll, 4000);
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(function() {});
+    }
   </script>
 </body>
 </html>

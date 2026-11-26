@@ -958,3 +958,993 @@ def query_vsx_type(ra, dec, radius_deg=0.004167):
     if len(first_val) > 0:
         return first_val
     return "none"
+
+
+def _parse_pos_float(val):
+    try:
+        num = float(val)
+        if num > 0.0:
+            return num
+    except Exception:
+        return -1.0
+    return -1.0
+
+
+def _extract_tic_number(tic_id):
+    raw_txt = str(tic_id).strip().upper()
+    digits = []
+    for ch in raw_txt:
+        if ch.isdigit():
+            digits.append(ch)
+        elif len(digits) > 0:
+            break
+    if len(digits) == 0:
+        return 0
+    try:
+        return int("".join(digits))
+    except Exception:
+        return 0
+
+
+def _extract_exofop_js_array(raw_html, var_name):
+    markers = (
+        "var " + var_name + " =",
+        "var " + var_name + "="
+    )
+    start_idx = -1
+    marker_len = 0
+    for marker in markers:
+        pos = raw_html.find(marker)
+        if pos >= 0:
+            start_idx = pos + len(marker)
+            marker_len = len(marker)
+            break
+    if start_idx < 0 or marker_len <= 0:
+        return []
+
+    html_len = len(raw_html)
+    while start_idx < html_len and raw_html[start_idx].isspace():
+        start_idx += 1
+    if start_idx >= html_len or raw_html[start_idx] != "[":
+        return []
+
+    try:
+        decoder = json.JSONDecoder()
+        parsed_obj, _ = decoder.raw_decode(raw_html, start_idx)
+        if isinstance(parsed_obj, list):
+            return parsed_obj
+    except Exception:
+        return []
+    return []
+
+
+def _exofop_period_matches(cand_p, cat_p):
+    if cand_p <= 0.0 or cat_p <= 0.0:
+        return True
+    ratios = (1.0, 2.0, 0.5)
+    for mult in ratios:
+        scaled_cand = cand_p * mult
+        denom = max(cat_p, scaled_cand)
+        if denom > 0.0 and (abs(cat_p - scaled_cand) / denom) <= 0.05:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------
+# NAME: ExoFOP-TESS Candidate Cross-Match Query
+# FORMULA: target.php?id=<TIC> -> rowData (TOI), rowData2 (CTOI), rowData3 (P)
+# WHAT IT DOES: Queries ExoFOP-TESS for TOIs, CTOIs, and TFOPWG false positives
+# HOW IT HELPS: Flags known false positives, CTOIs, and TOIs at candidate periods
+# QUANTITIES:
+#   tic_id        : TESS Input Catalog identifier string or integer
+#   period_d      : Detected candidate orbital period in days (float64, d)
+#   exofop_status : Status token in {known_fp, known_ctoi, known_toi, clear_novel, catalog_offline}
+# ---------------------------------------------------------------------
+def query_exofop_tess(tic_id, period_d=0.0):
+    # Step 1: Parse TIC integer cleanly and validate target ID
+    tic_num = _extract_tic_number(tic_id)
+    if tic_num <= 0:
+        return "clear_novel"
+
+    cand_p = _parse_pos_float(period_d)
+    url = "https://exofop.ipac.caltech.edu/tess/target.php?id=" + str(tic_num)
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "10",
+        url
+    ]
+
+    # Step 2: Fetch ExoFOP target page via curl with two bounded attempts
+    raw_text = ""
+    for _ in range(2):
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+                raw_text = proc.stdout
+                break
+        except Exception:
+            pass
+
+    if len(raw_text) == 0:
+        return "catalog_offline"
+
+    # Step 3: Decode JSON or ExoFOP embedded AG-Grid rowData payloads
+    toi_rows = []
+    ctoi_rows = []
+    param_rows = []
+    stripped = raw_text.lstrip()
+    parsed_json = False
+
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            payload = json.loads(stripped)
+            parsed_json = True
+            if isinstance(payload, dict):
+                if isinstance(payload.get("tois"), list):
+                    toi_rows = payload.get("tois")
+                if isinstance(payload.get("ctois"), list):
+                    ctoi_rows = payload.get("ctois")
+                if isinstance(payload.get("params"), list):
+                    param_rows = payload.get("params")
+            elif isinstance(payload, list):
+                toi_rows = payload
+        except Exception:
+            parsed_json = False
+
+    if not parsed_json:
+        has_row_marker = ("var rowData" in raw_text)
+        low_text = raw_text.lower()
+        has_exofop_banner = ("exofop" in low_text) and (("tic" in low_text) or ("not found" in low_text))
+        if (not has_row_marker) and (not has_exofop_banner):
+            return "catalog_offline"
+        toi_rows = _extract_exofop_js_array(raw_text, "rowData")
+        ctoi_rows = _extract_exofop_js_array(raw_text, "rowData2")
+        param_rows = _extract_exofop_js_array(raw_text, "rowData3")
+
+    # Step 4: Index orbital periods by catalog section and signal name
+    period_map = {}
+    cur_prov = ""
+    for prow in param_rows:
+        if not isinstance(prow, dict):
+            continue
+        if "prov" in prow:
+            cur_prov = str(prow.get("prov", "")).strip().lower()
+            continue
+        per_val = _parse_pos_float(prow.get("per", prow.get("pl_orbper", -1.0)))
+        if per_val > 0.0:
+            toi_key = str(prow.get("toi", "")).strip().upper()
+            name_key = str(prow.get("name", "")).strip().upper()
+            if len(toi_key) > 0:
+                period_map[(cur_prov, toi_key)] = per_val
+                period_map[("", toi_key)] = per_val
+            if len(name_key) > 0:
+                period_map[(cur_prov, name_key)] = per_val
+                period_map[("", name_key)] = per_val
+
+    # Step 5: Match candidate period against TOI and CTOI records
+    fp_codes = {"FP", "FA", "EB", "NEB", "BEB"}
+    keep_codes = {"CP", "KP", "PC"}
+    matched_fp = False
+    matched_toi = False
+    matched_ctoi = False
+
+    for trow in toi_rows:
+        if not isinstance(trow, dict):
+            continue
+        toi_key = str(trow.get("toi", "")).strip().upper()
+        ctoi_key = str(trow.get("ctoi", "")).strip().upper()
+        row_p = _parse_pos_float(trow.get("per", trow.get("pl_orbper", -1.0)))
+        if row_p <= 0.0 and len(toi_key) > 0:
+            row_p = period_map.get(("toi", toi_key), period_map.get(("", toi_key), -1.0))
+        if row_p <= 0.0 and len(ctoi_key) > 0:
+            row_p = period_map.get(("toi", ctoi_key), period_map.get(("", ctoi_key), -1.0))
+
+        if not _exofop_period_matches(cand_p, row_p):
+            continue
+
+        disp_tfop = str(trow.get("disp_tfop", trow.get("tfopwg_disp", ""))).strip().upper()
+        disp_tess = str(trow.get("disp_tess", trow.get("tess_disp", ""))).strip().upper()
+        if disp_tfop in fp_codes:
+            matched_fp = True
+        elif (disp_tfop not in keep_codes) and (disp_tess in fp_codes):
+            matched_fp = True
+        else:
+            matched_toi = True
+
+    if matched_fp:
+        return "known_fp"
+    if matched_toi:
+        return "known_toi"
+
+    for crow in ctoi_rows:
+        if not isinstance(crow, dict):
+            continue
+        ctoi_key = str(crow.get("ctoi", "")).strip().upper()
+        row_p = _parse_pos_float(crow.get("per", -1.0))
+        if row_p <= 0.0 and len(ctoi_key) > 0:
+            row_p = period_map.get(("ctoi", ctoi_key), period_map.get(("", ctoi_key), -1.0))
+
+        if not _exofop_period_matches(cand_p, row_p):
+            continue
+
+        cdisp = str(crow.get("cdisp", "")).strip().upper()
+        tdisp = str(crow.get("tdisp", "")).strip().upper()
+        if tdisp in fp_codes or ((tdisp not in keep_codes) and (cdisp in fp_codes)):
+            matched_fp = True
+        else:
+            matched_ctoi = True
+
+    if matched_fp:
+        return "known_fp"
+    if matched_ctoi:
+        return "known_ctoi"
+    return "clear_novel"
+
+
+# ---------------------------------------------------------------------
+# NAME: MAST Multi-Sector TESS Light Curve URL Discovery
+# FORMULA: Mast.Caom.Filtered(obs_collection=TESS, target_name=TIC) -> _lc.fits
+# WHAT IT DOES: Fetches other TESS sector SPOC light curve URLs for one TIC star
+# HOW IT HELPS: Enables selective Stage E2 cross-sector validation in RAM
+# QUANTITIES:
+#   tic_id         : Target TIC identifier string or integer
+#   current_sector : Sector number already analyzed (integer)
+#   max_sectors    : Maximum number of extra sectors to return (integer)
+#   sector_items   : List of sector and FITS URL dicts sorted newest first
+# ---------------------------------------------------------------------
+def fetch_other_tess_sector_urls(tic_id, current_sector, max_sectors=3):
+    # Step 1: Parse TIC integer and guard inputs
+    tic_num = _extract_tic_number(tic_id)
+    if tic_num <= 0:
+        return []
+
+    try:
+        cur_sec = int(current_sector)
+    except Exception:
+        cur_sec = 0
+
+    try:
+        lim = max(1, int(max_sectors))
+    except Exception:
+        lim = 3
+
+    # Step 2: Query MAST CAOM JSON API for TESS time-series observations
+    req_obj = {
+        "service": "Mast.Caom.Filtered",
+        "format": "json",
+        "params": {
+            "columns": "obs_id,sequence_number,dataURL,dataproduct_type",
+            "filters": [
+                {"paramName": "target_name", "values": [str(tic_num)]},
+                {"paramName": "obs_collection", "values": ["TESS"]},
+                {"paramName": "dataproduct_type", "values": ["timeseries"]}
+            ]
+        }
+    }
+    post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "12",
+        "-X",
+        "POST",
+        "-d",
+        post_body,
+        "https://mast.stsci.edu/api/v0/invoke"
+    ]
+
+    payload = None
+    for _ in range(2):
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+                candidate_json = json.loads(proc.stdout)
+                if isinstance(candidate_json, dict) and "data" in candidate_json:
+                    payload = candidate_json
+                    break
+        except Exception:
+            pass
+
+    if payload is None:
+        return []
+
+    rows = payload.get("data", [])
+    if not isinstance(rows, list) or len(rows) == 0:
+        return []
+
+    # Step 3: Filter distinct non-current SPOC 2-minute _lc.fits sectors
+    by_sector = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            sec_num = int(row.get("sequence_number", 0))
+        except Exception:
+            sec_num = 0
+        if sec_num <= 0 or sec_num == cur_sec:
+            continue
+
+        data_uri = str(row.get("dataURL", "")).strip()
+        low_uri = data_uri.lower()
+        if not low_uri.endswith("_lc.fits"):
+            continue
+        if low_uri.endswith("fast-lc.fits"):
+            continue
+
+        if sec_num not in by_sector:
+            dl_url = "https://mast.stsci.edu/api/v0.1/Download/file?uri=" + urllib.parse.quote(data_uri)
+            by_sector[sec_num] = {
+                "sector": sec_num,
+                "url": dl_url,
+                "data_uri": data_uri,
+                "tic_id": "TIC_" + str(tic_num)
+            }
+
+    sec_keys = sorted(by_sector.keys(), reverse=True)
+    sector_items = []
+    for sk in sec_keys[:lim]:
+        sector_items.append(by_sector[sk])
+
+    return sector_items
+
+
+def _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first_partial):
+    rows = []
+    if len(raw_slice) == 0:
+        return rows
+    lines = raw_slice.splitlines()
+    if skip_first_partial and len(lines) > 1:
+        lines = lines[1:]
+
+    for raw_line in lines:
+        low_line = raw_line.lower()
+        if "<html" in low_line:
+            continue
+        if "_llc.fits" not in low_line or "https://" not in raw_line:
+            continue
+
+        tokens = raw_line.split()
+        fits_url = ""
+        filename = ""
+        for raw_tok in tokens:
+            tok = raw_tok.strip().strip("'\"")
+            if tok.startswith("https://") and ".fits" in tok.lower():
+                fits_url = tok
+            elif tok.lower().endswith("_llc.fits"):
+                filename = tok
+
+        if len(fits_url) == 0:
+            continue
+
+        if len(filename) == 0:
+            filename = fits_url.split("/")[-1].split("?")[0]
+
+        tic_id = "TIC_UNKNOWN"
+        low_fn = filename.lower()
+        if "gaiaid-" in low_fn:
+            gaia_part = low_fn.split("gaiaid-", 1)[1]
+            gaia_digits = []
+            for ch in gaia_part:
+                if ch.isdigit():
+                    gaia_digits.append(ch)
+                else:
+                    break
+            if len(gaia_digits) > 0:
+                tic_id = "GAIA_" + "".join(gaia_digits)
+        else:
+            parts = filename.split("-")
+            if len(parts) >= 2:
+                raw_tid = parts[1].split("_")[0].lstrip("0")
+                if raw_tid.isdigit():
+                    tic_id = "TIC_" + raw_tid
+
+        rows.append(
+            {
+                "tic_id": tic_id,
+                "filename": filename,
+                "url": fits_url,
+                "sector": safe_sector,
+                "hlsp_source": source_tag,
+                "source": "hlsp_manifest"
+            }
+        )
+    return rows
+
+
+# ---------------------------------------------------------------------
+# NAME: Faint Star HLSP Manifest Slicer (QLP / TGLC)
+# FORMULA: slice = manifest_range(qlp_url, offset) + manifest_range(tglc_url, offset)
+# WHAT IT DOES: Fetches bounded QLP and TGLC light curve URLs for one TESS sector
+# HOW IT HELPS: Searches faint magnitude stars (Tmag 13-16) without full downloads
+# QUANTITIES:
+#   sector  : TESS Sector number (integer)
+#   offset  : Zero-based target index offset inside manifest (integer)
+#   count   : Maximum number of faint star URLs to return (integer)
+#   offline : Use synthetic offline HLSP fallback when True (boolean)
+#   items   : List of target dictionaries containing url and hlsp_source
+# ---------------------------------------------------------------------
+def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
+    # Step 1: Normalize bounds and construct STScI QLP and TGLC manifest URLs
+    safe_sector = int(sector)
+    safe_offset = max(0, int(offset))
+    safe_count = max(1, int(count))
+    sec4 = str(safe_sector).zfill(4)
+
+    qlp_url = (
+        "https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s"
+        + sec4
+        + "_tess_v01_llc-fits.sh"
+    )
+    tglc_url = (
+        "https://archive.stsci.edu/hlsps/tglc/download_scripts/hlsp_tglc_tess_ffi_s"
+        + sec4
+        + "_tess_v1_llc.sh"
+    )
+
+    items = []
+    if not offline:
+        if safe_offset < 150:
+            start_byte = 0
+            span_bytes = 65536
+            slice_start = safe_offset
+            skip_first = False
+        else:
+            start_byte = max(0, (safe_offset * 280) - 512)
+            span_bytes = max(32768, (safe_count * 700))
+            slice_start = 0
+            skip_first = True
+
+        end_byte = start_byte + span_bytes
+        qlp_slice = slice_manifest_range(qlp_url, start_byte, end_byte)
+        tglc_slice = slice_manifest_range(tglc_url, start_byte, end_byte)
+
+        qlp_rows = _parse_hlsp_manifest_slice(qlp_slice, "QLP", safe_sector, skip_first)
+        tglc_rows = _parse_hlsp_manifest_slice(tglc_slice, "TGLC", safe_sector, skip_first)
+
+        if slice_start > 0:
+            qlp_rows = qlp_rows[slice_start:]
+            tglc_rows = tglc_rows[slice_start:]
+
+        # Step 2: Interleave QLP and TGLC targets up to requested batch limit
+        q_idx = 0
+        t_idx = 0
+        while len(items) < safe_count and (q_idx < len(qlp_rows) or t_idx < len(tglc_rows)):
+            if q_idx < len(qlp_rows):
+                items.append(qlp_rows[q_idx])
+                q_idx += 1
+            if len(items) >= safe_count:
+                break
+            if t_idx < len(tglc_rows):
+                items.append(tglc_rows[t_idx])
+                t_idx += 1
+
+    # Step 3: Return safe fallback targets when offline or manifest unavailable
+    if len(items) == 0:
+        fallback_items = [
+            {
+                "tic_id": "TIC_5114860",
+                "filename": "hlsp_qlp_tess_ffi_s" + sec4 + "-0000000005114860_tess_v01_llc.fits",
+                "url": (
+                    "https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/qlp/s"
+                    + sec4
+                    + "/0000/0000/0511/4860/hlsp_qlp_tess_ffi_s"
+                    + sec4
+                    + "-0000000005114860_tess_v01_llc.fits"
+                ),
+                "sector": safe_sector,
+                "hlsp_source": "QLP",
+                "source": "offline_fallback"
+            },
+            {
+                "tic_id": "TIC_352626643",
+                "filename": "hlsp_tglc_tess_ffi_gaiaid-1738568371618586752-s" + sec4 + "-cam1-ccd1_tess_v1_llc.fits",
+                "url": (
+                    "https://archive.stsci.edu/hlsps/tglc/s"
+                    + sec4
+                    + "/cam1-ccd1/0017/3856/8371/6185/hlsp_tglc_tess_ffi_gaiaid-1738568371618586752-s"
+                    + sec4
+                    + "-cam1-ccd1_tess_v1_llc.fits"
+                ),
+                "sector": safe_sector,
+                "hlsp_source": "TGLC",
+                "source": "offline_fallback"
+            }
+        ]
+        items = fallback_items[:safe_count]
+
+    return items
+
+
+# ---------------------------------------------------------------------
+# NAME: HLSP FITS Light Curve Unpacker (QLP / TGLC)
+# FORMULA: sigma_est = 1.4826 * median(|diff(f)|) / sqrt(2)
+# WHAT IT DOES: Parses QLP or TGLC FITS bytes into arrays and estimates missing errors
+# HOW IT HELPS: Enables uniform BLS transit vetting across heterogeneous faint HLSP files
+# QUANTITIES:
+#   raw_bytes : FITS file raw bytes or io.BytesIO stream
+#   t         : Sorted BTJD timestamps array (NumPy 1D array of float64, d)
+#   f         : Flux array (NumPy 1D array of float64)
+#   err       : Photometric flux uncertainty array (NumPy 1D array of float64)
+#   meta      : Dictionary containing ra, dec, teff, rstar, sector, ticid, hlsp_source
+# ---------------------------------------------------------------------
+def parse_hlsp_lightcurve(raw_bytes):
+    # Step 1: Normalize bytes or stream object into seekable BytesIO
+    if raw_bytes is None:
+        return None, None, None, {}
+
+    if hasattr(raw_bytes, "seek"):
+        stream = raw_bytes
+        stream.seek(0)
+    else:
+        raw_buf = bytes(raw_bytes)
+        if len(raw_buf) == 0:
+            return None, None, None, {}
+        stream = io.BytesIO(raw_buf)
+
+    try:
+        hdulist = fits.open(stream)
+    except Exception:
+        return None, None, None, {}
+
+    if len(hdulist) < 2 or hdulist[1].data is None:
+        hdulist.close()
+        return None, None, None, {}
+
+    hdr0 = hdulist[0].header
+    hdr1 = hdulist[1].header
+    data_table = hdulist[1].data
+
+    # Step 2: Detect HLSP provenance and extract stellar metadata
+    origin_txt = (
+        str(hdr0.get("ORIGIN", ""))
+        + " "
+        + str(hdr1.get("ORIGIN", ""))
+        + " "
+        + str(hdr0.get("CREATOR", ""))
+    ).upper()
+    col_map = {}
+    for orig_name in data_table.columns.names:
+        col_map[orig_name.upper()] = orig_name
+
+    if "QLP" in origin_txt:
+        hlsp_source = "QLP"
+    elif "TGLC" in origin_txt:
+        hlsp_source = "TGLC"
+    elif "KSPSAP_FLUX" in col_map:
+        hlsp_source = "QLP"
+    elif ("CAL_PSF_FLUX" in col_map) or ("CAL_APER_FLUX" in col_map) or ("PSF_FLUX" in col_map):
+        hlsp_source = "TGLC"
+    else:
+        hlsp_source = "SPOC"
+
+    ra_obj = read_header_float(hdr0, hdr1, "RA_OBJ", 0.0)
+    dec_obj = read_header_float(hdr0, hdr1, "DEC_OBJ", 0.0)
+    teff_obj = read_header_float(hdr0, hdr1, "TEFF", 0.0)
+    rad_obj = read_header_float(hdr0, hdr1, "RAD", 0.0)
+    if rad_obj <= 0.0:
+        rad_obj = read_header_float(hdr0, hdr1, "RADIUS", 0.0)
+    sector_num = int(round(read_header_float(hdr0, hdr1, "SECTOR", 0.0)))
+    tic_num = int(round(read_header_float(hdr0, hdr1, "TICID", 0.0)))
+    if tic_num <= 0:
+        raw_tic_kw = hdr0.get("TICID", hdr1.get("TICID", hdr0.get("TIC_ID", "")))
+        tic_num = _extract_tic_number(raw_tic_kw)
+    tmag_val = read_header_float(hdr0, hdr1, "TESSMAG", 0.0)
+
+    meta = {
+        "ra": ra_obj,
+        "dec": dec_obj,
+        "teff": teff_obj,
+        "rstar": rad_obj,
+        "sector": sector_num,
+        "ticid": tic_num,
+        "tmag": tmag_val,
+        "hlsp_source": hlsp_source,
+        "mom_centr1": None,
+        "mom_centr2": None
+    }
+
+    # Step 3: Select time, best clean flux column, error column, and optional flags
+    t_col = None
+    for t_key in ("TIME", "TIME_BTJD", "BTJD", "TBJD"):
+        if t_key in col_map:
+            t_col = np.array(data_table[col_map[t_key]], dtype=np.float64)
+            break
+
+    flux_order = (
+        "KSPSAP_FLUX",
+        "CAL_PSF_FLUX",
+        "CAL_APER_FLUX",
+        "SAP_FLUX",
+        "PSF_FLUX",
+        "APERTURE_FLUX",
+        "APER_FLUX",
+        "PDCSAP_FLUX",
+        "FLUX",
+        "FLUX_NORM"
+    )
+    f_col = None
+    for f_key in flux_order:
+        if f_key in col_map:
+            cand_arr = np.array(data_table[col_map[f_key]], dtype=np.float64)
+            n_ok = int(np.sum(np.isfinite(cand_arr) & (cand_arr > 0.0)))
+            if n_ok >= 30:
+                f_col = cand_arr
+                break
+            if f_col is None and n_ok > 0:
+                f_col = cand_arr
+
+    err_order = (
+        "KSPSAP_FLUX_ERR",
+        "SAP_FLUX_ERR",
+        "PDCSAP_FLUX_ERR",
+        "PSF_FLUX_ERR",
+        "APERTURE_FLUX_ERR",
+        "FLUX_ERR",
+        "FLUX_ERR_NORM"
+    )
+    e_col = None
+    for e_key in err_order:
+        if e_key in col_map:
+            cand_err = np.array(data_table[col_map[e_key]], dtype=np.float64)
+            if int(np.sum(np.isfinite(cand_err) & (cand_err > 0.0))) >= 30:
+                e_col = cand_err
+                break
+
+    q_col = None
+    for q_key in ("QUALITY", "TESS_FLAGS", "QLP_FLAG", "TGLC_FLAGS"):
+        if q_key in col_map:
+            q_col = np.array(data_table[col_map[q_key]], dtype=np.int64)
+            break
+
+    hdulist.close()
+
+    if t_col is None or f_col is None:
+        return None, None, None, meta
+
+    # Step 4: Mask invalid points, sort timestamps, and estimate scatter error if absent
+    base_mask = np.isfinite(t_col) & np.isfinite(f_col) & (f_col > 0.0)
+    if e_col is not None:
+        base_mask = base_mask & np.isfinite(e_col) & (e_col > 0.0)
+
+    if q_col is not None:
+        q_mask = base_mask & (q_col == 0)
+        if int(np.sum(q_mask)) >= 60:
+            base_mask = q_mask
+
+    t_out = t_col[base_mask]
+    f_out = f_col[base_mask]
+    if len(t_out) < 30:
+        return None, None, None, meta
+
+    order = np.argsort(t_out)
+    t_out = t_out[order]
+    f_out = f_out[order]
+
+    if e_col is not None:
+        err_out = e_col[base_mask][order]
+    else:
+        if len(f_out) >= 10:
+            diffs = np.diff(f_out)
+            med_abs_diff = float(np.median(np.abs(diffs)))
+            sigma_est = (1.4826 * med_abs_diff) / float(np.sqrt(2.0))
+        else:
+            med_val = float(np.median(f_out))
+            sigma_est = 1.4826 * float(np.median(np.abs(f_out - med_val)))
+        flux_scale = max(abs(float(np.median(f_out))), 1.0)
+        sigma_floor = 1e-5 * flux_scale
+        if sigma_est < sigma_floor:
+            sigma_est = sigma_floor
+        err_out = np.full_like(f_out, sigma_est, dtype=np.float64)
+
+    return t_out, f_out, err_out, meta
+
+
+def _hms_to_deg(hms_str):
+    parts = str(hms_str).strip().split(":")
+    if len(parts) != 3:
+        return 0.0
+    try:
+        hrs = float(parts[0])
+        mins = float(parts[1])
+        secs = float(parts[2])
+        return (hrs + (mins / 60.0) + (secs / 3600.0)) * 15.0
+    except Exception:
+        return 0.0
+
+
+def _dms_to_deg(dms_str):
+    raw = str(dms_str).strip()
+    if len(raw) == 0:
+        return 0.0
+    sign = 1.0
+    if raw[0] == "-":
+        sign = -1.0
+        raw = raw[1:]
+    elif raw[0] == "+":
+        raw = raw[1:]
+    parts = raw.split(":")
+    if len(parts) != 3:
+        return 0.0
+    try:
+        degs = float(parts[0])
+        mins = float(parts[1])
+        secs = float(parts[2])
+        return sign * (degs + (mins / 60.0) + (secs / 3600.0))
+    except Exception:
+        return 0.0
+
+
+def _strip_html_tags(text_chunk):
+    out_chars = []
+    in_tag = False
+    for ch in text_chunk:
+        if ch == "<":
+            in_tag = True
+        elif ch == ">":
+            in_tag = False
+        elif not in_tag:
+            out_chars.append(ch)
+    return "".join(out_chars).strip()
+
+
+# ---------------------------------------------------------------------
+# NAME: OGLE-IV Early Warning System Alert Fetcher
+# FORMULA: https://ogle.astrouw.edu.pl/ogle4/ews/[<year>/]ews.html -> TR rows
+# WHAT IT DOES: Fetches active OGLE bulge microlensing alerts and phot.dat URLs
+# HOW IT HELPS: Streams real Galactic Bulge lensing photometry without bulk archives
+# QUANTITIES:
+#   year   : Optional season year integer (default None uses active EWS season)
+#   count  : Maximum number of OGLE alert dicts to return (integer)
+#   alerts : List of alert metadata dicts containing phot_url and PSPL priors
+# ---------------------------------------------------------------------
+def fetch_ogle_ews_alerts(year=None, count=3):
+    # Step 1: Select OGLE EWS season table endpoint
+    try:
+        lim = max(1, int(count))
+    except Exception:
+        lim = 3
+
+    if year is not None:
+        year_str = str(int(year))
+        ews_url = "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html"
+    else:
+        year_str = ""
+        ews_url = "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
+
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "12",
+        ews_url
+    ]
+
+    raw_html = ""
+    for _ in range(2):
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+                raw_html = proc.stdout
+                break
+        except Exception:
+            pass
+
+    if len(raw_html) == 0 or ("-BLG-" not in raw_html):
+        return []
+
+    # Step 2: Parse HTML TR rows for active BLG alerts and physical estimates
+    alerts = []
+    chunks = raw_html.split("<TR")
+    for raw_row in chunks[1:]:
+        row_low = raw_row.lower()
+        if "blg-" not in row_low or ".html" not in row_low:
+            continue
+        end_pos = row_low.find("</tr")
+        if end_pos > 0:
+            row_body = raw_row[:end_pos]
+        else:
+            row_body = raw_row
+
+        href_marker = "blg-"
+        h_pos = row_low.find(href_marker)
+        if h_pos < 0:
+            continue
+        slug_raw = row_low[h_pos:(h_pos + 16)]
+        slug_dot = slug_raw.find(".html")
+        if slug_dot <= 4:
+            continue
+        slug = slug_raw[:slug_dot]
+
+        cells = row_body.split("<TD")
+        tokens = []
+        for raw_c in cells[1:]:
+            gt_idx = raw_c.find(">")
+            if gt_idx >= 0:
+                cell_txt = _strip_html_tags(raw_c[(gt_idx + 1):])
+                if len(cell_txt) > 0:
+                    for piece in cell_txt.split():
+                        tokens.append(piece)
+
+        ev_label = ""
+        ra_hms = ""
+        dec_dms = ""
+        t0_guess = 0.0
+        tE_guess = 0.0
+        u0_guess = 0.0
+        amax_guess = 0.0
+        ut_idx = -1
+
+        for idx, tok in enumerate(tokens):
+            up_t = tok.upper()
+            if "-BLG-" in up_t and len(ev_label) == 0:
+                ev_label = up_t
+            elif (":" in tok) and len(ra_hms) == 0 and (tok[0] not in ("+", "-")):
+                ra_hms = tok
+            elif (":" in tok) and len(ra_hms) > 0 and len(dec_dms) == 0:
+                dec_dms = tok
+            elif (len(tok) >= 10) and ("-" in tok) and tok[:4].isdigit() and tok[4] == "-":
+                ut_idx = idx
+                if idx > 0:
+                    try:
+                        t0_guess = float(tokens[idx - 1])
+                    except Exception:
+                        t0_guess = 0.0
+
+        if len(ev_label) == 0:
+            continue
+        ev_year = ev_label.split("-", 1)[0]
+        if (not ev_year.isdigit()) and len(year_str) == 4:
+            ev_year = year_str
+        if not ev_year.isdigit():
+            continue
+
+        if ut_idx >= 0 and (ut_idx + 3) < len(tokens):
+            try:
+                tE_guess = float(tokens[ut_idx + 1])
+                u0_guess = float(tokens[ut_idx + 2])
+                amax_guess = float(tokens[ut_idx + 3])
+            except Exception:
+                pass
+
+        ra_deg = _hms_to_deg(ra_hms)
+        dec_deg = _dms_to_deg(dec_dms)
+        phot_url = "https://ogle.astrouw.edu.pl/ogle4/ews/data/" + ev_year + "/" + slug + "/phot.dat"
+        alt_phot_url = "https://www.astrouw.edu.pl/ogle/ogle4/ews/" + ev_year + "/" + slug + "/phot.dat"
+        alerts.append(
+            {
+                "event_id": "OGLE-" + ev_label,
+                "slug": slug,
+                "year": ev_year,
+                "ra": round(ra_deg, 6),
+                "dec": round(dec_deg, 6),
+                "t0_guess": t0_guess,
+                "tE_guess": tE_guess,
+                "u0_guess": u0_guess,
+                "amax_guess": amax_guess,
+                "phot_url": phot_url,
+                "alt_phot_url": alt_phot_url,
+                "source": "ogle_ews"
+            }
+        )
+        if len(alerts) >= lim:
+            break
+
+    return alerts
+
+
+# ---------------------------------------------------------------------
+# NAME: OGLE ASCII Photometry Unpacker
+# FORMULA: flux = 10^(-0.4 * (I_mag - I_ref)); err = flux * 0.921034 * mag_err
+# WHAT IT DOES: Converts OGLE EWS I-band magnitude rows into relative linear fluxes
+# HOW IT HELPS: Supplies uniform flux units for VBMicrolensing PSPL fitting
+# QUANTITIES:
+#   raw_text : Raw ASCII contents of an OGLE phot.dat file (string)
+#   hjd      : Heliocentric Julian Date array sorted chronologically (float64, d)
+#   flux     : Relative linear flux array normalized near median baseline (float64)
+#   flux_err : Linear flux uncertainty array (float64)
+# ---------------------------------------------------------------------
+def parse_ogle_photometry(raw_text):
+    # Step 1: Reject HTML error bodies and extract clean numeric phot.dat rows
+    if not raw_text:
+        return None, None, None
+    low_head = raw_text[:400].lower()
+    if "<html" in low_head or "not found" in low_head:
+        return None, None, None
+
+    hjd_list = []
+    mag_list = []
+    merr_list = []
+    for raw_line in raw_text.splitlines():
+        line_s = raw_line.strip()
+        if len(line_s) == 0 or line_s.startswith("#"):
+            continue
+        cols = line_s.split()
+        if len(cols) < 3:
+            continue
+        try:
+            hjd_val = float(cols[0])
+            mag_val = float(cols[1])
+            merr_val = float(cols[2])
+        except Exception:
+            continue
+        if not (math.isfinite(hjd_val) and math.isfinite(mag_val) and math.isfinite(merr_val)):
+            continue
+        if merr_val <= 0.0 or merr_val > 0.50 or mag_val < 9.0 or mag_val > 23.5:
+            continue
+        hjd_list.append(hjd_val)
+        mag_list.append(mag_val)
+        merr_list.append(merr_val)
+
+    if len(hjd_list) < 20:
+        return None, None, None
+
+    # Step 2: Sort chronologically and convert I-band magnitudes into relative flux
+    hjd_arr = np.array(hjd_list, dtype=np.float64)
+    mag_arr = np.array(mag_list, dtype=np.float64)
+    merr_arr = np.array(merr_list, dtype=np.float64)
+    order = np.argsort(hjd_arr)
+    hjd_arr = hjd_arr[order]
+    mag_arr = mag_arr[order]
+    merr_arr = merr_arr[order]
+
+    mag_ref = float(np.median(mag_arr))
+    flux_arr = np.power(10.0, (-0.4 * (mag_arr - mag_ref)))
+    flux_err = flux_arr * 0.921034 * merr_arr
+    return hjd_arr, flux_arr, flux_err
+
+
+# ---------------------------------------------------------------------
+# NAME: OGLE EWS Photometry Downloader
+# FORMULA: curl(phot_url) -> parse_ogle_photometry
+# WHAT IT DOES: Downloads OGLE EWS phot.dat into memory with fallback mirror support
+# HOW IT HELPS: Streams real bulge microlensing photometry without disk clutter
+# QUANTITIES:
+#   phot_url     : Primary OGLE phot.dat HTTPS URL (string)
+#   alt_phot_url : Optional mirror OGLE phot.dat URL (string)
+#   offline      : Skip network calls and return None triple when True (boolean)
+#   hjd          : Time stamps array in HJD days or None
+#   flux         : Linear flux array or None
+#   flux_err     : Linear flux uncertainty array or None
+# ---------------------------------------------------------------------
+def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False):
+    if offline:
+        return None, None, None
+    urls_to_try = []
+    if phot_url and len(str(phot_url).strip()) > 0:
+        urls_to_try.append(str(phot_url).strip())
+    if alt_phot_url and len(str(alt_phot_url).strip()) > 0:
+        urls_to_try.append(str(alt_phot_url).strip())
+
+    for url in urls_to_try:
+        cmd = [
+            "curl",
+            "-s",
+            "-L",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "12",
+            url
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+                hjd, flx, ferr = parse_ogle_photometry(proc.stdout)
+                if hjd is not None:
+                    return hjd, flx, ferr
+        except Exception:
+            pass
+
+    return None, None, None

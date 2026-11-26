@@ -7,7 +7,7 @@
 
 import math
 import numpy as np
-from scipy.signal import medfilt
+from scipy.ndimage import median_filter
 
 try:
     from xworlds import config
@@ -650,7 +650,7 @@ def detrend_by_orbit_segments(t, flux_raw, flux_err_raw, gap_days=0.20, kernel_s
             if (k_seg % 2) == 0:
                 k_seg = (k_seg - 1)
             if k_seg >= 3:
-                tr_seg = medfilt(fn_seg, kernel_size=k_seg)
+                tr_seg = median_filter(fn_seg, size=k_seg, mode="nearest")
             else:
                 tr_seg = np.ones_like(fn_seg, dtype=np.float64)
         else:
@@ -1045,6 +1045,202 @@ def apply_stage_d_catalog_vetting(decision, simbad_type, vsx_type):
         out_dec = "rejected_known_variable"
 
     return out_dec, out_simbad, out_vsx
+
+
+# ---------------------------------------------------------------------
+# NAME: Stage E1 ExoFOP Disposition Classifier
+# FORMULA: known_fp -> rejected_exofop_fp; known_ctoi -> known_ctoi_match; known_toi -> rejected_alias
+# WHAT IT DOES: Maps ExoFOP-TESS status strings into pipeline vetting dispositions
+# HOW IT HELPS: Rejects known false positives and TOI duplicates while tagging CTOIs
+# QUANTITIES:
+#   decision      : Current pipeline candidate decision string (string)
+#   exofop_status : Status returned by query_exofop_tess (string)
+#   out_dec       : Updated vetting decision after Stage E1 check (string)
+# ---------------------------------------------------------------------
+def apply_exofop_vetting(decision, exofop_status):
+    # Step 1: Normalize candidate decision and ExoFOP status token
+    out_dec = str(decision).strip()
+    exo_norm = str(exofop_status).strip().lower()
+
+    # Step 2: Apply strict ExoFOP disposition rules
+    if exo_norm == "known_fp":
+        return "rejected_exofop_fp"
+    if exo_norm == "known_ctoi":
+        return "known_ctoi_match"
+    if exo_norm == "known_toi":
+        return "rejected_alias"
+    return out_dec
+
+
+# ---------------------------------------------------------------------
+# NAME: Cross-Sector Repeatability and Monotransit Timing Checker
+# FORMULA: snr = (obs_depth / mad_rms) * sqrt(n_in)
+# WHAT IT DOES: Checks one extra sector for periodic repeats or a second single dip
+# HOW IT HELPS: Confirms real planets across sectors and constrains long periods
+# QUANTITIES:
+#   t_other        : Extra-sector BTJD time array (NumPy 1D array of float64, d)
+#   f_other        : Extra-sector flux array (NumPy 1D array of float64)
+#   period_d       : Candidate orbital period in days (0.0 for monotransits, d)
+#   t0_btjd        : Candidate reference transit epoch in BTJD (float64, d)
+#   dur_d          : Transit duration in days (float64, d)
+#   expected_depth : Fractional transit depth from primary sector (float64)
+#   check_res      : Dictionary with status, snr, obs_depth, p_max_d, and n_in
+# ---------------------------------------------------------------------
+def check_periodic_repeat_in_sector(t_other, f_other, period_d, t0_btjd, dur_d, expected_depth):
+    # Step 1: Validate arrays and sort chronologically
+    t_arr = np.asarray(t_other, dtype=np.float64)
+    f_arr = np.asarray(f_other, dtype=np.float64)
+    good = np.isfinite(t_arr) & np.isfinite(f_arr)
+    t_arr = t_arr[good]
+    f_arr = f_arr[good]
+    if len(t_arr) < 30:
+        return {
+            "status": "insufficient_data",
+            "snr": 0.0,
+            "obs_depth": 0.0,
+            "p_max_d": 0.0,
+            "n_in": 0
+        }
+
+    order = np.argsort(t_arr)
+    t_arr = t_arr[order]
+    f_arr = f_arr[order]
+
+    # Step 2: Remove stellar trends cleanly per orbit segment when dense enough
+    if len(t_arr) >= 120:
+        err_stub = np.full_like(f_arr, 0.001, dtype=np.float64)
+        t_arr, _, _, _, f_det = detrend_by_orbit_segments(
+            t_arr, f_arr, err_stub, gap_days=0.20, kernel_size=101
+        )
+    else:
+        f_det = normalize_flux(f_arr)
+
+    exp_d = max(float(expected_depth), 0.0001)
+
+    # Step 3: Search extra sector for a second isolated dip when candidate is monotransit
+    if float(period_d) <= config.TOLERANCE_ZERO:
+        dip2, snr2, is_mono2, _, t_second = check_monotransit_vetted(t_arr, f_det, err=None)
+        min_mono_depth = max(0.35 * exp_d, 0.0002)
+        dt_epochs = abs(float(t_second) - float(t0_btjd))
+        if is_mono2 and snr2 >= 5.0 and dip2 >= min_mono_depth and dt_epochs > 1.0:
+            p_max = round(dt_epochs, 2)
+            return {
+                "status": "second_dip_Pmax_" + str(p_max) + "d",
+                "snr": round(float(snr2), 2),
+                "obs_depth": round(float(dip2), 6),
+                "p_max_d": p_max,
+                "n_in": 1
+            }
+        return {
+            "status": "no_second_dip",
+            "snr": round(float(snr2), 2),
+            "obs_depth": round(float(dip2), 6),
+            "p_max_d": 0.0,
+            "n_in": 0
+        }
+
+    # Step 4: Fold extra sector timestamps onto primary ephemeris and test dip SNR
+    per = float(period_d)
+    t0 = float(t0_btjd)
+    dur = max(float(dur_d), 0.04)
+    k_vals = np.round((t_arr - t0) / per)
+    phase_off = np.abs(t_arr - (t0 + (k_vals * per)))
+
+    half_win = max(0.6 * dur, 0.05)
+    oot_sep = max(0.8 * dur, 0.08)
+    in_tr = (phase_off <= half_win)
+    oot_mask = (phase_off > oot_sep)
+    n_in = int(np.sum(in_tr))
+    n_oot = int(np.sum(oot_mask))
+
+    if n_in < 3 or n_oot < 20:
+        return {
+            "status": "no_window_coverage",
+            "snr": 0.0,
+            "obs_depth": 0.0,
+            "p_max_d": 0.0,
+            "n_in": n_in
+        }
+
+    f_oot = f_det[oot_mask]
+    oot_med = float(np.median(f_oot))
+    mad_rms = float(1.4826 * np.median(np.abs(f_oot - oot_med)))
+    floor_rms = max(float(np.std(f_oot)) * 0.25, 1e-5)
+    if mad_rms < floor_rms:
+        mad_rms = floor_rms
+
+    obs_depth = oot_med - float(np.median(f_det[in_tr]))
+    snr = (obs_depth / mad_rms) * float(np.sqrt(float(n_in)))
+    min_req_depth = max(0.35 * exp_d, 0.0002)
+
+    if snr >= 3.0 and obs_depth >= min_req_depth:
+        return {
+            "status": "repeat_confirmed",
+            "snr": round(float(snr), 2),
+            "obs_depth": round(float(obs_depth), 6),
+            "p_max_d": 0.0,
+            "n_in": n_in
+        }
+
+    return {
+        "status": "non_repeating",
+        "snr": round(float(snr), 2),
+        "obs_depth": round(float(obs_depth), 6),
+        "p_max_d": 0.0,
+        "n_in": n_in
+    }
+
+
+# ---------------------------------------------------------------------
+# NAME: Multi-Sector Aggregate Verdict Classifier
+# FORMULA: periodic_repeat -> keep; periodic_miss -> rejected_non_repeating
+# WHAT IT DOES: Combines extra-sector check results into Stage E2 disposition
+# HOW IT HELPS: Eliminates single-sector artifacts while bounding long-period planets
+# QUANTITIES:
+#   decision             : Current pipeline decision string (string)
+#   sector_checks        : List of dicts or status tokens from check_periodic_repeat_in_sector
+#   out_dec              : Final decision string after Stage E2 vetting (string)
+#   multisector_status   : Concise summary label string (string)
+#   extra_sectors_count  : Number of extra sectors inspected (integer)
+# ---------------------------------------------------------------------
+def evaluate_multisector_candidate(decision, sector_checks):
+    # Step 1: Handle empty multi-sector check list safely
+    out_dec = str(decision).strip()
+    if not sector_checks:
+        return out_dec, "single_sector_only", 0
+
+    n_checked = len(sector_checks)
+    statuses = []
+    min_pmax = 0.0
+
+    for item in sector_checks:
+        if isinstance(item, dict):
+            st = str(item.get("status", "")).strip()
+            pmax = float(item.get("p_max_d", 0.0))
+        else:
+            st = str(item).strip()
+            pmax = 0.0
+        statuses.append(st)
+        if pmax > 0.0:
+            if min_pmax <= 0.0 or pmax < min_pmax:
+                min_pmax = pmax
+
+    # Step 2: Preserve monotransit candidates and attach second-dip Pmax constraint
+    if out_dec == "monotransit_candidate":
+        if min_pmax > 0.0:
+            p_lbl = "second_dip_Pmax_" + str(round(min_pmax, 2)) + "d"
+            return out_dec, p_lbl, n_checked
+        for st in statuses:
+            if st.startswith("second_dip_Pmax_"):
+                return out_dec, st, n_checked
+        return out_dec, "monotransit_no_second_dip", n_checked
+
+    # Step 3: Evaluate periodic candidates for confirmed repeats or missing transits
+    if "repeat_confirmed" in statuses:
+        return out_dec, "confirmed_repeat", n_checked
+    if "non_repeating" in statuses:
+        return "rejected_non_repeating", "rejected_non_repeating", n_checked
+    return out_dec, "inconclusive_coverage", n_checked
 
 
 # ---------------------------------------------------------------------

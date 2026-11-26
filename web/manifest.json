@@ -1,0 +1,19 @@
+{
+  "name": "XWorlds - Exoplanet & Microlensing Hunter",
+  "short_name": "XWorlds",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "description": "Mobile TESS, QLP/TGLC faint star, and live OGLE microlensing discovery dashboard.",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

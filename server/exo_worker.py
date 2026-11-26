@@ -19,7 +19,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from xworlds import config, data_fetch, transit_math, export_tools
+from xworlds import config, data_fetch, transit_math, microlensing_math, export_tools
 
 
 # ---------------------------------------------------------------------
@@ -411,7 +411,11 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
         secondary_snr=rec.get("secondary_snr", 0.0),
         centroid_sigma=rec.get("centroid_sigma", 0.0),
         simbad_type=rec.get("simbad_type", "skipped"),
-        vsx_type=rec.get("vsx_type", "skipped")
+        vsx_type=rec.get("vsx_type", "skipped"),
+        exofop_status=rec.get("exofop_status", "skipped"),
+        multisector_status=rec.get("multisector_status", "skipped"),
+        extra_sectors_checked=rec.get("extra_sectors_checked", 0),
+        hlsp_source=rec.get("hlsp_source", "SPOC")
     )
     export_tools.export_ecsv_catalog(
         output_paths["candidates_csv"],
@@ -444,9 +448,10 @@ apply_stage_d_catalog_vetting = transit_math.apply_stage_d_catalog_vetting
 #   err                : Raw observed error array (NumPy 1D array, e-/s)
 #   output_paths       : Resolved output directory paths dictionary (dict)
 #   primary_mask_list  : List of known TOI dicts to align and mask (list or None)
-#   scan_mode          : Scan mode name ("sibling", "sector", "offline") (string)
+#   scan_mode          : Scan mode name ("sibling", "sector", "faint", "offline")
 #   batch_mono_records : Optional batch monotransit tracker list (list or None)
 #   offline            : Skip remote Stage D queries when True (boolean)
+#   hlsp_source        : Pipeline source identifier ("SPOC", "QLP", "TGLC")
 #   decision           : Scientific vetting classification string (string)
 # ---------------------------------------------------------------------
 def evaluate_transit_signal(
@@ -459,7 +464,8 @@ def evaluate_transit_signal(
     primary_mask_list=None,
     scan_mode="transit",
     batch_mono_records=None,
-    offline=False
+    offline=False,
+    hlsp_source="SPOC"
 ):
     # Step 1: Detrend and normalize each continuous TESS orbit segment independently
     t_start = time.time()
@@ -659,8 +665,9 @@ def evaluate_transit_signal(
         c2_work,
         in_transit_mask
     )
+    is_strong_signal = ((best_sde > 7.2) or (best_depth > config.ECLIPSE_DEPTH_MAX))
     is_bg_eb_raw = (shift_sig > 5.0 and shift_px > 0.05)
-    is_bg_eb = (has_transit_sig and is_bg_eb_raw)
+    is_bg_eb = (has_transit_sig and is_strong_signal and is_bg_eb_raw)
 
     # Step 7: Check masked TOI period aliases and shared batch monotransit epochs
     is_alias = False
@@ -683,16 +690,17 @@ def evaluate_transit_signal(
     is_eb_rejected = False
     if has_both_parities and best_sde >= config.SDE_THRESHOLD and oe_ratio < 0.65:
         is_eb_rejected = True
-    if best_sde >= config.SDE_THRESHOLD and best_depth > config.ECLIPSE_DEPTH_MAX:
+    if best_depth > config.ECLIPSE_DEPTH_MAX:
+        if best_sde >= config.SDE_THRESHOLD or (is_mono and not is_inst_mono):
+            is_eb_rejected = True
+    if is_strong_signal and rstar_sun > 0.0 and r_comp_rjup > config.COMPANION_RJUP_MAX:
         is_eb_rejected = True
-    if best_sde >= config.SDE_THRESHOLD and rstar_sun > 0.0 and r_comp_rjup > config.COMPANION_RJUP_MAX:
-        is_eb_rejected = True
-    if best_sde >= config.SDE_THRESHOLD and sec_snr > 5.0 and sec_depth > (0.10 * best_depth):
+    if is_strong_signal and sec_snr > 5.0 and sec_depth > (0.10 * best_depth):
         is_eb_rejected = True
     if is_mono and not is_inst_mono:
         if mono_depth > config.ECLIPSE_DEPTH_MAX:
             is_eb_rejected = True
-        if rstar_sun > 0.0 and mono_rcomp_rjup > config.COMPANION_RJUP_MAX:
+        if best_sde > 7.2 and rstar_sun > 0.0 and mono_rcomp_rjup > config.COMPANION_RJUP_MAX:
             is_eb_rejected = True
 
     if is_alias:
@@ -728,6 +736,9 @@ def evaluate_transit_signal(
     is_offline_run = (bool(offline) or (scan_mode == "offline"))
     simbad_type = "skipped"
     vsx_type = "skipped"
+    exofop_status = "skipped"
+    multisector_status = "skipped"
+    extra_sectors_checked = 0
     positive_decisions = (
         "planet_candidate",
         "sibling_candidate",
@@ -754,6 +765,100 @@ def evaluate_transit_signal(
             simbad_type,
             vsx_type
         )
+
+    # Step 8c: Stage E1 selective ExoFOP-TESS FP/CTOI/TOI check on surviving candidates
+    if (not is_offline_run) and (tic_num > 0) and (decision in positive_decisions):
+        exofop_status = data_fetch.query_exofop_tess(tic_num, best_p)
+        if exofop_status == "catalog_offline":
+            log_worker_event(
+                log_path,
+                "Warning: Stage E1 ExoFOP offline for "
+                + target_id
+                + "; preserving candidate verdict"
+            )
+        decision = transit_math.apply_exofop_vetting(decision, exofop_status)
+
+    # Step 8d: Stage E2 selective multi-sector TESS verification streamed one sector at a time
+    stage_e2_decisions = (
+        "planet_candidate",
+        "sibling_candidate",
+        "known_ctoi_match",
+        "monotransit_candidate",
+        "anomaly_candidate"
+    )
+    if (not is_offline_run) and (tic_num > 0) and (decision in stage_e2_decisions):
+        if not config.check_ram_limit():
+            gc.collect()
+        extra_items = data_fetch.fetch_other_tess_sector_urls(tic_num, sector_num, max_sectors=3)
+        if len(extra_items) == 0:
+            multisector_status = "single_sector_only"
+            extra_sectors_checked = 0
+        else:
+            sector_checks = []
+            for sec_item in extra_items:
+                if not config.check_ram_limit():
+                    gc.collect()
+                    if not config.check_ram_limit():
+                        log_worker_event(
+                            log_path,
+                            "Warning: Stage E2 RAM limit near threshold for " + target_id
+                        )
+                        break
+
+                if isinstance(sec_item, dict):
+                    sec_url = str(sec_item.get("url", "")).strip()
+                else:
+                    sec_url = str(sec_item).strip()
+                if len(sec_url) == 0:
+                    continue
+
+                fits_buf = data_fetch.fetch_fits_to_ram(sec_url)
+                if fits_buf is None:
+                    gc.collect()
+                    continue
+
+                t_ext, f_ext, _, _ = data_fetch.read_fits_light_curve_with_meta(fits_buf)
+                del fits_buf
+                gc.collect()
+
+                if t_ext is None or f_ext is None:
+                    continue
+
+                if decision == "monotransit_candidate":
+                    chk_p = 0.0
+                    chk_t0 = mono_epoch
+                    if chk_t0 <= 0.0:
+                        chk_t0 = best_t0
+                    chk_dur = 0.20
+                    chk_dep = max(mono_depth, best_depth)
+                else:
+                    chk_p = best_p
+                    chk_t0 = best_t0
+                    chk_dur = best_dur
+                    chk_dep = best_depth
+
+                res_chk = transit_math.check_periodic_repeat_in_sector(
+                    t_ext, f_ext, chk_p, chk_t0, chk_dur, chk_dep
+                )
+                sector_checks.append(res_chk)
+                del t_ext, f_ext
+                gc.collect()
+
+                st_now = str(res_chk.get("status", ""))
+                if st_now == "repeat_confirmed" or st_now.startswith("second_dip_Pmax_"):
+                    break
+
+            decision, multisector_status, extra_sectors_checked = transit_math.evaluate_multisector_candidate(
+                decision,
+                sector_checks
+            )
+
+    # Step 8e: Resolve pipeline provenance label for logging and export tagging
+    src_hlsp = str(meta.get("hlsp_source", hlsp_source)).strip()
+    if len(src_hlsp) == 0:
+        src_hlsp = str(hlsp_source).strip()
+    if len(src_hlsp) == 0:
+        src_hlsp = "SPOC"
 
     elapsed_s = round(time.time() - t_start, 2)
     ram_mb = round(get_worker_ram_mb(), 2)
@@ -788,6 +893,15 @@ def evaluate_transit_signal(
         + simbad_type
         + " | VSX="
         + vsx_type
+        + " | ExoFOP="
+        + exofop_status
+        + " | MultiSec="
+        + multisector_status
+        + "("
+        + str(extra_sectors_checked)
+        + ")"
+        + " | Source="
+        + src_hlsp
         + " | RAM="
         + str(ram_mb)
         + "MB ("
@@ -846,6 +960,10 @@ def evaluate_transit_signal(
         "CENTSIG": round(shift_sig, 2),
         "SIMBAD": simbad_type,
         "VSXTYPE": vsx_type,
+        "EXOFOP": exofop_status,
+        "MSECSTAT": multisector_status,
+        "XSECTORS": int(extra_sectors_checked),
+        "HLSPSRC": src_hlsp,
         "DISPOS": decision
     }
     export_tools.save_transit_fits_table(
@@ -859,7 +977,7 @@ def evaluate_transit_signal(
         header_cards=tess_cards
     )
 
-    # Step 11: Update deduplicated 22-column CSV and ECSV catalogs
+    # Step 11: Update deduplicated 26-column CSV and ECSV catalogs
     export_tools.save_candidates_csv_row(
         output_paths["candidates_csv"],
         target_id,
@@ -883,7 +1001,11 @@ def evaluate_transit_signal(
         secondary_snr=sec_snr,
         centroid_sigma=shift_sig,
         simbad_type=simbad_type,
-        vsx_type=vsx_type
+        vsx_type=vsx_type,
+        exofop_status=exofop_status,
+        multisector_status=multisector_status,
+        extra_sectors_checked=int(extra_sectors_checked),
+        hlsp_source=src_hlsp
     )
     export_tools.export_ecsv_catalog(
         output_paths["candidates_csv"],
@@ -913,6 +1035,10 @@ def evaluate_transit_signal(
             "centroid_sigma": shift_sig,
             "simbad_type": simbad_type,
             "vsx_type": vsx_type,
+            "exofop_status": exofop_status,
+            "multisector_status": multisector_status,
+            "extra_sectors_checked": int(extra_sectors_checked),
+            "hlsp_source": src_hlsp,
             "png_name": png_name,
             "fits_name": fits_name,
             "fits_path": fits_path,
@@ -1222,6 +1348,141 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
 
 
 # ---------------------------------------------------------------------
+# NAME: Faint Star 1D HLSP Scanner (QLP / TGLC)
+# FORMULA: t, f, err, meta = parse_hlsp_lightcurve(stream)
+# WHAT IT DOES: Scans MAST QLP and TGLC light curves for faint-star transits
+# HOW IT HELPS: Finds exoplanets around dim M-dwarfs and dense galactic stars
+# QUANTITIES:
+#   sector        : TESS sector integer
+#   offset        : Zero-based manifest target offset (integer)
+#   targets_count : Maximum HLSP targets to analyze (integer)
+#   custom_url    : Optional user-provided direct HLSP FITS HTTPS URL
+#   offline       : Run synthetic offline benchmark when True (boolean)
+#   output_paths  : Resolved output directory dictionary
+#   found_count   : Count of faint-star candidates discovered (integer)
+# ---------------------------------------------------------------------
+def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, output_paths):
+    # Step 1: Resolve custom URL or QLP/TGLC manifest slice
+    log_path = output_paths["log_file"]
+    target_items = []
+    if custom_url and len(custom_url.strip()) > 0:
+        target_items.append(
+            {
+                "tic_id": "TIC_CUSTOM",
+                "url": custom_url.strip(),
+                "sector": sector,
+                "hlsp_source": "QLP",
+                "source": "custom_url"
+            }
+        )
+    else:
+        log_worker_event(
+            log_path,
+            "Slicing Faint Star HLSP (QLP/TGLC) Sector "
+            + str(sector)
+            + " (offset="
+            + str(offset)
+            + ", count="
+            + str(targets_count)
+            + ")..."
+        )
+        target_items = data_fetch.fetch_faint_hlsp_targets(
+            sector=sector,
+            offset=offset,
+            count=targets_count,
+            offline=offline
+        )
+
+    found_count = 0
+    batch_mono_records = []
+    for item in target_items:
+        tic_id = str(item.get("tic_id", "TIC_UNKNOWN"))
+        hlsp_src = str(item.get("hlsp_source", "QLP"))
+        update_pipeline_state(
+            "running",
+            tic_id,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "faint",
+            extra_fields={"active_url": item.get("url", "")}
+        )
+
+        # Step 2: Stream HLSP FITS bytes into RAM or synthesize offline faint benchmark
+        if offline or item.get("source", "") == "offline_fallback":
+            t, f = generate_simulated_star(4.15, 1.10, 0.014, 0.14, 0.0020)
+            err = np.full_like(f, 0.0020, dtype=np.float64)
+            meta = {
+                "ra": 269.4453,
+                "dec": 13.5436,
+                "teff": 4450.0,
+                "rstar": 0.72,
+                "sector": int(sector),
+                "ticid": 5114860,
+                "hlsp_source": hlsp_src
+            }
+            if tic_id == "TIC_UNKNOWN":
+                tic_id = "TIC_5114860"
+            if offline:
+                active_mode = "offline"
+            else:
+                active_mode = "faint"
+        else:
+            if tic_id.startswith("TIC_") and item.get("source", "") != "custom_url":
+                is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
+                if not is_novel:
+                    log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
+                    continue
+
+            log_worker_event(log_path, "Streaming " + hlsp_src + " URL: " + item["url"])
+            stream = data_fetch.fetch_fits_to_ram(item["url"])
+            t, f, err, meta = data_fetch.parse_hlsp_lightcurve(stream)
+            if stream is not None:
+                stream.close()
+                del stream
+            if t is None or len(t) < config.MIN_POINTS_REQUIRED:
+                log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + ". Skipping.")
+                continue
+            if meta.get("sector", 0) == 0:
+                meta["sector"] = int(sector)
+            parsed_src = str(meta.get("hlsp_source", "")).strip()
+            if len(parsed_src) > 0:
+                hlsp_src = parsed_src
+            else:
+                meta["hlsp_source"] = hlsp_src
+            if int(meta.get("ticid", 0)) > 0 and (tic_id.startswith("GAIA_") or tic_id == "TIC_CUSTOM" or tic_id == "TIC_UNKNOWN"):
+                tic_id = "TIC_" + str(int(meta["ticid"]))
+            active_mode = "faint"
+
+        # Step 3: Run shared transit physics and vetting stages
+        decision = evaluate_transit_signal(
+            tic_id,
+            meta,
+            t,
+            f,
+            err,
+            output_paths,
+            primary_mask_list=None,
+            scan_mode=active_mode,
+            batch_mono_records=batch_mono_records,
+            offline=offline,
+            hlsp_source=hlsp_src
+        )
+        del t
+        del f
+        del err
+        gc.collect()
+
+        if decision in ("planet_candidate", "known_ctoi_match", "anomaly_candidate", "monotransit_candidate"):
+            found_count = (found_count + 1)
+
+    for mono_rec in batch_mono_records:
+        if mono_rec.get("demoted", False):
+            found_count = max(0, (found_count - 1))
+
+    return found_count
+
+
+# ---------------------------------------------------------------------
 # NAME: Roman-Cadence Microlensing Anomaly Scanner
 # FORMULA: f_norm = f_raw / f_wing_base; anom_days = anom_pts * median_dt
 # WHAT IT DOES: Normalizes outer wings to 1.0, fits PSPL, and writes Roman FITS
@@ -1394,7 +1655,11 @@ def scan_microlensing_targets(targets_count, output_paths):
             secondary_snr=0.0,
             centroid_sigma=0.0,
             simbad_type="skipped",
-            vsx_type="skipped"
+            vsx_type="skipped",
+            exofop_status="skipped",
+            multisector_status="skipped",
+            extra_sectors_checked=0,
+            hlsp_source="ROMAN"
         )
         export_tools.export_ecsv_catalog(
             output_paths["candidates_csv"],
@@ -1414,6 +1679,260 @@ def scan_microlensing_targets(targets_count, output_paths):
 
 
 # ---------------------------------------------------------------------
+# NAME: Live OGLE Bulge Microlensing Scanner (EWS + VBMicrolensing + emcee)
+# FORMULA: decision in {microlensing_wing_anomaly, ffp_candidate, microlensing_anomaly, pspl_normal}
+# WHAT IT DOES: Fetches live OGLE EWS alerts and fits blended PSPL posteriors
+# HOW IT HELPS: Detects real galactic bulge FFPs and wide planetary wing anomalies
+# QUANTITIES:
+#   targets_count : Maximum number of OGLE alerts to analyze (integer)
+#   custom_url    : Optional user-provided direct OGLE phot.dat URL (string)
+#   offline       : Fall back to Roman synthetic benchmark when True (boolean)
+#   output_paths  : Resolved output directory dictionary (dict)
+#   found_count   : Number of anomalous or FFP events flagged (integer)
+# ---------------------------------------------------------------------
+def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_paths):
+    # Step 1: Resolve custom URL, live OGLE EWS alerts, or offline Roman benchmark
+    from lab.demonstration.simulate import simulate_light_curve
+
+    log_path = output_paths["log_file"]
+    found_count = 0
+    safe_count = max(1, int(targets_count))
+
+    alerts = []
+    if custom_url and len(custom_url.strip()) > 0:
+        alerts.append(
+            {
+                "event_id": "OGLE-CUSTOM",
+                "ra": 266.4168,
+                "dec": -29.0078,
+                "t0_guess": None,
+                "tE_guess": None,
+                "u0_guess": None,
+                "phot_url": custom_url.strip(),
+                "alt_phot_url": "",
+                "source": "ogle_custom"
+            }
+        )
+    elif not offline:
+        log_worker_event(log_path, "Fetching live OGLE-IV EWS microlensing alerts (count=" + str(safe_count) + ")...")
+        alerts = data_fetch.fetch_ogle_ews_alerts(year=None, count=safe_count)
+
+    use_fallback = (len(alerts) == 0)
+    if use_fallback:
+        if offline:
+            log_worker_event(log_path, "OGLE mode running offline Roman synthetic benchmark fallback...")
+        else:
+            log_worker_event(log_path, "Warning: OGLE EWS unreachable; falling back to Roman synthetic benchmark.")
+        for idx in range(safe_count):
+            alerts.append(
+                {
+                    "event_id": "ROMAN_SIM_" + str(idx + 1).zfill(3),
+                    "ra": 268.9102,
+                    "dec": -28.1122,
+                    "t0_guess": 0.0,
+                    "tE_guess": 12.0,
+                    "u0_guess": 0.15,
+                    "phot_url": "",
+                    "alt_phot_url": "",
+                    "source": "roman_fallback",
+                    "seed": (42 + idx)
+                }
+            )
+
+    # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
+    for idx, item in enumerate(alerts):
+        if not config.check_ram_limit():
+            gc.collect()
+            if not config.check_ram_limit():
+                log_worker_event(log_path, "Warning: Aborting remaining OGLE batch due to RAM limit.")
+                break
+
+        event_id = str(item.get("event_id", "OGLE_EVENT"))
+        ev_source = str(item.get("source", "ogle_ews"))
+        active_url = str(item.get("phot_url", ""))
+        if len(active_url) == 0:
+            active_url = "local://MulensModel/VBBL_Roman_Fallback"
+
+        update_pipeline_state(
+            "running",
+            event_id,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "ogle",
+            extra_fields={"active_url": active_url}
+        )
+
+        t_start = time.time()
+        if ev_source == "roman_fallback":
+            raw_t, raw_f, raw_e, quality, _ = simulate_light_curve(
+                kind="planet",
+                seed=int(item.get("seed", 42 + idx)),
+                cadence_minutes=30.0
+            )
+            valid = np.isfinite(raw_t) & np.isfinite(raw_f) & np.isfinite(raw_e) & (raw_e > 0.0) & (quality == 0)
+            t_in = raw_t[valid]
+            f_in = raw_f[valid]
+            e_in = raw_e[valid]
+            fit_telescop = "ROMAN"
+        else:
+            t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
+                item.get("phot_url", ""),
+                alt_phot_url=item.get("alt_phot_url", ""),
+                offline=offline
+            )
+            if t_in is None or len(t_in) < 20:
+                log_worker_event(log_path, "OGLE phot.dat empty or invalid for " + event_id + ". Skipping.")
+                continue
+            fit_telescop = "OGLE"
+
+        fit_res = microlensing_math.fit_pspl_emcee(
+            t_in,
+            f_in,
+            e_in,
+            t0_init=item.get("t0_guess", None),
+            u0_init=item.get("u0_guess", None),
+            tE_init=item.get("tE_guess", None),
+            seed=(42 + idx)
+        )
+        cls_res = microlensing_math.classify_microlensing_event(
+            fit_res["t_sorted"],
+            fit_res["flux_norm"],
+            fit_res["err_norm"],
+            fit_res,
+            fit_res["pspl_model"]
+        )
+
+        decision = cls_res["decision"]
+        if decision in ("microlensing_wing_anomaly", "ffp_candidate", "microlensing_anomaly"):
+            found_count = (found_count + 1)
+
+        elapsed_s = round(time.time() - t_start, 2)
+        ram_mb = round(get_worker_ram_mb(), 2)
+        max_mag = float(fit_res["max_mag"])
+        amp_excess = max_mag - 1.0
+        max_sigma = float(max(cls_res["max_sigma"], cls_res["wing_max_sigma"]))
+        run_pts = int(max(cls_res["run_points"], cls_res["wing_run_points"]))
+        anom_days = float(cls_res["anom_duration_days"])
+        anom_hours = float(cls_res["anom_hours"])
+
+        log_worker_event(
+            log_path,
+            event_id
+            + " -> "
+            + decision
+            + " | Tel="
+            + fit_telescop
+            + " | tE="
+            + str(round(fit_res["tE_days"], 2))
+            + "+-"
+            + str(round(fit_res["tE_err"], 2))
+            + "d | u0="
+            + str(round(fit_res["u0"], 4))
+            + " | WingSig="
+            + str(round(cls_res["wing_max_sigma"], 2))
+            + " | PeakSig="
+            + str(round(max_sigma, 2))
+            + " | RAM="
+            + str(ram_mb)
+            + "MB ("
+            + str(elapsed_s)
+            + "s)"
+        )
+
+        # Step 3: Export 3-panel plot, OGLE/ROMAN FITS, CSV, and ECSV
+        safe_tag = event_id.replace(" ", "_").replace("/", "_")
+        png_name = safe_tag + ".png"
+        png_path = os.path.join(output_paths["exports_dir"], png_name)
+        t_rel_d = fit_res["t_sorted"] - float(fit_res["t0_days"])
+        plot_params = {
+            "t0_days": 0.0,
+            "u0": fit_res["u0"],
+            "tE_days": fit_res["tE_days"],
+            "delta_chi2": cls_res["delta_chi2"]
+        }
+        export_tools.save_microlensing_three_panel_plot(
+            t_rel_d,
+            fit_res["flux_norm"],
+            fit_res["err_norm"],
+            fit_res["pspl_model"],
+            cls_res["resid_sigma"],
+            event_id,
+            decision,
+            png_path,
+            params=plot_params
+        )
+
+        fits_name = "hlsp_exo_" + safe_tag.lower() + ".fits"
+        fits_path = os.path.join(output_paths["exports_dir"], fits_name)
+        ra_val = float(item.get("ra", 268.9102))
+        dec_val = float(item.get("dec", -28.1122))
+        ogle_cards = {
+            "OBJECT": event_id,
+            "RA_OBJ": ra_val,
+            "DEC_OBJ": dec_val,
+            "T0_D": round(float(fit_res["t0_days"]), 5),
+            "TE_D": round(float(fit_res["tE_days"]), 4),
+            "U0": round(float(fit_res["u0"]), 5),
+            "MAX_MAG": round(max_mag, 4),
+            "MAX_SIG": round(max_sigma, 2),
+            "ANOM_PTS": run_pts,
+            "ANOM_HR": round(anom_hours, 3),
+            "HLSPSRC": fit_telescop,
+            "DISPOS": decision
+        }
+        export_tools.save_microlensing_fits_table(
+            fits_path,
+            t_rel_d,
+            fit_res["flux_norm"],
+            fit_res["err_norm"],
+            fit_res["pspl_model"],
+            cls_res["resid_sigma"],
+            event_id,
+            header_cards=ogle_cards,
+            telescop=fit_telescop
+        )
+
+        export_tools.save_candidates_csv_row(
+            output_paths["candidates_csv"],
+            event_id,
+            ra_val,
+            dec_val,
+            fit_res["t0_days"],
+            fit_res["tE_days"],
+            amp_excess,
+            anom_days,
+            max_sigma,
+            decision,
+            png_name,
+            fits_name,
+            oe_ratio=1.0,
+            box_sharpness=1.0,
+            mono_snr=max_sigma,
+            teff_k=0.0,
+            rstar_rsun=0.0,
+            scan_mode="ogle",
+            r_comp_rjup=0.0,
+            secondary_snr=cls_res["wing_max_sigma"],
+            centroid_sigma=0.0,
+            simbad_type="skipped",
+            vsx_type="skipped",
+            exofop_status="skipped",
+            multisector_status="skipped",
+            extra_sectors_checked=0,
+            hlsp_source=fit_telescop
+        )
+        export_tools.export_ecsv_catalog(
+            output_paths["candidates_csv"],
+            output_paths["candidates_ecsv"]
+        )
+
+        del t_in, f_in, e_in, fit_res, cls_res
+        gc.collect()
+
+    return found_count
+
+
+# ---------------------------------------------------------------------
 # NAME: Worker CLI Arguments Parser
 # FORMULA: args = parser.parse_args()
 # WHAT IT DOES: Parses worker discovery mode, sector, TOI target, and options
@@ -1423,10 +1942,10 @@ def scan_microlensing_targets(targets_count, output_paths):
 # ---------------------------------------------------------------------
 def parse_worker_args():
     parser = argparse.ArgumentParser(description="XWorlds Roman-Prep Discovery Worker")
-    parser.add_argument("--mode", choices=["sibling", "sector", "microlensing"], default="sibling")
-    parser.add_argument("--sector", type=int, default=55)
+    parser.add_argument("--mode", choices=["sibling", "sector", "faint", "microlensing", "ogle"], default="sibling")
+    parser.add_argument("--sector", type=int, default=config.SECTOR_DEFAULT)
     parser.add_argument("--offset", type=int, default=0)
-    parser.add_argument("--targets", type=int, default=1)
+    parser.add_argument("--targets", type=int, default=config.BATCH_LIMIT)
     parser.add_argument("--toi", type=str, default="")
     parser.add_argument("--custom-url", type=str, default="")
     parser.add_argument("--offline", action="store_true")
@@ -1503,8 +2022,24 @@ def run_worker_pipeline():
             args.offline,
             output_paths
         )
+    elif args.mode == "faint":
+        new_found = scan_faint_hlsp_targets(
+            args.sector,
+            args.offset,
+            args.targets,
+            args.custom_url,
+            args.offline,
+            output_paths
+        )
     elif args.mode == "microlensing":
         new_found = scan_microlensing_targets(args.targets, output_paths)
+    elif args.mode == "ogle":
+        new_found = scan_ogle_microlensing_targets(
+            args.targets,
+            args.custom_url,
+            args.offline,
+            output_paths
+        )
 
     # Step 4: Synchronize idle state with exact unique candidate row count
     update_pipeline_state(

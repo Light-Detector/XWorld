@@ -19,7 +19,7 @@ try:
 except ImportError:
     import config
 
-# Canonical 22-column catalog schema shared by CSV and ECSV exports
+# Canonical 26-column catalog schema shared by CSV and ECSV exports
 CATALOG_HEADER = [
     "target",
     "ra",
@@ -42,7 +42,11 @@ CATALOG_HEADER = [
     "secondary_snr",
     "centroid_sigma",
     "simbad_type",
-    "vsx_type"
+    "vsx_type",
+    "exofop_status",
+    "multisector_status",
+    "extra_sectors_checked",
+    "hlsp_source"
 ]
 
 
@@ -371,36 +375,45 @@ def save_microlensing_three_panel_plot(
 
 # ---------------------------------------------------------------------
 # NAME: Legacy Catalog Row Normalizer
-# FORMULA: norm_row = padded 22-column list
-# WHAT IT DOES: Converts older 17, 11, or 9-column CSV rows to 22-column schema
-# HOW IT HELPS: Keeps historical records intact while backfilling new v4/Stage D cols
+# FORMULA: norm_row = padded 26-column list
+# WHAT IT DOES: Converts older 22, 17, 11, or 9-column CSV rows to 26-column schema
+# HOW IT HELPS: Keeps historical records intact while backfilling Stage E/B cols
 # QUANTITIES:
 #   row      : Input parsed CSV row list (list of strings)
-#   norm_row : Standardized 22-element string list
+#   norm_row : Standardized 26-element string list
 # ---------------------------------------------------------------------
 def normalize_catalog_row(row):
-    # Step 1: Return 22-column rows cleanly with defaults for blank Stage D strings
+    # Step 1: Return 26-column rows cleanly with defaults for blank Stage D/E/B cols
     n_cols = len(row)
     if n_cols >= 22:
-        out_22 = list(row[:22])
-        for idx in (17, 18, 19):
-            if len(str(out_22[idx]).strip()) == 0:
-                out_22[idx] = "0.0"
-        for idx in (20, 21):
-            clean_s = str(out_22[idx]).strip()
-            if len(clean_s) == 0:
-                out_22[idx] = "none"
+        out_26 = list(row[:26])
+        while len(out_26) < 26:
+            if len(out_26) == 24:
+                out_26.append("0")
             else:
-                out_22[idx] = clean_s
-        return out_22
+                out_26.append("none")
+        for idx in (17, 18, 19):
+            if len(str(out_26[idx]).strip()) == 0:
+                out_26[idx] = "0.0"
+        for idx in (20, 21, 22, 23, 25):
+            clean_s = str(out_26[idx]).strip()
+            if len(clean_s) == 0:
+                out_26[idx] = "none"
+            else:
+                out_26[idx] = clean_s
+        try:
+            out_26[24] = str(int(float(str(out_26[24]).strip())))
+        except Exception:
+            out_26[24] = "0"
+        return out_26
 
-    # Step 2: Upgrade 17-column rows by backfilling v4 and Stage D columns
+    # Step 2: Upgrade 17-column rows by backfilling v4, Stage D, E, and B columns
     if n_cols >= 17:
         upgraded_17 = list(row[:17])
-        upgraded_17.extend(["0.0", "0.0", "0.0", "none", "none"])
+        upgraded_17.extend(["0.0", "0.0", "0.0", "none", "none", "none", "none", "0", "none"])
         return upgraded_17
 
-    # Step 3: Upgrade 11-column rows to 22-column layout
+    # Step 3: Upgrade 11-column rows to 26-column layout
     if n_cols == 11:
         t_name = row[0]
         scan_mode = "transit"
@@ -433,6 +446,10 @@ def normalize_catalog_row(row):
             "0.0",
             "0.0",
             "none",
+            "none",
+            "none",
+            "none",
+            "0",
             "none"
         ]
         return upgraded
@@ -461,6 +478,10 @@ def normalize_catalog_row(row):
             "0.0",
             "0.0",
             "none",
+            "none",
+            "none",
+            "none",
+            "0",
             "none"
         ]
         return upgraded
@@ -529,8 +550,12 @@ def count_unique_candidates(csv_path):
 #   r_comp_rjup    : Companion radius in Jupiter radii (float64, jupiterRad)
 #   secondary_snr  : Phase 0.5 secondary eclipse SNR (float64)
 #   centroid_sigma : Photocenter offset significance in sigma (float64)
-#   simbad_type    : Remote SIMBAD object type or skipped/none (string)
-#   vsx_type       : Remote AAVSO VSX variability type or skipped/none (string)
+#   simbad_type           : Remote SIMBAD object type or skipped/none (string)
+#   vsx_type              : Remote AAVSO VSX variability type or skipped/none (string)
+#   exofop_status         : ExoFOP-TESS cross-match status (string)
+#   multisector_status    : Stage E2 multi-sector check status (string)
+#   extra_sectors_checked : Count of extra TESS sectors checked (integer)
+#   hlsp_source           : Light curve source pipeline label (string)
 # ---------------------------------------------------------------------
 def save_candidates_csv_row(
     csv_path,
@@ -555,7 +580,11 @@ def save_candidates_csv_row(
     secondary_snr=0.0,
     centroid_sigma=0.0,
     simbad_type="none",
-    vsx_type="none"
+    vsx_type="none",
+    exofop_status="none",
+    multisector_status="none",
+    extra_sectors_checked=0,
+    hlsp_source="none"
 ):
     # Step 1: Read and normalize existing catalog rows excluding matching target
     clean_target = str(target).strip().replace(" ", "_")
@@ -584,7 +613,7 @@ def save_candidates_csv_row(
                 seen_targets.append(existing_target)
         f_in.close()
 
-    # Step 2: Format new 22-column row with clean tokens
+    # Step 2: Format new 26-column row with clean tokens
     clean_decision = str(decision).strip().replace(" ", "_")
     clean_mode = str(scan_mode).strip().replace(" ", "_")
     clean_simbad = str(simbad_type).strip()
@@ -593,6 +622,19 @@ def save_candidates_csv_row(
     clean_vsx = str(vsx_type).strip()
     if len(clean_vsx) == 0:
         clean_vsx = "none"
+    clean_exo = str(exofop_status).strip()
+    if len(clean_exo) == 0:
+        clean_exo = "none"
+    clean_msec = str(multisector_status).strip()
+    if len(clean_msec) == 0:
+        clean_msec = "none"
+    try:
+        clean_xsec = str(int(extra_sectors_checked))
+    except Exception:
+        clean_xsec = "0"
+    clean_src = str(hlsp_source).strip()
+    if len(clean_src) == 0:
+        clean_src = "none"
 
     new_row = [
         clean_target,
@@ -616,7 +658,11 @@ def save_candidates_csv_row(
         str(round(float(secondary_snr), 2)),
         str(round(float(centroid_sigma), 2)),
         clean_simbad,
-        clean_vsx
+        clean_vsx,
+        clean_exo,
+        clean_msec,
+        clean_xsec,
+        clean_src
     ]
     preserved_rows.append(new_row)
 
@@ -666,7 +712,7 @@ def deduplicate_catalog_files(csv_path, ecsv_path):
         latest_by_target[tgt] = norm_row
     f_in.close()
 
-    # Step 2: Write clean canonical 22-column CSV
+    # Step 2: Write clean canonical 26-column CSV
     f_out = open(csv_path, "w", newline="")
     writer = csv.writer(f_out)
     writer.writerow(CATALOG_HEADER)
@@ -695,7 +741,7 @@ def export_ecsv_catalog(csv_path, ecsv_path):
     if not os.path.exists(csv_path):
         return
 
-    # Step 2: Read CSV rows and normalize to canonical 22-column rows
+    # Step 2: Read CSV rows and normalize to canonical 26-column rows
     f_in = open(csv_path, "r", newline="")
     reader = csv.reader(f_in)
     raw_rows = list(reader)
@@ -741,6 +787,10 @@ def export_ecsv_catalog(csv_path, ecsv_path):
     f_out.write("# - {name: centroid_sigma, datatype: float64}\n")
     f_out.write("# - {name: simbad_type, datatype: string}\n")
     f_out.write("# - {name: vsx_type, datatype: string}\n")
+    f_out.write("# - {name: exofop_status, datatype: string}\n")
+    f_out.write("# - {name: multisector_status, datatype: string}\n")
+    f_out.write("# - {name: extra_sectors_checked, datatype: int64}\n")
+    f_out.write("# - {name: hlsp_source, datatype: string}\n")
     f_out.write(" ".join(CATALOG_HEADER) + "\n")
 
     # Step 4: Write space-delimited quoted ECSV rows cleanly for strings with spaces
@@ -818,19 +868,32 @@ def save_transit_fits_table(
         "CENTSIG",
         "SIMBAD",
         "VSXTYPE",
+        "EXOFOP",
+        "MSECSTAT",
+        "XSECTORS",
+        "HLSPSRC",
         "DISPOS"
     ]
     for key in tess_keys:
         if key in ("DISPOS", "TICID"):
             default_t_val = "UNKNOWN"
-        elif key in ("SIMBAD", "VSXTYPE"):
+        elif key == "HLSPSRC":
+            default_t_val = "SPOC"
+        elif key in ("SIMBAD", "VSXTYPE", "EXOFOP", "MSECSTAT"):
             default_t_val = "none"
+        elif key == "XSECTORS":
+            default_t_val = 0
         else:
             default_t_val = 0.0
         val = cards.get(key, default_t_val)
+        if key == "XSECTORS":
+            try:
+                val = int(val)
+            except Exception:
+                val = 0
         safe_val = safe_fits_card(val)
         table_hdu.header[key] = safe_val
-        if key in ("RA_OBJ", "DEC_OBJ", "TEFF", "RAD", "TICID", "SECTOR"):
+        if key in ("RA_OBJ", "DEC_OBJ", "TEFF", "RAD", "TICID", "SECTOR", "HLSPSRC"):
             primary_hdu.header[key] = safe_val
 
     # Step 4: Write FITS file to disk and close HDU handle
@@ -876,6 +939,7 @@ def update_fits_disposition_header(fits_path, decision):
 #   resid_sigma  : Residual significance array (NumPy 1D array, sigma)
 #   target       : Microlensing event identifier (string)
 #   header_cards : Optional dictionary of microlensing FITS header keywords
+#   telescop     : Telescope label in Primary HDU ("ROMAN" or "OGLE")
 # ---------------------------------------------------------------------
 def save_microlensing_fits_table(
     fits_path,
@@ -885,7 +949,8 @@ def save_microlensing_fits_table(
     pspl_model,
     resid_sigma,
     target,
-    header_cards=None
+    header_cards=None,
+    telescop="ROMAN"
 ):
     # Step 1: Create standardized Roman binary table columns with units
     col_t = fits.Column(name="TIME_REL_D", format="D", unit="d", array=t_rel_d)
@@ -899,9 +964,12 @@ def save_microlensing_fits_table(
     table_hdu.header["EXTNAME"] = "LIGHTCURVE"
     table_hdu.header["OBJECT"] = safe_fits_card(target)
 
-    # Step 2: Set Primary HDU telescope metadata to ROMAN
+    # Step 2: Set Primary HDU telescope metadata cleanly
+    tel_str = str(telescop).strip().upper()
+    if len(tel_str) == 0:
+        tel_str = "ROMAN"
     primary_hdu = fits.PrimaryHDU()
-    primary_hdu.header["TELESCOP"] = "ROMAN"
+    primary_hdu.header["TELESCOP"] = safe_fits_card(tel_str)
     primary_hdu.header["CREATOR"] = "ExoHunter Scientific Pipeline"
 
     # Step 3: Populate required Roman scientific header cards
@@ -920,11 +988,14 @@ def save_microlensing_fits_table(
         "MAX_SIG",
         "ANOM_PTS",
         "ANOM_HR",
+        "HLSPSRC",
         "DISPOS"
     ]
     for key in roman_keys:
         if key == "OBJECT":
             default_v = target
+        elif key == "HLSPSRC":
+            default_v = tel_str
         elif key == "DISPOS":
             default_v = "UNKNOWN"
         else:
@@ -932,7 +1003,7 @@ def save_microlensing_fits_table(
         val = cards.get(key, default_v)
         safe_val = safe_fits_card(val)
         table_hdu.header[key] = safe_val
-        if key in ("OBJECT", "RA_OBJ", "DEC_OBJ"):
+        if key in ("OBJECT", "RA_OBJ", "DEC_OBJ", "HLSPSRC"):
             primary_hdu.header[key] = safe_val
 
     # Step 4: Write FITS file to disk and close HDU handle
