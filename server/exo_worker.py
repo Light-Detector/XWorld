@@ -1116,8 +1116,8 @@ def scan_single_star(target_id, ra, dec):
 #   output_paths  : Resolved output directory paths (dict)
 #   found_count   : Number of candidate siblings detected (integer)
 # ---------------------------------------------------------------------
-def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
-    # Step 1: Load requested specific TOI or TOI catalog batch
+def scan_toi_siblings(targets_count, toi_override, offline, output_paths, sector=0, dataset_url=""):
+    # Step 1: Load requested specific TOI or dataset-resolved TOI catalog batch
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
     if toi_override and len(toi_override.strip()) > 0:
@@ -1129,7 +1129,12 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
             toi_list = []
     else:
         log_worker_event(log_path, "Querying TOI catalog (limit=" + str(targets_count) + ")...")
-        toi_list = data_fetch.fetch_toi_target_catalog(limit=targets_count, offline=offline)
+        toi_list = data_fetch.fetch_toi_targets_for_dataset(
+            limit=targets_count,
+            sector=sector,
+            dataset_url=dataset_url,
+            offline=offline
+        )
 
     found_count = 0
     for entry in toi_list:
@@ -1165,7 +1170,9 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
             }
             mask_list = [{"toi": toi_id, "period": p_b, "epoch": t0_b, "duration": dur_b}]
         else:
-            fits_url = data_fetch.resolve_tic_fits_url(tic_id)
+            fits_url = str(entry.get("fits_url", "")).strip()
+            if len(fits_url) == 0:
+                fits_url = data_fetch.resolve_tic_fits_url(tic_id, preferred_sector=sector)
             if len(fits_url) == 0:
                 log_worker_event(log_path, "No public TESS FITS URL for " + tic_id + ". Skipping.")
                 continue
@@ -1246,8 +1253,8 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
 #   output_paths  : Resolved output directory paths (dict)
 #   found_count   : Number of candidate discoveries detected (integer)
 # ---------------------------------------------------------------------
-def scan_sector_targets(sector, offset, targets_count, custom_url, offline, output_paths):
-    # Step 1: Build target list from custom URL or MAST sector slice
+def scan_sector_targets(sector, offset, targets_count, custom_url, offline, output_paths, dataset_url=""):
+    # Step 1: Build target list from custom URL or attached sector dataset URL
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
     target_items = []
@@ -1269,7 +1276,8 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
             sector=sector,
             offset=offset,
             count=targets_count,
-            offline=offline
+            offline=offline,
+            dataset_url=dataset_url
         )
         if not offline:
             if len(target_items) == 0:
@@ -1385,8 +1393,8 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
 #   output_paths  : Resolved output directory dictionary
 #   found_count   : Count of faint-star candidates discovered (integer)
 # ---------------------------------------------------------------------
-def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, output_paths):
-    # Step 1: Resolve custom URL or QLP/TGLC manifest slice
+def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, output_paths, dataset_url=""):
+    # Step 1: Resolve custom URL or attached QLP/TGLC dataset URL
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
     target_items = []
@@ -1415,7 +1423,8 @@ def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, 
             sector=sector,
             offset=offset,
             count=targets_count,
-            offline=offline
+            offline=offline,
+            dataset_url=dataset_url
         )
         if not offline:
             if len(target_items) == 0:
@@ -1733,8 +1742,8 @@ def scan_microlensing_targets(targets_count, output_paths):
 #   output_paths  : Resolved output directory dictionary (dict)
 #   found_count   : Number of anomalous or FFP events flagged (integer)
 # ---------------------------------------------------------------------
-def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_paths):
-    # Step 1: Resolve custom URL, live OGLE EWS alerts, or offline Roman benchmark
+def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_paths, dataset_url=""):
+    # Step 1: Resolve custom URL, attached OGLE EWS URL, or offline Roman benchmark
     from lab.demonstration.simulate import simulate_light_curve
 
     log_path = output_paths["log_file"]
@@ -1759,7 +1768,7 @@ def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_pa
         )
     elif not offline:
         log_worker_event(log_path, "Fetching live OGLE-IV EWS microlensing alerts (count=" + str(safe_count) + ")...")
-        alerts = data_fetch.fetch_ogle_ews_alerts(year=None, count=safe_count)
+        alerts = data_fetch.fetch_ogle_ews_alerts(year=None, count=safe_count, dataset_url=dataset_url)
 
     use_fallback = (len(alerts) == 0)
     if use_fallback:
@@ -2010,6 +2019,9 @@ def parse_worker_args():
     parser.add_argument("--targets", type=int, default=config.BATCH_LIMIT)
     parser.add_argument("--toi", type=str, default="")
     parser.add_argument("--custom-url", type=str, default="")
+    parser.add_argument("--dataset-url", type=str, default="")
+    parser.add_argument("--dataset-label", type=str, default="")
+    parser.add_argument("--dataset-source", type=str, default="")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--output-dir", type=str, default="")
     return parser.parse_args()
@@ -2051,6 +2063,9 @@ def run_worker_pipeline():
         "offset": int(args.offset),
         "targets": int(args.targets),
         "custom_url": str(args.custom_url),
+        "dataset_url": str(args.dataset_url),
+        "dataset_label": str(args.dataset_label),
+        "dataset_source": str(args.dataset_source),
         "offline": bool(args.offline)
     }
 
@@ -2063,6 +2078,15 @@ def run_worker_pipeline():
         + " | offline="
         + str(args.offline)
     )
+    if args.dataset_url and len(str(args.dataset_url).strip()) > 0:
+        ds_label_txt = str(args.dataset_label).strip()
+        if len(ds_label_txt) == 0:
+            ds_label_txt = args.mode + " (sector=" + str(args.sector) + ")"
+        log_worker_event(
+            log_path,
+            "Dataset selected: " + ds_label_txt + " | URL=" + str(args.dataset_url).strip()
+        )
+
     update_pipeline_state(
         "running",
         "initializing",
@@ -2075,7 +2099,14 @@ def run_worker_pipeline():
     # Step 3: Dispatch selected science scan mode
     new_found = 0
     if args.mode == "sibling":
-        new_found = scan_toi_siblings(args.targets, args.toi, args.offline, output_paths)
+        new_found = scan_toi_siblings(
+            args.targets,
+            args.toi,
+            args.offline,
+            output_paths,
+            sector=args.sector,
+            dataset_url=args.dataset_url
+        )
     elif args.mode == "sector":
         new_found = scan_sector_targets(
             args.sector,
@@ -2083,7 +2114,8 @@ def run_worker_pipeline():
             args.targets,
             args.custom_url,
             args.offline,
-            output_paths
+            output_paths,
+            dataset_url=args.dataset_url
         )
     elif args.mode == "faint":
         new_found = scan_faint_hlsp_targets(
@@ -2092,7 +2124,8 @@ def run_worker_pipeline():
             args.targets,
             args.custom_url,
             args.offline,
-            output_paths
+            output_paths,
+            dataset_url=args.dataset_url
         )
     elif args.mode == "microlensing":
         new_found = scan_microlensing_targets(args.targets, output_paths)
@@ -2101,7 +2134,8 @@ def run_worker_pipeline():
             args.targets,
             args.custom_url,
             args.offline,
-            output_paths
+            output_paths,
+            dataset_url=args.dataset_url
         )
 
     # Step 4: Synchronize idle state with exact unique candidate row count

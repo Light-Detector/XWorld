@@ -1731,8 +1731,10 @@ class TestXWorldsPipeline(unittest.TestCase):
             "zipfile", "csv", "base64", "html", "shutil", "datetime",
             "subprocess", "http", "urllib", "xworlds"
         }
+        catalog_stdlib_mods = {"json", "os", "re", "subprocess", "time", "datetime"}
         core_files = [
             os.path.join(BASE_DIR, "xworlds", "config.py"),
+            os.path.join(BASE_DIR, "xworlds", "catalog_index.py"),
             os.path.join(BASE_DIR, "xworlds", "transit_math.py"),
             os.path.join(BASE_DIR, "xworlds", "microlensing_math.py"),
             os.path.join(BASE_DIR, "xworlds", "data_fetch.py"),
@@ -1776,6 +1778,15 @@ class TestXWorldsPipeline(unittest.TestCase):
                     elif isinstance(node, ast.ImportFrom) and node.module:
                         mod_root = node.module.split(".")[0]
                         self.assertIn(mod_root, stdlib_mods)
+            elif os.path.basename(fpath) == "catalog_index.py":
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            mod_root = alias.name.split(".")[0]
+                            self.assertIn(mod_root, catalog_stdlib_mods)
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        mod_root = node.module.split(".")[0]
+                        self.assertIn(mod_root, catalog_stdlib_mods)
 
     def test_auto_doh_fallback_on_rc6_and_cache(self):
         """Verify rc=6 triggers DoH fallback, caches _ACTIVE_DOH_URL, and logs once."""
@@ -1891,6 +1902,220 @@ class TestXWorldsPipeline(unittest.TestCase):
             finally:
                 data_fetch._ACTIVE_DOH_URL = orig_active
                 data_fetch.set_telemetry_log_path(orig_log_path)
+
+    def test_catalog_index_parsers_cache_and_fallback(self):
+        """Verify live HTML parsers, newest-first ordering, cache TTL, and offline fallback."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        # Step 1: Parse mocked SPOC HTML including Sector 108, 109, and comet sector 1751
+        spoc_html = (
+            '<a href="https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_107_lc.sh">S107</a>\n'
+            + '<a href="https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_108_lc.sh">S108</a>\n'
+            + '<a href="https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_109_lc.sh">S109</a>\n'
+            + '<a href="https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_1751_lc.sh">Comet</a>\n'
+        )
+        spoc_opts = catalog_index.parse_spoc_sectors_from_html(spoc_html)
+        self.assertEqual(len(spoc_opts), 3)
+        self.assertEqual(spoc_opts[0]["sector"], 109)
+        self.assertEqual(
+            spoc_opts[0]["url"],
+            "https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_109_lc.sh"
+        )
+        self.assertEqual(spoc_opts[1]["sector"], 108)
+
+        # Step 2: Parse mocked QLP, TGLC, and OGLE HTML (2026 + 2027)
+        qlp_html = (
+            '<td>Sector 104: <a href="https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s0104_tess_v01_llc-fits.sh">LC</a></td>\n'
+            + '<td>Sector 105: <a href="https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s0105_tess_v01_llc.sh">LC</a></td>\n'
+            + '<a href="https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s0001_tess_v01_llc-txt.sh">TXT</a>\n'
+        )
+        qlp_opts = catalog_index.parse_qlp_sectors_from_html(qlp_html)
+        self.assertEqual(len(qlp_opts), 2)
+        self.assertEqual(qlp_opts[0]["sector"], 105)
+        self.assertEqual(qlp_opts[0]["source"], "QLP")
+        self.assertIn("s0105_tess_v01_llc.sh", qlp_opts[0]["url"])
+
+        qlp_caom_opts = catalog_index.parse_qlp_sectors_from_html("<p>Sector 106</p>\n")
+        self.assertEqual(len(qlp_caom_opts), 1)
+        self.assertEqual(qlp_caom_opts[0]["url"], "mast_caom://HLSP/QLP/106")
+
+        tglc_html = (
+            '<td><a href="https://archive.stsci.edu/hlsps/tglc/download_scripts/hlsp_tglc_tess_ffi_s0055_tess_v1_llc.sh">S55</a></td>\n'
+            + '<td><a href="https://archive.stsci.edu/hlsps/tglc/download_scripts/hlsp_tglc_tess_ffi_s0056_tess_v1_llc.sh">S56</a></td>\n'
+            + '<p>Sector 10</p>\n'
+        )
+        tglc_opts = catalog_index.parse_tglc_sectors_from_html(tglc_html)
+        self.assertEqual(tglc_opts[0]["sector"], 56)
+        self.assertEqual(tglc_opts[-1]["url"], "mast_caom://HLSP/TGLC/10")
+
+        ogle_html_2027 = (
+            "<HTML><BODY><H1>OGLE-IV EARLY WARNING SYSTEM - 2027 SEASON</H1>"
+            + '<a href="/ogle2/ews/2000/ews.html">2000</a>'
+            + '<a href="/ogle4/ews/2026/ews.html">2026</a>'
+            + '<a href="/ogle4/ews/2025/ews.html">2025</a>'
+            + "</BODY></HTML>"
+        )
+        ogle_opts = catalog_index.parse_ogle_seasons_from_html(ogle_html_2027)
+        self.assertEqual(ogle_opts[0]["sector"], 2027)
+        self.assertEqual(ogle_opts[0]["url"], "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html")
+        self.assertIn("2027 Live", ogle_opts[0]["label"])
+        self.assertEqual(ogle_opts[1]["sector"], 2026)
+        self.assertEqual(ogle_opts[1]["url"], "https://ogle.astrouw.edu.pl/ogle4/ews/2026/ews.html")
+        self.assertEqual(len(ogle_opts), 3)
+
+        # Step 3: Verify cache TTL, force_refresh, and offline fallback preservation
+        def fake_fetch_live(url, timeout_sec=12):
+            if "bulk_downloads" in url:
+                return spoc_html
+            if "/hlsp/qlp" in url:
+                return qlp_html
+            if "/hlsp/tglc" in url:
+                return tglc_html
+            if "ogle" in url:
+                return ogle_html_2027
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            cache_file = os.path.join(tmp_d, "catalog_index.json")
+            with patch.object(catalog_index, "fetch_text_with_doh", side_effect=fake_fetch_live) as m_live:
+                res1 = catalog_index.discover_live_catalog_options(cache_file, force_refresh=False, ttl_hours=6)
+                self.assertEqual(res1["sync_status"], "live")
+                self.assertEqual(res1["sector"][0]["sector"], 109)
+                self.assertEqual(res1["faint"][0]["sector"], 105)
+                self.assertEqual(res1["ogle"][0]["sector"], 2027)
+                self.assertEqual(res1["sibling"][0]["sector"], 0)
+                self.assertIn("exofop", res1["sibling"][0]["url"])
+                self.assertEqual(res1["microlensing"][0]["url"], "local://MulensModel/VBBL_Roman")
+                self.assertEqual(m_live.call_count, 4)
+
+                # Within TTL: must return cached result without network fetch
+                res_cached = catalog_index.discover_live_catalog_options(cache_file, force_refresh=False, ttl_hours=6)
+                self.assertEqual(res_cached["sector"][0]["sector"], 109)
+                self.assertEqual(m_live.call_count, 4)
+
+            # Force refresh when offline preserves prior valid cached entries without wiping
+            with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                res_fb = catalog_index.discover_live_catalog_options(cache_file, force_refresh=True, ttl_hours=6)
+                self.assertEqual(res_fb["sync_status"], "cached_fallback")
+                self.assertEqual(res_fb["sector"][0]["sector"], 109)
+                self.assertEqual(res_fb["ogle"][0]["sector"], 2027)
+
+            # Fresh seed fallback when no cache exists and network is offline
+            seed_cache = os.path.join(tmp_d, "seed_catalog.json")
+            with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                res_seed = catalog_index.discover_live_catalog_options(seed_cache, force_refresh=False, ttl_hours=6)
+                self.assertEqual(res_seed["sync_status"], "cached_fallback")
+                self.assertEqual(res_seed["sector"][0]["sector"], 108)
+                self.assertEqual(res_seed["faint"][0]["sector"], 104)
+                self.assertEqual(res_seed["ogle"][0]["sector"], 2026)
+
+    def test_daemon_catalog_options_and_scan_validation(self):
+        """Verify /api/catalog_options, /api/status, POST /api/scan validation, and UI tags."""
+        import http.server
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_state = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            cache_file = os.path.join(tmp_d, "catalog_index.json")
+
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = cache_file
+                exo_daemon.STATE_JSON = os.path.join(tmp_d, "state.json")
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates.ecsv")
+
+                with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                    catalog_index.discover_live_catalog_options(cache_file, force_refresh=True, ttl_hours=6)
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+
+                try:
+                    # 1. GET /api/catalog_options returns HTTP 200 with all 5 modes
+                    r_cat = urllib.request.urlopen(base + "/api/catalog_options", timeout=5)
+                    self.assertEqual(r_cat.status, 200)
+                    cat_obj = json.loads(r_cat.read().decode("utf-8"))
+                    for mode_key in ("sector", "faint", "sibling", "ogle", "microlensing"):
+                        self.assertIn(mode_key, cat_obj)
+                        self.assertGreater(len(cat_obj[mode_key]), 0)
+                        self.assertIn("url", cat_obj[mode_key][0])
+
+                    # 2. GET /api/status returns valid JSON state
+                    r_st = urllib.request.urlopen(base + "/api/status", timeout=5)
+                    self.assertEqual(r_st.status, 200)
+                    st_obj = json.loads(r_st.read().decode("utf-8"))
+                    self.assertIn("status", st_obj)
+
+                    # 3. POST /api/scan rejects unreleased sector 999 with HTTP 400
+                    bad_req = urllib.request.Request(
+                        base + "/api/scan",
+                        data=json.dumps({"mode": "sector", "sector": 999, "targets": 2, "offline": False}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                        urllib.request.urlopen(bad_req, timeout=5)
+                    self.assertEqual(ctx_err.exception.code, 400)
+                    err_body = ctx_err.exception.read().decode("utf-8")
+                    self.assertIn("999", err_body)
+
+                    # 4. POST /api/scan accepts valid sector 108 with attached dataset_url and forwards --dataset-url
+                    good_payload = {
+                        "mode": "sector",
+                        "sector": 108,
+                        "dataset_url": cat_obj["sector"][0]["url"],
+                        "dataset_source": "SPOC",
+                        "dataset_label": cat_obj["sector"][0]["label"],
+                        "offset": 0,
+                        "targets": 2,
+                        "offline": False
+                    }
+                    good_req = urllib.request.Request(
+                        base + "/api/scan",
+                        data=json.dumps(good_payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                        r_ok = urllib.request.urlopen(good_req, timeout=5)
+                        self.assertEqual(r_ok.status, 200)
+                        m_popen.assert_called_once()
+                        launched_cmd = m_popen.call_args[0][0]
+                        self.assertIn("--dataset-url", launched_cmd)
+                        self.assertIn(cat_obj["sector"][0]["url"], launched_cmd)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+
+        # 5. Verify UI contains dynamic datasetSelect, Sync Releases, and Attached Source URL box
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn('id="datasetSelect"', ui_html)
+        self.assertIn('id="attached-url"', ui_html)
+        self.assertIn("syncReleases()", ui_html)
+        self.assertIn("/api/catalog_options?refresh=1", ui_html)
+        self.assertIn("/api/status", ui_html)
+        self.assertNotIn('id="scan-sector"', ui_html)
 
 
 if __name__ == "__main__":

@@ -246,3 +246,49 @@ def test_microlensing_peak_sigma_and_fallback_limits(tmp_path):
     assert cnt == 1
     assert export_tools.count_unique_candidates(out_paths["candidates_csv"]) == 1
 
+
+def test_worker_dataset_url_cli_and_fetch_routing(tmp_path):
+    """Verify --dataset-url CLI logging and mode-specific routing in data_fetch."""
+    from unittest.mock import patch
+    from xworlds import data_fetch
+
+    ds_url = "https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_108_lc.sh"
+    cmd = [
+        sys.executable,
+        "server/exo_worker.py",
+        "--mode",
+        "sector",
+        "--sector",
+        "108",
+        "--targets",
+        "1",
+        "--dataset-url",
+        ds_url,
+        "--dataset-label",
+        "TESS SPOC Sector 108",
+        "--offline",
+        "--output-dir",
+        str(tmp_path),
+    ]
+    completed = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    log_text = (tmp_path / "pipeline.log").read_text()
+    assert "Dataset selected:" in log_text
+    assert ds_url in log_text
+
+    qlp_sh = "https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s0104_tess_v01_llc-fits.sh"
+    qlp_line = "curl -f -o 's0104/hlsp_qlp_tess_ffi_s0104-0000000006252939_tess_v01_llc.fits' 'https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/qlp/s0104/6252939_llc.fits'\n"
+    with patch.object(data_fetch, "slice_manifest_range", return_value=qlp_line) as m_slice:
+        qlp_items = data_fetch.fetch_faint_hlsp_targets(104, 0, 2, offline=False, dataset_url=qlp_sh)
+    m_slice.assert_called_once()
+    assert m_slice.call_args[0][0] == qlp_sh
+    assert len(qlp_items) == 1
+    assert qlp_items[0]["hlsp_source"] == "QLP"
+
+    with patch.object(data_fetch, "_query_hlsp_caom_api", return_value=[]) as m_caom:
+        caom_items = data_fetch.fetch_faint_hlsp_targets(10, 0, 2, offline=False, dataset_url="mast_caom://HLSP/TGLC/10")
+    m_caom.assert_called_once()
+    assert m_caom.call_args[1]["provenance_list"] == ["TGLC"]
+    assert caom_items == []
+
+

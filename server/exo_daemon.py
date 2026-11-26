@@ -27,7 +27,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from xworlds import config
+from xworlds import config, catalog_index
 
 # Data and catalog paths
 CANDIDATES_CSV = config.CANDIDATES_CSV
@@ -36,6 +36,7 @@ STATE_JSON = config.STATE_JSON
 ECSV_FILE = config.CANDIDATES_ECSV
 INDEX_HTML = config.INDEX_HTML
 LOG_FILE = config.LOG_FILE
+CATALOG_CACHE_FILE = os.path.join(config.DATA_DIR, "catalog_index.json")
 
 # Process management PID and token paths
 PID_DAEMON = config.PID_DAEMON
@@ -371,6 +372,12 @@ def load_synchronized_state():
         st["offline"] = False
     if "active_url" not in st:
         st["active_url"] = ""
+    if "dataset_url" not in st:
+        st["dataset_url"] = ""
+    if "dataset_source" not in st:
+        st["dataset_source"] = ""
+    if "dataset_label" not in st:
+        st["dataset_label"] = ""
 
     iso_ist = get_ist_iso_timestamp()
     if "last_update" not in st or str(st["last_update"]).endswith("Z"):
@@ -791,6 +798,207 @@ class ExoHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data:")
         super().end_headers()
 
+    def _parse_post_params(self, query_str):
+        params = parse_qs(query_str)
+        try:
+            raw_len = int(self.headers.get("Content-Length", "0"))
+        except Exception:
+            raw_len = 0
+        if raw_len <= 0 or raw_len > 65536:
+            return params
+
+        body_bytes = self.rfile.read(raw_len)
+        body_txt = body_bytes.decode("utf-8", errors="replace").strip()
+        if len(body_txt) == 0:
+            return params
+
+        ctype = str(self.headers.get("Content-Type", "")).lower()
+        if ("application/json" in ctype) or body_txt.startswith("{"):
+            try:
+                obj = json.loads(body_txt)
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        key_str = str(k)
+                        if isinstance(v, bool):
+                            if v:
+                                params[key_str] = ["1"]
+                            else:
+                                params[key_str] = ["0"]
+                        elif v is not None:
+                            params[key_str] = [str(v)]
+            except Exception:
+                pass
+        else:
+            form_qs = parse_qs(body_txt)
+            for k, v_list in form_qs.items():
+                params[k] = v_list
+        return params
+
+    def _validate_and_resolve_scan(self, params):
+        raw_mode = str(params.get("mode", ["sibling"])[0]).strip()
+        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle"):
+            return None, ("Error: Unsupported discovery mode: " + raw_mode + "\n")
+
+        raw_sector = str(params.get("sector", [""])[0]).strip()
+        dataset_url = str(params.get("dataset_url", [""])[0]).strip()
+        dataset_source = str(params.get("dataset_source", [""])[0]).strip()
+        dataset_label = str(params.get("dataset_label", [""])[0]).strip()
+        custom_url = str(params.get("custom_url", [""])[0]).strip()
+        use_offline = str(params.get("offline", ["0"])[0]).strip().lower() in ("1", "true")
+
+        try:
+            scan_offset = max(0, int(params.get("offset", ["0"])[0]))
+        except Exception:
+            scan_offset = 0
+
+        try:
+            scan_targets = max(1, min(50, int(params.get("targets", ["15"])[0])))
+        except Exception:
+            scan_targets = 15
+
+        scan_sector = 108
+        if (not use_offline) and (len(custom_url) == 0):
+            catalog_data = catalog_index.discover_live_catalog_options(
+                CATALOG_CACHE_FILE,
+                force_refresh=False,
+                ttl_hours=6
+            )
+            mode_options = catalog_data.get(raw_mode, [])
+            matched_opt = None
+
+            if len(dataset_url) > 0:
+                req_sec = None
+                if len(raw_sector) > 0:
+                    try:
+                        req_sec = int(raw_sector)
+                    except Exception:
+                        req_sec = None
+                for opt in mode_options:
+                    if str(opt.get("url", "")).strip() == dataset_url:
+                        if req_sec is None or int(opt.get("sector", -1)) == req_sec:
+                            matched_opt = opt
+                            break
+                if matched_opt is None:
+                    for opt in mode_options:
+                        if str(opt.get("url", "")).strip() == dataset_url:
+                            matched_opt = opt
+                            break
+                if matched_opt is None:
+                    return None, (
+                        "Error: Invalid or unreleased dataset_url for mode="
+                        + raw_mode
+                        + ".\n"
+                    )
+            elif len(raw_sector) > 0:
+                try:
+                    req_sec = int(raw_sector)
+                except Exception:
+                    return None, ("Error: Invalid sector value: " + raw_sector + ".\n")
+                for opt in mode_options:
+                    if int(opt.get("sector", -1)) == req_sec:
+                        if len(dataset_source) == 0 or str(opt.get("source", "")).upper() == dataset_source.upper():
+                            matched_opt = opt
+                            break
+                if matched_opt is None:
+                    for opt in mode_options:
+                        if int(opt.get("sector", -1)) == req_sec:
+                            matched_opt = opt
+                            break
+                if matched_opt is None:
+                    return None, (
+                        "Error: Sector "
+                        + str(req_sec)
+                        + " is not in live released options for mode="
+                        + raw_mode
+                        + ".\n"
+                    )
+            else:
+                if len(mode_options) > 0:
+                    matched_opt = mode_options[0]
+
+            if matched_opt is not None:
+                scan_sector = int(matched_opt.get("sector", 0))
+                dataset_url = str(matched_opt.get("url", "")).strip()
+                dataset_source = str(matched_opt.get("source", "")).strip()
+                dataset_label = str(matched_opt.get("label", "")).strip()
+        else:
+            if len(raw_sector) > 0:
+                try:
+                    scan_sector = max(0, min(9999, int(raw_sector)))
+                except Exception:
+                    scan_sector = 108
+
+        resolved = {
+            "mode": raw_mode,
+            "sector": scan_sector,
+            "offset": scan_offset,
+            "targets": scan_targets,
+            "custom_url": custom_url,
+            "offline": use_offline,
+            "dataset_url": dataset_url,
+            "dataset_source": dataset_source,
+            "dataset_label": dataset_label
+        }
+        return resolved, ""
+
+    def _execute_scan_request(self, params):
+        resolved, err_msg = self._validate_and_resolve_scan(params)
+        if resolved is None:
+            send_bytes_response(self, "text/plain; charset=utf-8", err_msg.encode("utf-8"), status_code=400)
+            return
+
+        save_state_updates(
+            {
+                "mode": resolved["mode"],
+                "sector": resolved["sector"],
+                "offset": resolved["offset"],
+                "targets": resolved["targets"],
+                "custom_url": resolved["custom_url"],
+                "offline": resolved["offline"],
+                "dataset_url": resolved["dataset_url"],
+                "dataset_source": resolved["dataset_source"],
+                "dataset_label": resolved["dataset_label"],
+                "status": "running"
+            }
+        )
+
+        worker_script = os.path.join(config.SERVER_DIR, "exo_worker.py")
+        cmd = [
+            sys.executable,
+            worker_script,
+            "--mode",
+            resolved["mode"],
+            "--sector",
+            str(resolved["sector"]),
+            "--offset",
+            str(resolved["offset"]),
+            "--targets",
+            str(resolved["targets"])
+        ]
+        if resolved["custom_url"].startswith("https://"):
+            cmd.extend(["--custom-url", resolved["custom_url"]])
+        if len(resolved["dataset_url"]) > 0:
+            cmd.extend(["--dataset-url", resolved["dataset_url"]])
+        if len(resolved["dataset_label"]) > 0:
+            cmd.extend(["--dataset-label", resolved["dataset_label"]])
+        if len(resolved["dataset_source"]) > 0:
+            cmd.extend(["--dataset-source", resolved["dataset_source"]])
+        if resolved["offline"]:
+            cmd.append("--offline")
+
+        subprocess.Popen(cmd)
+        msg = "OK: Worker scan launched (mode=" + resolved["mode"] + ", targets=" + str(resolved["targets"]) + ")\n"
+        send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        p = u.path
+        if p == "/api/scan":
+            params = self._parse_post_params(u.query)
+            self._execute_scan_request(params)
+        else:
+            send_bytes_response(self, "text/plain; charset=utf-8", b"Not Found\n", status_code=404)
+
     def do_GET(self):
         u = urlparse(self.path)
         p = u.path
@@ -836,11 +1044,23 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 icon_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"></svg>'
             send_bytes_response(self, "image/svg+xml", icon_bytes)
 
-        # Route 2: Synchronized State JSON endpoint
-        elif p == "/api/state":
+        # Route 2: Synchronized State and Status JSON endpoint
+        elif p in ("/api/state", "/api/status"):
             st = load_synchronized_state()
             state_bytes = json.dumps(st, indent=2).encode("utf-8")
             send_bytes_response(self, "application/json", state_bytes)
+
+        # Route 2b: Auto-Updating Live Catalog Releases Index
+        elif p == "/api/catalog_options":
+            params = parse_qs(u.query)
+            force_ref = params.get("refresh", ["0"])[0] in ("1", "true")
+            catalog_data = catalog_index.discover_live_catalog_options(
+                CATALOG_CACHE_FILE,
+                force_refresh=force_ref,
+                ttl_hours=6
+            )
+            cat_bytes = json.dumps(catalog_data, indent=2).encode("utf-8")
+            send_bytes_response(self, "application/json", cat_bytes)
 
         # Route 3: Normalized Candidate Catalog JSON endpoint
         elif p == "/api/candidates_json":
@@ -910,63 +1130,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
         # Route 8: Launch Worker Discovery Scan
         elif p == "/api/scan":
             params = parse_qs(u.query)
-            raw_mode = params.get("mode", ["sibling"])[0]
-            if raw_mode in ("sibling", "sector", "faint", "microlensing", "ogle"):
-                scan_mode = raw_mode
-            else:
-                scan_mode = "sibling"
-
-            try:
-                scan_sector = max(1, min(999, int(params.get("sector", ["108"])[0])))
-            except Exception:
-                scan_sector = 108
-
-            try:
-                scan_offset = max(0, int(params.get("offset", ["0"])[0]))
-            except Exception:
-                scan_offset = 0
-
-            try:
-                scan_targets = max(1, min(50, int(params.get("targets", ["15"])[0])))
-            except Exception:
-                scan_targets = 15
-
-            custom_url = params.get("custom_url", [""])[0].strip()
-            use_offline = params.get("offline", ["0"])[0] in ("1", "true")
-
-            save_state_updates(
-                {
-                    "mode": scan_mode,
-                    "sector": scan_sector,
-                    "offset": scan_offset,
-                    "targets": scan_targets,
-                    "custom_url": custom_url,
-                    "offline": use_offline,
-                    "status": "running"
-                }
-            )
-
-            worker_script = os.path.join(config.SERVER_DIR, "exo_worker.py")
-            cmd = [
-                sys.executable,
-                worker_script,
-                "--mode",
-                scan_mode,
-                "--sector",
-                str(scan_sector),
-                "--offset",
-                str(scan_offset),
-                "--targets",
-                str(scan_targets)
-            ]
-            if custom_url.startswith("https://"):
-                cmd.extend(["--custom-url", custom_url])
-            if use_offline:
-                cmd.append("--offline")
-
-            subprocess.Popen(cmd)
-            msg = "OK: Worker scan launched (mode=" + scan_mode + ", targets=" + str(scan_targets) + ")\n"
-            send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
+            self._execute_scan_request(params)
 
         # Route 9: Stop Active Worker Scan Only (Daemon Remains Running)
         elif p == "/api/stop_scan":

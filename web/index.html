@@ -59,9 +59,47 @@
     }
     .form-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 8px;
       margin-bottom: 8px;
+    }
+    .label-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+    .label-row label {
+      margin-bottom: 0;
+    }
+    .btn-sync {
+      background: #21262d;
+      color: #58a6ff;
+      border: 1px solid #30363d;
+      border-radius: 5px;
+      padding: 4px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      min-height: 28px;
+    }
+    .btn-sync:active { opacity: 0.85; }
+    .sync-meta {
+      font-size: 11px;
+      color: #8b949e;
+      margin-top: 3px;
+    }
+    .readonly-url {
+      background: #0d1117;
+      color: #7ee787;
+      border: 1px solid #21262d;
+      border-radius: 6px;
+      padding: 7px 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      width: 100%;
     }
     .field {
       display: flex;
@@ -246,11 +284,21 @@
         </select>
       </div>
 
-      <div class="form-grid">
-        <div class="field">
-          <label for="scan-sector">Sector</label>
-          <input id="scan-sector" type="number" value="108" min="1" max="999">
+      <div class="field">
+        <div class="label-row">
+          <label for="datasetSelect">Dataset / Release (Auto-Updated)</label>
+          <button id="sync-releases-btn" class="btn-sync" type="button" onclick="syncReleases()">Sync Releases</button>
         </div>
+        <select id="datasetSelect"></select>
+        <div id="sync-status" class="sync-meta">Synced: Loading...</div>
+      </div>
+
+      <div class="field">
+        <label for="attached-url">Attached Source URL</label>
+        <input id="attached-url" class="readonly-url" type="text" readonly value="">
+      </div>
+
+      <div class="form-grid">
         <div class="field">
           <label for="scan-offset">Offset</label>
           <input id="scan-offset" type="number" value="0" min="0">
@@ -306,14 +354,163 @@
   <script>
     var formSyncedOnce = false;
     var userChangedMode = false;
+    var userChangedDataset = false;
     var serverAlive = true;
+    var catalogOptions = {};
+    var initialServerState = null;
+
+    function getSelectedDatasetEntry() {
+      var modeEl = document.getElementById("scan-mode");
+      var dsEl = document.getElementById("datasetSelect");
+      if (!modeEl || !dsEl) { return null; }
+      var opts = catalogOptions[modeEl.value] || [];
+      for (var i = 0; i < opts.length; i++) {
+        if (String(opts[i].id) === String(dsEl.value)) {
+          return opts[i];
+        }
+      }
+      if (opts.length > 0) {
+        return opts[0];
+      }
+      return null;
+    }
+
+    function updateAttachedUrlBox() {
+      var urlEl = document.getElementById("attached-url");
+      if (!urlEl) { return; }
+      var entry = getSelectedDatasetEntry();
+      if (entry && entry.url) {
+        urlEl.value = entry.url;
+      } else {
+        urlEl.value = "";
+      }
+    }
+
+    function populateDatasetDropdown(preserveSelection, preferredUrl, preferredSector) {
+      var modeEl = document.getElementById("scan-mode");
+      var dsEl = document.getElementById("datasetSelect");
+      if (!modeEl || !dsEl) { return; }
+
+      var opts = catalogOptions[modeEl.value] || [];
+      var prevVal = dsEl.value;
+      dsEl.innerHTML = "";
+
+      for (var i = 0; i < opts.length; i++) {
+        var entry = opts[i];
+        var optEl = document.createElement("option");
+        optEl.value = String(entry.id);
+        optEl.textContent = String(entry.label);
+        dsEl.appendChild(optEl);
+      }
+
+      var targetVal = "";
+      if (preferredUrl) {
+        for (var j = 0; j < opts.length; j++) {
+          if (String(opts[j].url) === String(preferredUrl)) {
+            targetVal = String(opts[j].id);
+            break;
+          }
+        }
+      }
+      if (!targetVal && preferredSector !== undefined && preferredSector !== null) {
+        for (var k = 0; k < opts.length; k++) {
+          if (Number(opts[k].sector) === Number(preferredSector)) {
+            targetVal = String(opts[k].id);
+            break;
+          }
+        }
+      }
+      if (!targetVal && preserveSelection && prevVal) {
+        for (var m = 0; m < opts.length; m++) {
+          if (String(opts[m].id) === String(prevVal)) {
+            targetVal = String(opts[m].id);
+            break;
+          }
+        }
+      }
+      if (!targetVal && opts.length > 0) {
+        targetVal = String(opts[0].id);
+      }
+      if (targetVal) {
+        dsEl.value = targetVal;
+      }
+      updateAttachedUrlBox();
+    }
+
+    function applyInitialServerStateOnce(st) {
+      if (!st || formSyncedOnce || userChangedMode || userChangedDataset) {
+        return;
+      }
+      var modeSel = document.getElementById("scan-mode");
+      if (st.mode && modeSel) {
+        for (var mIdx = 0; mIdx < modeSel.options.length; mIdx++) {
+          if (modeSel.options[mIdx].value === st.mode) {
+            modeSel.value = st.mode;
+            break;
+          }
+        }
+      }
+      if (st.offset !== undefined) { document.getElementById("scan-offset").value = st.offset; }
+      if (st.targets !== undefined) { document.getElementById("scan-targets").value = st.targets; }
+      if (st.custom_url !== undefined) { document.getElementById("custom-url").value = st.custom_url; }
+      if (st.offline !== undefined) { document.getElementById("scan-offline").checked = Boolean(st.offline); }
+      if (catalogOptions[modeSel.value]) {
+        populateDatasetDropdown(false, st.dataset_url || "", st.sector);
+        formSyncedOnce = true;
+      }
+    }
+
+    function loadCatalogOptions(forceRefresh) {
+      var endpoint = forceRefresh ? "/api/catalog_options?refresh=1" : "/api/catalog_options";
+      var btn = document.getElementById("sync-releases-btn");
+      if (btn && forceRefresh) {
+        btn.textContent = "Syncing...";
+      }
+      fetch(endpoint)
+        .then(function(r) { return r.json(); })
+        .then(function(data) {
+          catalogOptions = data || {};
+          var syncEl = document.getElementById("sync-status");
+          if (syncEl) {
+            var tsText = data.updated_at_ist ? data.updated_at_ist : "Ready";
+            syncEl.textContent = "Synced: " + tsText;
+          }
+          if (!forceRefresh && initialServerState && !formSyncedOnce && !userChangedMode && !userChangedDataset) {
+            applyInitialServerStateOnce(initialServerState);
+          } else {
+            populateDatasetDropdown(true, "", null);
+          }
+          if (btn) {
+            btn.textContent = "Sync Releases";
+          }
+        })
+        .catch(function() {
+          if (btn) {
+            btn.textContent = "Sync Releases";
+          }
+        });
+    }
+
+    function syncReleases() {
+      loadCatalogOptions(true);
+    }
 
     (function() {
       var modeEl = document.getElementById("scan-mode");
       if (modeEl) {
         modeEl.addEventListener("change", function() {
           userChangedMode = true;
+          userChangedDataset = false;
           formSyncedOnce = true;
+          populateDatasetDropdown(false, "", null);
+        });
+      }
+      var dsEl = document.getElementById("datasetSelect");
+      if (dsEl) {
+        dsEl.addEventListener("change", function() {
+          userChangedDataset = true;
+          formSyncedOnce = true;
+          updateAttachedUrlBox();
         });
       }
     })();
@@ -326,25 +523,36 @@
 
     function launchScan() {
       userChangedMode = true;
+      userChangedDataset = true;
       formSyncedOnce = true;
       var mode = document.getElementById("scan-mode").value;
-      var sector = document.getElementById("scan-sector").value || "108";
+      var entry = getSelectedDatasetEntry();
+      var sector = entry ? entry.sector : 108;
+      var datasetUrl = entry ? (entry.url || "") : "";
+      var datasetSource = entry ? (entry.source || "") : "";
+      var datasetLabel = entry ? (entry.label || "") : "";
       var offset = document.getElementById("scan-offset").value || "0";
       var targets = document.getElementById("scan-targets").value || "15";
       var customUrl = document.getElementById("custom-url").value.trim();
-      var offline = document.getElementById("scan-offline").checked ? "1" : "0";
+      var offline = document.getElementById("scan-offline").checked;
 
-      var url = "/api/scan?mode=" + encodeURIComponent(mode)
-        + "&sector=" + encodeURIComponent(sector)
-        + "&offset=" + encodeURIComponent(offset)
-        + "&targets=" + encodeURIComponent(targets)
-        + "&offline=" + offline;
+      var payload = {
+        mode: mode,
+        sector: sector,
+        dataset_url: datasetUrl,
+        dataset_source: datasetSource,
+        dataset_label: datasetLabel,
+        offset: parseInt(offset, 10) || 0,
+        targets: parseInt(targets, 10) || 15,
+        custom_url: customUrl,
+        offline: offline
+      };
 
-      if (customUrl.length > 0) {
-        url += "&custom_url=" + encodeURIComponent(customUrl);
-      }
-
-      fetch(url)
+      fetch("/api/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      })
         .then(function(r) { return r.text(); })
         .then(function(msg) {
           var logBox = document.getElementById("worker-log");
@@ -395,7 +603,7 @@
 
     function refreshState() {
       if (!serverAlive) { return; }
-      fetch("/api/state")
+      fetch("/api/status")
         .then(function(r) { return r.json(); })
         .then(function(st) {
           var badge = document.getElementById("status-badge");
@@ -417,22 +625,9 @@
           var activeStr = st.active_url ? st.active_url : "Ready";
           urlBar.textContent = "Active Dynamic MAST URL: " + activeStr;
 
-          if (!formSyncedOnce) {
-            var modeSel = document.getElementById("scan-mode");
-            if (st.mode && !userChangedMode && modeSel) {
-              for (var mIdx = 0; mIdx < modeSel.options.length; mIdx++) {
-                if (modeSel.options[mIdx].value === st.mode) {
-                  modeSel.value = st.mode;
-                  break;
-                }
-              }
-            }
-            if (st.sector !== undefined) { document.getElementById("scan-sector").value = st.sector; }
-            if (st.offset !== undefined) { document.getElementById("scan-offset").value = st.offset; }
-            if (st.targets !== undefined) { document.getElementById("scan-targets").value = st.targets; }
-            if (st.custom_url !== undefined) { document.getElementById("custom-url").value = st.custom_url; }
-            if (st.offline !== undefined) { document.getElementById("scan-offline").checked = Boolean(st.offline); }
-            formSyncedOnce = true;
+          if (!formSyncedOnce && !userChangedMode && !userChangedDataset) {
+            initialServerState = st;
+            applyInitialServerStateOnce(st);
           }
         })
         .catch(function() {});
@@ -572,6 +767,7 @@
       refreshCandidates();
     }
 
+    loadCatalogOptions(false);
     refreshAll();
     setInterval(refreshAll, 4000);
 

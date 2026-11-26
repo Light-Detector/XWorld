@@ -8,6 +8,8 @@
 import os
 import sys
 import io
+import re
+import csv
 import json
 import math
 import datetime
@@ -875,18 +877,22 @@ def fetch_toi_target_catalog(limit=20, offline=False):
 #   offline : Return deterministic fallback item when True (boolean)
 #   items   : List of dictionaries containing tic_id and MAST URL (list)
 # ---------------------------------------------------------------------
-def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
+def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False, dataset_url=""):
     # Step 1: Compute byte-range bounds to cover requested lines
     safe_sector = int(sector)
     safe_offset = max(0, int(offset))
     safe_count = max(1, int(count))
 
-    sector_padded = str(safe_sector)
-    manifest_url = (
-        "https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_"
-        + sector_padded
-        + "_lc.sh"
-    )
+    clean_ds = str(dataset_url).strip()
+    if clean_ds.startswith("https://") or clean_ds.startswith("http://"):
+        manifest_url = clean_ds
+    else:
+        sector_padded = str(safe_sector)
+        manifest_url = (
+            "https://archive.stsci.edu/missions/tess/download_scripts/sector/tesscurl_sector_"
+            + sector_padded
+            + "_lc.sh"
+        )
 
     if safe_offset < 250:
         start_byte = 0
@@ -1051,8 +1057,14 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
 #   offline : Use synthetic offline fallback only when True
 #   items   : List of target dictionaries
 # ---------------------------------------------------------------------
-def fetch_sector_manifest_urls(sector, offset=0, count=15, offline=False):
-    return fetch_sector_manifest_slice(sector=sector, offset=offset, count=count, offline=offline)
+def fetch_sector_manifest_urls(sector, offset=0, count=15, offline=False, dataset_url=""):
+    return fetch_sector_manifest_slice(
+        sector=sector,
+        offset=offset,
+        count=count,
+        offline=offline,
+        dataset_url=dataset_url
+    )
 
 
 # ---------------------------------------------------------------------
@@ -1064,22 +1076,36 @@ def fetch_sector_manifest_urls(sector, offset=0, count=15, offline=False):
 #   tic_id   : Target TIC identifier string (string)
 #   fits_url : Direct HTTPS download link for light curve FITS or empty string
 # ---------------------------------------------------------------------
-def resolve_tic_fits_url(tic_id):
+def resolve_tic_fits_url(tic_id, preferred_sector=0):
     # Step 1: Extract numeric TIC identifier
     clean_id = str(tic_id).strip().replace("TIC", "").replace("_", "")
     if not clean_id.isdigit():
         return ""
 
-    # Step 2: Query MAST observations with bounded timeout
+    try:
+        pref_sec = int(preferred_sector)
+    except Exception:
+        pref_sec = 0
+
+    # Step 2: Query MAST observations preferring selected sector if provided
     fits_url = ""
     try:
         from astroquery.mast import Observations
         Observations.TIMEOUT = 10
-        obs = Observations.query_criteria(
-            obs_collection="TESS",
-            target_name=clean_id,
-            dataproduct_type="timeseries"
-        )
+        obs = None
+        if pref_sec > 0:
+            obs = Observations.query_criteria(
+                obs_collection="TESS",
+                target_name=clean_id,
+                dataproduct_type="timeseries",
+                sequence_number=pref_sec
+            )
+        if obs is None or len(obs) == 0:
+            obs = Observations.query_criteria(
+                obs_collection="TESS",
+                target_name=clean_id,
+                dataproduct_type="timeseries"
+            )
         if len(obs) > 0:
             products = Observations.get_product_list(obs[:3])
             for row in products:
@@ -1096,6 +1122,150 @@ def resolve_tic_fits_url(tic_id):
         print("MAST URL resolve skipped (offline or timeout):", err)
 
     return fits_url
+
+
+def _parse_exofop_toi_csv_rows(csv_text, limit=20):
+    targets = []
+    if not csv_text or len(csv_text.strip()) == 0:
+        return targets
+
+    clean_lines = []
+    for raw_line in csv_text.splitlines():
+        if raw_line.startswith("#"):
+            continue
+        clean_lines.append(raw_line)
+    if len(clean_lines) < 2:
+        return targets
+
+    reader = csv.DictReader(clean_lines)
+    for row in reader:
+        if not isinstance(row, dict):
+            continue
+        tid_raw = str(row.get("TIC ID", row.get("tid", ""))).strip()
+        if not tid_raw.isdigit():
+            continue
+        period_val = safe_float_cell(row.get("Period (days)", row.get("pl_orbper")), -1.0)
+        mid_val = safe_float_cell(row.get("Epoch (BJD)", row.get("pl_tranmid")), -1.0)
+        durh_val = safe_float_cell(row.get("Duration (hours)", row.get("pl_trandurh")), -1.0)
+        if period_val <= config.TOLERANCE_ZERO or durh_val <= config.TOLERANCE_ZERO or mid_val < 0.0:
+            continue
+        if mid_val > 2450000.0:
+            epoch_btjd = (mid_val - 2457000.0)
+        else:
+            epoch_btjd = mid_val
+
+        dep_ppm = safe_float_cell(row.get("Depth (ppm)", row.get("pl_trandep")), 1000.0)
+        ra_deg = safe_float_cell(row.get("RA", row.get("ra")), 0.0)
+        dec_deg = safe_float_cell(row.get("Dec", row.get("dec")), 0.0)
+        teff_k = safe_float_cell(row.get("Stellar Eff Temp (K)", row.get("st_teff")), 0.0)
+        rstar_sun = safe_float_cell(row.get("Stellar Radius (R_Sun)", row.get("st_rad")), 0.0)
+        disp_str = str(row.get("TFOPWG Disposition", row.get("tfopwg_disp", "PC"))).strip()
+        if len(disp_str) == 0:
+            disp_str = "PC"
+        toi_val = str(row.get("TOI", row.get("toi", ""))).strip()
+        if len(toi_val) == 0:
+            continue
+
+        targets.append(
+            {
+                "tic_id": "TIC_" + tid_raw,
+                "tid": int(tid_raw),
+                "toi": toi_val,
+                "period": period_val,
+                "epoch": epoch_btjd,
+                "duration": (durh_val / 24.0),
+                "depth": (dep_ppm / 1000000.0),
+                "ra": ra_deg,
+                "dec": dec_deg,
+                "teff": teff_k,
+                "rstar": rstar_sun,
+                "disposition": disp_str,
+                "source": "exofop_csv"
+            }
+        )
+        if len(targets) >= int(limit):
+            break
+
+    return targets
+
+
+# ---------------------------------------------------------------------
+# NAME: Dataset-Aware Sibling TOI Catalog Resolver
+# FORMULA: sector_url -> slice TICs -> match TOIs, or ExoFOP CSV -> NASA TAP
+# WHAT IT DOES: Fetches TOI host targets using the selected sibling dataset URL
+# HOW IT HELPS: Binds sibling mode to live ExoFOP CSV or selected SPOC sector
+# QUANTITIES:
+#   limit       : Maximum number of TOI host targets to return (integer)
+#   sector      : Selected SPOC sector integer or 0 for global TOI list
+#   dataset_url : Attached ExoFOP CSV URL or SPOC sector .sh URL (string)
+#   offline     : Use vetted offline fallback catalog when True (boolean)
+#   targets     : List of TOI target dictionaries (list)
+# ---------------------------------------------------------------------
+def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=False):
+    safe_limit = max(1, int(limit))
+    if offline:
+        return fetch_toi_target_catalog(limit=safe_limit, offline=True)
+
+    clean_ds = str(dataset_url).strip()
+
+    # Step 1: Resolve TOI hosts present in an attached SPOC sector manifest
+    if clean_ds.endswith("_lc.sh") and int(sector) > 0:
+        sec_items = fetch_sector_manifest_slice(
+            sector=int(sector),
+            offset=0,
+            count=80,
+            offline=False,
+            dataset_url=clean_ds
+        )
+        url_by_tid = {}
+        tid_strs = []
+        for it in sec_items:
+            t_num = _extract_tic_number(it.get("tic_id", ""))
+            if t_num > 0 and t_num not in url_by_tid:
+                url_by_tid[t_num] = str(it.get("url", ""))
+                tid_strs.append(str(t_num))
+
+        if len(tid_strs) > 0:
+            select_cols = "tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
+            where_in = "tid in (" + ",".join(tid_strs[:60]) + ")"
+            tab = query_exoplanet_archive("toi", select_cols, where_in)
+            matched = []
+            if tab is not None and len(tab) > 0:
+                for row in tab:
+                    parsed = parse_toi_archive_row(row)
+                    if parsed is not None:
+                        tid_int = int(parsed.get("tid", 0))
+                        if tid_int in url_by_tid:
+                            parsed["fits_url"] = url_by_tid[tid_int]
+                        matched.append(parsed)
+                        if len(matched) >= safe_limit:
+                            break
+            if len(matched) > 0:
+                return matched
+
+    # Step 2: Query attached ExoFOP-TESS live TOI CSV URL when selected
+    if "exofop.ipac.caltech.edu" in clean_ds and "download_toi.php" in clean_ds:
+        cmd = [
+            "curl",
+            "-s",
+            "-L",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+            clean_ds
+        ]
+        try:
+            proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
+            if proc.returncode == 0 and proc.stdout:
+                exofop_targets = _parse_exofop_toi_csv_rows(proc.stdout, limit=safe_limit)
+                if len(exofop_targets) > 0:
+                    return exofop_targets
+        except Exception:
+            pass
+
+    # Step 3: Fall back to NASA Exoplanet Archive TOI query
+    return fetch_toi_target_catalog(limit=safe_limit, offline=False)
 
 
 # ---------------------------------------------------------------------
@@ -1704,7 +1874,16 @@ def _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first_pa
     return rows
 
 
-def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count):
+def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count, provenance_list=None):
+    prov_values = []
+    if provenance_list:
+        for p_item in provenance_list:
+            clean_p = str(p_item).strip().upper()
+            if len(clean_p) > 0 and clean_p not in prov_values:
+                prov_values.append(clean_p)
+    if len(prov_values) == 0:
+        prov_values = ["QLP", "TGLC"]
+
     req_obj = {
         "service": "Mast.Caom.Filtered",
         "format": "json",
@@ -1714,7 +1893,7 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count):
             "columns": "obs_id,target_name,provenance_name,sequence_number,dataURL,dataproduct_type",
             "filters": [
                 {"paramName": "obs_collection", "values": ["HLSP"]},
-                {"paramName": "provenance_name", "values": ["QLP", "TGLC"]},
+                {"paramName": "provenance_name", "values": prov_values},
                 {"paramName": "sequence_number", "values": [int(safe_sector)]},
                 {"paramName": "dataproduct_type", "values": ["timeseries"]}
             ]
@@ -1846,7 +2025,27 @@ def _query_hlsp_sector_urls(sec_num, off_num, cnt_num):
 #   offline : Return synthetic offline benchmark targets ONLY when True (boolean)
 #   items   : List of target dictionaries containing url and hlsp_source
 # ---------------------------------------------------------------------
-def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
+def _slice_single_hlsp_script(script_url, source_tag, safe_sector, safe_offset, safe_count):
+    if safe_offset < 150:
+        start_byte = 0
+        span_bytes = 65536
+        slice_start = safe_offset
+        skip_first = False
+    else:
+        start_byte = max(0, (safe_offset * 280) - 512)
+        span_bytes = max(32768, (safe_count * 700))
+        slice_start = 0
+        skip_first = True
+
+    end_byte = (start_byte + span_bytes)
+    raw_slice = slice_manifest_range(script_url, start_byte, end_byte)
+    parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first)
+    if slice_start > 0:
+        parsed_rows = parsed_rows[slice_start:]
+    return parsed_rows[:safe_count]
+
+
+def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False, dataset_url=""):
     # Step 1: Normalize bounds and return offline synthetic targets only if offline=True
     safe_sector = int(sector)
     safe_offset = max(0, int(offset))
@@ -1886,7 +2085,50 @@ def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
         ]
         return fallback_items[:safe_count]
 
-    # Step 2: Query requested sector first; auto-fallback to Sector 55 if unreleased
+    # Step 2: Use attached dataset_url directly when provided (.sh script or mast_caom://)
+    clean_ds = str(dataset_url).strip()
+    if len(clean_ds) > 0:
+        low_ds = clean_ds.lower()
+        if low_ds.startswith("mast_caom://"):
+            caom_parts = clean_ds[len("mast_caom://"):].strip("/").split("/")
+            prov_tag = "QLP"
+            caom_sec = safe_sector
+            for cp in caom_parts:
+                up_cp = cp.strip().upper()
+                if up_cp in ("QLP", "TGLC"):
+                    prov_tag = up_cp
+                elif cp.strip().isdigit():
+                    caom_sec = int(cp.strip())
+            caom_rows = _query_hlsp_caom_api(
+                caom_sec,
+                safe_offset,
+                safe_count,
+                provenance_list=[prov_tag]
+            )
+            if safe_offset > 0 and len(caom_rows) > safe_offset:
+                return caom_rows[safe_offset:(safe_offset + safe_count)]
+            return caom_rows[:safe_count]
+
+        if low_ds.endswith(".sh") and (low_ds.startswith("https://") or low_ds.startswith("http://")):
+            if "tglc" in low_ds:
+                src_tag = "TGLC"
+            else:
+                src_tag = "QLP"
+            items = _slice_single_hlsp_script(clean_ds, src_tag, safe_sector, safe_offset, safe_count)
+            if len(items) == 0:
+                caom_rows = _query_hlsp_caom_api(
+                    safe_sector,
+                    safe_offset,
+                    safe_count,
+                    provenance_list=[src_tag]
+                )
+                if safe_offset > 0 and len(caom_rows) > safe_offset:
+                    items = caom_rows[safe_offset:(safe_offset + safe_count)]
+                else:
+                    items = caom_rows[:safe_count]
+            return items
+
+    # Step 3: Legacy sector lookup when no explicit dataset_url is passed
     items = _query_hlsp_sector_urls(safe_sector, safe_offset, safe_count)
     if len(items) == 0 and safe_sector != 55:
         print(
@@ -2162,11 +2404,11 @@ def _extract_attr_href(raw_chunk):
 #   count  : Maximum number of OGLE alert dicts to return (integer)
 #   alerts : List of alert metadata dicts containing phot_url and PSPL priors
 # ---------------------------------------------------------------------
-def fetch_ogle_ews_alerts(year=None, count=3):
+def fetch_ogle_ews_alerts(year=None, count=3, dataset_url=""):
     global LAST_OGLE_ERROR
     LAST_OGLE_ERROR = ""
 
-    # Step 1: Build candidate EWS URLs (live ews.html FIRST, then year archive)
+    # Step 1: Build candidate EWS URLs using attached dataset_url when provided
     try:
         lim = max(1, int(count))
     except Exception:
@@ -2179,10 +2421,17 @@ def fetch_ogle_ews_alerts(year=None, count=3):
     else:
         year_str = now_year
 
-    candidate_urls = [
-        "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
-        "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html"
-    ]
+    clean_ds = str(dataset_url).strip()
+    if clean_ds.startswith("https://") or clean_ds.startswith("http://"):
+        yr_match = re.search(r"/(\d{4})/ews\.html", clean_ds)
+        if yr_match:
+            year_str = yr_match.group(1)
+        candidate_urls = [clean_ds]
+    else:
+        candidate_urls = [
+            "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+            "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html"
+        ]
 
     raw_html = ""
     used_ews_url = candidate_urls[0]
