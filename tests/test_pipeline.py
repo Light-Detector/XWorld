@@ -224,3 +224,25 @@ def test_dual_mode_exo_worker_offline(tmp_path, mode, expected_verdict):
             err_med = float(np.median(hdul[1].data["FLUX_ERR_NORM"]))
             assert 0.0 < err_med < 0.05
 
+
+def test_microlensing_peak_sigma_and_fallback_limits(tmp_path):
+    """Verify full-curve peak sigma exceeds negative wing bias and OGLE fallback is single-event."""
+    from unittest.mock import patch
+    from xworlds import data_fetch, export_tools, microlensing_math
+    from server import exo_worker
+
+    rt, rf, re, rq, _ = simulate_light_curve("planet", seed=42, cadence_minutes=30.0)
+    ok = rq == 0
+    fit_res = microlensing_math.fit_pspl_emcee(rt[ok], rf[ok], re[ok], seed=42)
+    cls_res = microlensing_math.classify_microlensing_event(
+        fit_res["t_sorted"], fit_res["flux_norm"], fit_res["err_norm"], fit_res, fit_res["pspl_model"]
+    )
+    assert cls_res["decision"] == "microlensing_anomaly"
+    assert cls_res["max_sigma"] > 150.0
+
+    out_paths = exo_worker.build_output_paths(str(tmp_path))
+    with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=[]):
+        cnt = exo_worker.scan_ogle_microlensing_targets(10, "", True, out_paths)
+    assert cnt == 1
+    assert export_tools.count_unique_candidates(out_paths["candidates_csv"]) == 1
+

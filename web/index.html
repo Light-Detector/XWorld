@@ -288,6 +288,7 @@
         <a class="btn btn-ecsv" href="/api/export_ecsv">Download ECSV</a>
         <a class="btn btn-zip" href="/api/export_zip">Download ZIP</a>
         <a class="btn" href="/api/export_html">Offline HTML</a>
+        <a class="btn btn-muted" href="/api/export_log">Download Log</a>
         <button class="btn btn-stop" type="button" onclick="stopServer()">Stop Server</button>
       </div>
 
@@ -304,7 +305,18 @@
 
   <script>
     var formSyncedOnce = false;
+    var userChangedMode = false;
     var serverAlive = true;
+
+    (function() {
+      var modeEl = document.getElementById("scan-mode");
+      if (modeEl) {
+        modeEl.addEventListener("change", function() {
+          userChangedMode = true;
+          formSyncedOnce = true;
+        });
+      }
+    })();
 
     function escapeHtml(text) {
       var div = document.createElement("div");
@@ -313,6 +325,8 @@
     }
 
     function launchScan() {
+      userChangedMode = true;
+      formSyncedOnce = true;
       var mode = document.getElementById("scan-mode").value;
       var sector = document.getElementById("scan-sector").value || "108";
       var offset = document.getElementById("scan-offset").value || "0";
@@ -404,7 +418,15 @@
           urlBar.textContent = "Active Dynamic MAST URL: " + activeStr;
 
           if (!formSyncedOnce) {
-            if (st.mode) { document.getElementById("scan-mode").value = st.mode; }
+            var modeSel = document.getElementById("scan-mode");
+            if (st.mode && !userChangedMode && modeSel) {
+              for (var mIdx = 0; mIdx < modeSel.options.length; mIdx++) {
+                if (modeSel.options[mIdx].value === st.mode) {
+                  modeSel.value = st.mode;
+                  break;
+                }
+              }
+            }
             if (st.sector !== undefined) { document.getElementById("scan-sector").value = st.sector; }
             if (st.offset !== undefined) { document.getElementById("scan-offset").value = st.offset; }
             if (st.targets !== undefined) { document.getElementById("scan-targets").value = st.targets; }

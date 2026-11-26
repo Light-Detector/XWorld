@@ -368,8 +368,12 @@ def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_mo
     max_mag = float(pspl_params.get("max_mag", float(np.max(f_n))))
 
     resid_sigma = (f_n - m_arr) / e_n
+    if len(resid_sigma) > 0:
+        max_sig_full = float(np.max(np.abs(resid_sigma)))
+    else:
+        max_sig_full = 0.0
     all_sig_mask = (np.abs(resid_sigma) >= 2.5)
-    run_pts, delta_chi2, max_sig = _contiguous_sigma_runs(
+    run_pts, delta_chi2, run_max_sig = _contiguous_sigma_runs(
         all_sig_mask, resid_sigma, e_n, f_n, m_arr
     )
 
@@ -383,7 +387,7 @@ def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_mo
     # Step 3: Assign exact scientific microlensing verdict cleanly
     is_wing_anom = (wing_run_pts >= 3) and (wing_max_sig >= 3.5) and (wing_delta_chi2 >= 36.0)
     is_ffp = (tE_val < 3.0) and (delta_chi2_flat >= 36.0) and (max_mag >= 1.05)
-    is_core_anom = (run_pts >= 4) and (max_sig >= 4.0) and (delta_chi2 >= 50.0)
+    is_core_anom = (run_pts >= 4) and (run_max_sig >= 4.0) and (delta_chi2 >= 50.0)
 
     if is_wing_anom:
         decision = "microlensing_wing_anomaly"
@@ -408,7 +412,7 @@ def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_mo
         "wing_run_points": int(wing_run_pts),
         "delta_chi2": round(float(delta_chi2), 2),
         "wing_delta_chi2": round(float(wing_delta_chi2), 2),
-        "max_sigma": round(float(max_sig), 2),
+        "max_sigma": round(float(max_sig_full), 2),
         "wing_max_sigma": round(float(wing_max_sig), 2),
         "is_ffp": bool(is_ffp),
         "is_wing_anomaly": bool(is_wing_anom),

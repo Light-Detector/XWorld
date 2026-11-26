@@ -10,6 +10,7 @@ import sys
 import io
 import json
 import math
+import datetime
 import subprocess
 import urllib.parse
 import astropy.io.fits as fits
@@ -19,6 +20,29 @@ try:
     from xworlds import config
 except ImportError:
     import config
+
+LAST_OGLE_ERROR = ""
+
+
+def get_last_ogle_error():
+    return str(LAST_OGLE_ERROR)
+
+
+def _extract_http_status_from_headers(hdr_bytes):
+    if not hdr_bytes:
+        return 0
+    if isinstance(hdr_bytes, bytes):
+        txt = hdr_bytes.decode("latin1", errors="replace")
+    else:
+        txt = str(hdr_bytes)
+    last_code = 0
+    for line in txt.splitlines():
+        clean = line.strip()
+        if clean.upper().startswith("HTTP/"):
+            parts = clean.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                last_code = int(parts[1])
+    return last_code
 
 
 # ---------------------------------------------------------------------
@@ -132,18 +156,19 @@ def check_nasa_tap_novelty(tic_id):
 
 
 # ---------------------------------------------------------------------
-# NAME: In-Memory FITS Acquisition
-# FORMULA: buf_size = len(raw_bytes)
-# WHAT IT DOES: Streams a remote or local FITS file into io.BytesIO RAM buffer
-# HOW IT HELPS: Prevents disk wear and maintains bounded PRoot memory footprint
+# NAME: In-Memory FITS Acquisition With HTTP Status
+# FORMULA: stream, err_info = curl(url) -> check SIMPLE header
+# WHAT IT DOES: Streams a remote or local FITS file and captures HTTP error codes
+# HOW IT HELPS: Logs exact 404/timeout failures cleanly instead of synthesizing data
 # QUANTITIES:
 #   url_or_path : Local file path or HTTPS download link (string)
-#   raw_bytes   : Binary payload of downloaded FITS file (bytes)
-#   buf_size    : Payload byte length (integer)
 #   stream      : In-memory BytesIO stream or None on failure
+#   err_info    : Empty string on success or HTTP/curl diagnostic text
 # ---------------------------------------------------------------------
-def fetch_fits_to_ram(url_or_path):
+def fetch_fits_to_ram_with_status(url_or_path):
     # Step 1: Read bytes from local path or HTTPS endpoint via curl -L
+    raw_bytes = b""
+    err_info = ""
     if os.path.exists(url_or_path):
         f = open(url_or_path, "rb")
         raw_bytes = f.read()
@@ -153,6 +178,8 @@ def fetch_fits_to_ram(url_or_path):
             "curl",
             "-s",
             "-L",
+            "-D",
+            "/dev/stderr",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -160,21 +187,44 @@ def fetch_fits_to_ram(url_or_path):
             url_or_path
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            http_code = _extract_http_status_from_headers(proc.stderr)
             raw_bytes = proc.stdout
+            if proc.returncode != 0:
+                err_info = "curl exit " + str(proc.returncode)
+                if http_code > 0:
+                    err_info = err_info + " (HTTP " + str(http_code) + ")"
+            elif http_code >= 400:
+                err_info = "HTTP " + str(http_code)
         except Exception as err:
-            print("Failed to download FITS via curl:", err)
+            err_info = "curl exception: " + str(err)
             raw_bytes = b""
     else:
-        raw_bytes = b""
+        err_info = "invalid URL scheme"
 
     # Step 2: Verify standard FITS header magic before wrapping in BytesIO
     buf_size = len(raw_bytes)
     if buf_size > 0 and raw_bytes.startswith(b"SIMPLE"):
-        stream = io.BytesIO(raw_bytes)
-    else:
-        stream = None
+        return io.BytesIO(raw_bytes), ""
 
+    if len(err_info) == 0:
+        err_info = "invalid FITS payload (" + str(buf_size) + " bytes)"
+    return None, err_info
+
+
+# ---------------------------------------------------------------------
+# NAME: In-Memory FITS Acquisition
+# FORMULA: buf_size = len(raw_bytes)
+# WHAT IT DOES: Streams a remote or local FITS file into io.BytesIO RAM buffer
+# HOW IT HELPS: Prevents disk wear and maintains bounded PRoot memory footprint
+# QUANTITIES:
+#   url_or_path : Local file path or HTTPS download link (string)
+#   stream      : In-memory BytesIO stream or None on failure
+# ---------------------------------------------------------------------
+def fetch_fits_to_ram(url_or_path):
+    stream, err_info = fetch_fits_to_ram_with_status(url_or_path)
+    if stream is None and len(err_info) > 0:
+        print("Failed to download FITS via curl:", err_info, url_or_path)
     return stream
 
 
@@ -692,8 +742,80 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
         end_idx = (slice_start_index + safe_count)
         items = parsed_rows[slice_start_index:end_idx]
 
-    # Step 3: Return safe fallback item when offline or unreachable
-    if len(items) == 0:
+    # Step 3: Fall back to MAST CAOM API if live .sh sector manifest fails or is empty
+    if (not offline) and len(items) == 0:
+        req_obj = {
+            "service": "Mast.Caom.Filtered",
+            "format": "json",
+            "pagesize": max(5, (safe_offset + safe_count) * 2),
+            "page": 1,
+            "params": {
+                "columns": "obs_id,target_name,sequence_number,dataURL,dataproduct_type",
+                "filters": [
+                    {"paramName": "obs_collection", "values": ["TESS"]},
+                    {"paramName": "dataproduct_type", "values": ["timeseries"]},
+                    {"paramName": "sequence_number", "values": [safe_sector]}
+                ]
+            }
+        }
+        post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
+        cmd_caom = [
+            "curl",
+            "-s",
+            "-L",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "12",
+            "-X",
+            "POST",
+            "-d",
+            post_body,
+            "https://mast.stsci.edu/api/v0/invoke"
+        ]
+        try:
+            proc_caom = subprocess.run(cmd_caom, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if proc_caom.returncode == 0 and proc_caom.stdout and len(proc_caom.stdout.strip()) > 0:
+                payload = json.loads(proc_caom.stdout)
+                caom_rows = payload.get("data", [])
+                caom_parsed = []
+                seen_tics = set()
+                for crow in caom_rows:
+                    if not isinstance(crow, dict):
+                        continue
+                    data_uri = str(crow.get("dataURL", "")).strip()
+                    low_uri = data_uri.lower()
+                    if (not low_uri.endswith("_lc.fits")) or low_uri.endswith("fast-lc.fits"):
+                        continue
+                    t_num = _extract_tic_number(crow.get("target_name", ""))
+                    if t_num <= 0:
+                        continue
+                    tic_id = "TIC_" + str(t_num)
+                    if tic_id in seen_tics:
+                        continue
+                    seen_tics.add(tic_id)
+                    fname = data_uri.split("/")[-1]
+                    dl_url = "https://mast.stsci.edu/api/v0.1/Download/file?uri=" + urllib.parse.quote(data_uri)
+                    caom_parsed.append(
+                        {
+                            "tic_id": tic_id,
+                            "filename": fname,
+                            "url": dl_url,
+                            "sector": safe_sector,
+                            "source": "mast_caom_api"
+                        }
+                    )
+                if len(caom_parsed) > safe_offset:
+                    items = caom_parsed[safe_offset:(safe_offset + safe_count)]
+                else:
+                    items = caom_parsed[:safe_count]
+                if len(items) > 0:
+                    print("Sector", safe_sector, "target list acquired via MAST CAOM API:", len(items))
+        except Exception as err_caom:
+            print("MAST CAOM Sector fallback failed:", err_caom)
+
+    # Step 4: Return synthetic fallback ONLY when offline=True (never fake live data)
+    if offline and len(items) == 0:
         sec_str = str(safe_sector).zfill(4)
         fallback_items = [
             {
@@ -709,6 +831,22 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
         items = fallback_items[:safe_count]
 
     return items
+
+
+# ---------------------------------------------------------------------
+# NAME: TESS Sector URL List Alias
+# FORMULA: items = fetch_sector_manifest_slice(sector, offset, count, offline)
+# WHAT IT DOES: Exposes fetch_sector_manifest_urls alias for sector discovery
+# HOW IT HELPS: Supports callers expecting fetch_sector_manifest_urls directly
+# QUANTITIES:
+#   sector  : TESS observation sector integer
+#   offset  : Zero-based offset inside manifest
+#   count   : Maximum items to return
+#   offline : Use synthetic offline fallback only when True
+#   items   : List of target dictionaries
+# ---------------------------------------------------------------------
+def fetch_sector_manifest_urls(sector, offset=0, count=15, offline=False):
+    return fetch_sector_manifest_slice(sector=sector, offset=offset, count=count, offline=offline)
 
 
 # ---------------------------------------------------------------------
@@ -1360,25 +1498,88 @@ def _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first_pa
     return rows
 
 
-# ---------------------------------------------------------------------
-# NAME: Faint Star HLSP Manifest Slicer (QLP / TGLC)
-# FORMULA: slice = manifest_range(qlp_url, offset) + manifest_range(tglc_url, offset)
-# WHAT IT DOES: Fetches bounded QLP and TGLC light curve URLs for one TESS sector
-# HOW IT HELPS: Searches faint magnitude stars (Tmag 13-16) without full downloads
-# QUANTITIES:
-#   sector  : TESS Sector number (integer)
-#   offset  : Zero-based target index offset inside manifest (integer)
-#   count   : Maximum number of faint star URLs to return (integer)
-#   offline : Use synthetic offline HLSP fallback when True (boolean)
-#   items   : List of target dictionaries containing url and hlsp_source
-# ---------------------------------------------------------------------
-def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
-    # Step 1: Normalize bounds and construct STScI QLP and TGLC manifest URLs
-    safe_sector = int(sector)
-    safe_offset = max(0, int(offset))
-    safe_count = max(1, int(count))
-    sec4 = str(safe_sector).zfill(4)
+def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count):
+    req_obj = {
+        "service": "Mast.Caom.Filtered",
+        "format": "json",
+        "pagesize": max(6, min(50, (safe_offset + safe_count) * 2)),
+        "page": 1,
+        "params": {
+            "columns": "obs_id,target_name,provenance_name,sequence_number,dataURL,dataproduct_type",
+            "filters": [
+                {"paramName": "obs_collection", "values": ["HLSP"]},
+                {"paramName": "provenance_name", "values": ["QLP", "TGLC"]},
+                {"paramName": "sequence_number", "values": [int(safe_sector)]},
+                {"paramName": "dataproduct_type", "values": ["timeseries"]}
+            ]
+        }
+    }
+    post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "--connect-timeout",
+        "6",
+        "--max-time",
+        "6",
+        "-X",
+        "POST",
+        "-d",
+        post_body,
+        "https://mast.stsci.edu/api/v0/invoke"
+    ]
+    rows_out = []
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+            payload = json.loads(proc.stdout)
+            raw_data = payload.get("data", [])
+            if isinstance(raw_data, list):
+                for row in raw_data:
+                    if not isinstance(row, dict):
+                        continue
+                    data_uri = str(row.get("dataURL", "")).strip()
+                    low_uri = data_uri.lower()
+                    if (".fits" not in low_uri) or ("_lc" not in low_uri and "_llc" not in low_uri):
+                        continue
+                    prov = str(row.get("provenance_name", "")).strip().upper()
+                    if "TGLC" in prov or "tglc" in low_uri:
+                        hlsp_src = "TGLC"
+                    else:
+                        hlsp_src = "QLP"
+                    t_num = _extract_tic_number(row.get("target_name", ""))
+                    if t_num > 0:
+                        tic_id = "TIC_" + str(t_num)
+                    else:
+                        tic_id = "TIC_UNKNOWN"
+                    if data_uri.startswith("http"):
+                        dl_url = data_uri
+                    else:
+                        dl_url = "https://mast.stsci.edu/api/v0.1/Download/file?uri=" + urllib.parse.quote(data_uri)
+                    rows_out.append(
+                        {
+                            "tic_id": tic_id,
+                            "filename": data_uri.split("/")[-1],
+                            "url": dl_url,
+                            "sector": safe_sector,
+                            "hlsp_source": hlsp_src,
+                            "source": "hlsp_caom_api"
+                        }
+                    )
+    except Exception:
+        return []
+    return rows_out
 
+
+def _query_hlsp_sector_urls(sec_num, off_num, cnt_num):
+    caom_rows = _query_hlsp_caom_api(sec_num, off_num, cnt_num)
+    if len(caom_rows) > 0:
+        if off_num > 0 and len(caom_rows) > off_num:
+            return caom_rows[off_num:(off_num + cnt_num)]
+        return caom_rows[:cnt_num]
+
+    sec4 = str(sec_num).zfill(4)
     qlp_url = (
         "https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s"
         + sec4
@@ -1390,45 +1591,63 @@ def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
         + "_tess_v1_llc.sh"
     )
 
-    items = []
-    if not offline:
-        if safe_offset < 150:
-            start_byte = 0
-            span_bytes = 65536
-            slice_start = safe_offset
-            skip_first = False
-        else:
-            start_byte = max(0, (safe_offset * 280) - 512)
-            span_bytes = max(32768, (safe_count * 700))
-            slice_start = 0
-            skip_first = True
+    if off_num < 150:
+        start_byte = 0
+        span_bytes = 65536
+        slice_start = off_num
+        skip_first = False
+    else:
+        start_byte = max(0, (off_num * 280) - 512)
+        span_bytes = max(32768, (cnt_num * 700))
+        slice_start = 0
+        skip_first = True
 
-        end_byte = start_byte + span_bytes
-        qlp_slice = slice_manifest_range(qlp_url, start_byte, end_byte)
-        tglc_slice = slice_manifest_range(tglc_url, start_byte, end_byte)
+    end_byte = start_byte + span_bytes
+    qlp_slice = slice_manifest_range(qlp_url, start_byte, end_byte)
+    tglc_slice = slice_manifest_range(tglc_url, start_byte, end_byte)
 
-        qlp_rows = _parse_hlsp_manifest_slice(qlp_slice, "QLP", safe_sector, skip_first)
-        tglc_rows = _parse_hlsp_manifest_slice(tglc_slice, "TGLC", safe_sector, skip_first)
+    qlp_rows = _parse_hlsp_manifest_slice(qlp_slice, "QLP", sec_num, skip_first)
+    tglc_rows = _parse_hlsp_manifest_slice(tglc_slice, "TGLC", sec_num, skip_first)
 
-        if slice_start > 0:
-            qlp_rows = qlp_rows[slice_start:]
-            tglc_rows = tglc_rows[slice_start:]
+    if slice_start > 0:
+        qlp_rows = qlp_rows[slice_start:]
+        tglc_rows = tglc_rows[slice_start:]
 
-        # Step 2: Interleave QLP and TGLC targets up to requested batch limit
-        q_idx = 0
-        t_idx = 0
-        while len(items) < safe_count and (q_idx < len(qlp_rows) or t_idx < len(tglc_rows)):
-            if q_idx < len(qlp_rows):
-                items.append(qlp_rows[q_idx])
-                q_idx += 1
-            if len(items) >= safe_count:
-                break
-            if t_idx < len(tglc_rows):
-                items.append(tglc_rows[t_idx])
-                t_idx += 1
+    merged = []
+    q_idx = 0
+    t_idx = 0
+    while len(merged) < cnt_num and (q_idx < len(qlp_rows) or t_idx < len(tglc_rows)):
+        if q_idx < len(qlp_rows):
+            merged.append(qlp_rows[q_idx])
+            q_idx += 1
+        if len(merged) >= cnt_num:
+            break
+        if t_idx < len(tglc_rows):
+            merged.append(tglc_rows[t_idx])
+            t_idx += 1
+    return merged
 
-    # Step 3: Return safe fallback targets when offline or manifest unavailable
-    if len(items) == 0:
+
+# ---------------------------------------------------------------------
+# NAME: Faint Star HLSP Manifest Slicer (QLP / TGLC)
+# FORMULA: items = CAOM_HLSP(sector) or STScI_HLSP(sector) -> fallback Sector 55
+# WHAT IT DOES: Fetches real QLP and TGLC URLs via MAST CAOM API or STScI scripts
+# HOW IT HELPS: Searches faint magnitude stars (Tmag 13-16) without synthetic fakes
+# QUANTITIES:
+#   sector  : TESS Sector number (integer)
+#   offset  : Zero-based target index offset inside manifest (integer)
+#   count   : Maximum number of faint star URLs to return (integer)
+#   offline : Return synthetic offline benchmark targets ONLY when True (boolean)
+#   items   : List of target dictionaries containing url and hlsp_source
+# ---------------------------------------------------------------------
+def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
+    # Step 1: Normalize bounds and return offline synthetic targets only if offline=True
+    safe_sector = int(sector)
+    safe_offset = max(0, int(offset))
+    safe_count = max(1, int(count))
+
+    if offline:
+        sec4 = str(safe_sector).zfill(4)
         fallback_items = [
             {
                 "tic_id": "TIC_5114860",
@@ -1459,7 +1678,19 @@ def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False):
                 "source": "offline_fallback"
             }
         ]
-        items = fallback_items[:safe_count]
+        return fallback_items[:safe_count]
+
+    # Step 2: Query requested sector first; auto-fallback to Sector 55 if unreleased
+    items = _query_hlsp_sector_urls(safe_sector, safe_offset, safe_count)
+    if len(items) == 0 and safe_sector != 55:
+        print(
+            "No QLP/TGLC HLSP files released for Sector "
+            + str(safe_sector)
+            + "; auto-querying latest released HLSP sector (Sector 55)"
+        )
+        items = _query_hlsp_sector_urls(55, safe_offset, safe_count)
+        for it in items:
+            it["fallback_from_sector"] = safe_sector
 
     return items
 
@@ -1696,60 +1927,100 @@ def _strip_html_tags(text_chunk):
     return "".join(out_chars).strip()
 
 
+def _extract_attr_href(raw_chunk):
+    low_c = raw_chunk.lower()
+    h_idx = low_c.find("href=")
+    if h_idx < 0:
+        return ""
+    rest = raw_chunk[(h_idx + 5):].lstrip()
+    if len(rest) == 0:
+        return ""
+    q_ch = rest[0]
+    if q_ch in ('"', "'"):
+        end_q = rest.find(q_ch, 1)
+        if end_q > 1:
+            return rest[1:end_q].strip()
+    parts = rest.split()
+    if len(parts) > 0:
+        return parts[0].strip()
+    return ""
+
+
 # ---------------------------------------------------------------------
 # NAME: OGLE-IV Early Warning System Alert Fetcher
-# FORMULA: https://ogle.astrouw.edu.pl/ogle4/ews/[<year>/]ews.html -> TR rows
+# FORMULA: try ews.html first -> fallback {year}/ews.html -> relative phot.dat
 # WHAT IT DOES: Fetches active OGLE bulge microlensing alerts and phot.dat URLs
-# HOW IT HELPS: Streams real Galactic Bulge lensing photometry without bulk archives
+# HOW IT HELPS: Streams real Galactic Bulge lensing photometry with error tracking
 # QUANTITIES:
 #   year   : Optional season year integer (default None uses active EWS season)
 #   count  : Maximum number of OGLE alert dicts to return (integer)
 #   alerts : List of alert metadata dicts containing phot_url and PSPL priors
 # ---------------------------------------------------------------------
 def fetch_ogle_ews_alerts(year=None, count=3):
-    # Step 1: Select OGLE EWS season table endpoint
+    global LAST_OGLE_ERROR
+    LAST_OGLE_ERROR = ""
+
+    # Step 1: Build candidate EWS URLs (live ews.html FIRST, then year archive)
     try:
         lim = max(1, int(count))
     except Exception:
         lim = 3
 
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_year = str(datetime.datetime.now(ist_tz).year)
     if year is not None:
         year_str = str(int(year))
-        ews_url = "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html"
     else:
-        year_str = ""
-        ews_url = "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
+        year_str = now_year
 
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "12",
-        ews_url
+    candidate_urls = [
+        "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+        "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html"
     ]
 
     raw_html = ""
-    for _ in range(2):
+    used_ews_url = candidate_urls[0]
+    err_msgs = []
+    for cand_url in candidate_urls:
+        cmd = [
+            "curl",
+            "-s",
+            "-L",
+            "-D",
+            "/dev/stderr",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "12",
+            cand_url
+        ]
         try:
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
+            http_code = _extract_http_status_from_headers(proc.stderr)
+            if proc.returncode == 0 and proc.stdout and ("-BLG-" in proc.stdout or "-blg-" in proc.stdout):
                 raw_html = proc.stdout
+                used_ews_url = cand_url
                 break
-        except Exception:
-            pass
+            err_tag = cand_url + " -> rc=" + str(proc.returncode)
+            if http_code > 0:
+                err_tag = err_tag + ", HTTP " + str(http_code)
+            err_msgs.append(err_tag)
+        except Exception as exc_ogle:
+            err_msgs.append(cand_url + " -> " + str(exc_ogle))
 
-    if len(raw_html) == 0 or ("-BLG-" not in raw_html):
+    if len(raw_html) == 0:
+        LAST_OGLE_ERROR = "; ".join(err_msgs)
         return []
 
-    # Step 2: Parse HTML TR rows for active BLG alerts and physical estimates
+    # Step 2: Parse HTML TR rows for BLG-\\d+ links and relative phot.dat paths
     alerts = []
     chunks = raw_html.split("<TR")
+    if len(chunks) <= 1:
+        chunks = raw_html.split("<tr")
+
     for raw_row in chunks[1:]:
         row_low = raw_row.lower()
-        if "blg-" not in row_low or ".html" not in row_low:
+        if ("blg-" not in row_low) or (".html" not in row_low):
             continue
         end_pos = row_low.find("</tr")
         if end_pos > 0:
@@ -1757,17 +2028,26 @@ def fetch_ogle_ews_alerts(year=None, count=3):
         else:
             row_body = raw_row
 
-        href_marker = "blg-"
-        h_pos = row_low.find(href_marker)
-        if h_pos < 0:
+        raw_href = _extract_attr_href(row_body)
+        if len(raw_href) == 0 or ("blg-" not in raw_href.lower()):
+            h_pos = row_low.find("blg-")
+            slug_raw = row_low[h_pos:(h_pos + 16)]
+            slug_dot = slug_raw.find(".html")
+            if slug_dot > 4:
+                raw_href = slug_raw[:slug_dot] + ".html"
+        if len(raw_href) == 0:
             continue
-        slug_raw = row_low[h_pos:(h_pos + 16)]
-        slug_dot = slug_raw.find(".html")
-        if slug_dot <= 4:
+
+        href_low = raw_href.lower()
+        h_blg = href_low.find("blg-")
+        h_dot = href_low.find(".html", h_blg)
+        if h_blg < 0 or h_dot <= (h_blg + 4):
             continue
-        slug = slug_raw[:slug_dot]
+        slug = href_low[h_blg:h_dot]
 
         cells = row_body.split("<TD")
+        if len(cells) <= 1:
+            cells = row_body.split("<td")
         tokens = []
         for raw_c in cells[1:]:
             gt_idx = raw_c.find(">")
@@ -1820,8 +2100,18 @@ def fetch_ogle_ews_alerts(year=None, count=3):
 
         ra_deg = _hms_to_deg(ra_hms)
         dec_deg = _dms_to_deg(dec_dms)
-        phot_url = "https://ogle.astrouw.edu.pl/ogle4/ews/data/" + ev_year + "/" + slug + "/phot.dat"
+
+        if raw_href.startswith("http"):
+            ev_page_url = raw_href
+        elif raw_href.startswith("/"):
+            ev_page_url = urllib.parse.urljoin(used_ews_url, raw_href)
+        else:
+            ev_page_url = "https://ogle.astrouw.edu.pl/ogle4/ews/" + ev_year + "/" + raw_href
+
+        phot_rel_url = urllib.parse.urljoin(ev_page_url, slug + "/phot.dat")
+        phot_data_url = "https://ogle.astrouw.edu.pl/ogle4/ews/data/" + ev_year + "/" + slug + "/phot.dat"
         alt_phot_url = "https://www.astrouw.edu.pl/ogle/ogle4/ews/" + ev_year + "/" + slug + "/phot.dat"
+
         alerts.append(
             {
                 "event_id": "OGLE-" + ev_label,
@@ -1833,7 +2123,9 @@ def fetch_ogle_ews_alerts(year=None, count=3):
                 "tE_guess": tE_guess,
                 "u0_guess": u0_guess,
                 "amax_guess": amax_guess,
-                "phot_url": phot_url,
+                "event_page_url": ev_page_url,
+                "phot_url": phot_data_url,
+                "rel_phot_url": phot_rel_url,
                 "alt_phot_url": alt_phot_url,
                 "source": "ogle_ews"
             }
@@ -1841,6 +2133,8 @@ def fetch_ogle_ews_alerts(year=None, count=3):
         if len(alerts) >= lim:
             break
 
+    if len(alerts) == 0:
+        LAST_OGLE_ERROR = "No BLG event links found in OGLE EWS table"
     return alerts
 
 
@@ -1918,20 +2212,31 @@ def parse_ogle_photometry(raw_text):
 #   flux         : Linear flux array or None
 #   flux_err     : Linear flux uncertainty array or None
 # ---------------------------------------------------------------------
-def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False):
+def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=None):
+    global LAST_OGLE_ERROR
     if offline:
         return None, None, None
     urls_to_try = []
     if phot_url and len(str(phot_url).strip()) > 0:
         urls_to_try.append(str(phot_url).strip())
+    if extra_urls:
+        for eu in extra_urls:
+            s_eu = str(eu).strip()
+            if len(s_eu) > 0 and s_eu not in urls_to_try:
+                urls_to_try.append(s_eu)
     if alt_phot_url and len(str(alt_phot_url).strip()) > 0:
-        urls_to_try.append(str(alt_phot_url).strip())
+        s_alt = str(alt_phot_url).strip()
+        if s_alt not in urls_to_try:
+            urls_to_try.append(s_alt)
 
+    err_list = []
     for url in urls_to_try:
         cmd = [
             "curl",
             "-s",
             "-L",
+            "-D",
+            "/dev/stderr",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -1940,11 +2245,19 @@ def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False):
         ]
         try:
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            http_code = _extract_http_status_from_headers(proc.stderr)
             if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
                 hjd, flx, ferr = parse_ogle_photometry(proc.stdout)
                 if hjd is not None:
+                    LAST_OGLE_ERROR = ""
                     return hjd, flx, ferr
-        except Exception:
-            pass
+            err_msg = url + " -> rc=" + str(proc.returncode)
+            if http_code > 0:
+                err_msg = err_msg + ", HTTP " + str(http_code)
+            err_list.append(err_msg)
+        except Exception as err_p:
+            err_list.append(url + " -> " + str(err_p))
 
+    if len(err_list) > 0:
+        LAST_OGLE_ERROR = "; ".join(err_list)
     return None, None, None

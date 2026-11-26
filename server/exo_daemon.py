@@ -386,6 +386,65 @@ def load_synchronized_state():
 
 
 # ---------------------------------------------------------------------
+# NAME: Worker Telemetry File Reader
+# FORMULA: log_text = read(LOG_FILE) if exists else fallback
+# WHAT IT DOES: Reads full worker telemetry log content into a UTF-8 string
+# HOW IT HELPS: Supplies complete logs to ZIP bundles, HTML exports, and /api/export_log
+# QUANTITIES:
+#   log_text : Complete worker telemetry log text (string)
+# ---------------------------------------------------------------------
+def read_worker_telemetry_text():
+    # Step 1: Read active worker log file safely if present on disk
+    if LOG_FILE and os.path.exists(LOG_FILE):
+        try:
+            f_log = open(LOG_FILE, "r", encoding="utf-8", errors="replace")
+            log_text = f_log.read()
+            f_log.close()
+            if len(log_text.strip()) > 0:
+                return log_text
+        except Exception:
+            pass
+    return "No worker telemetry recorded yet.\n"
+
+
+# ---------------------------------------------------------------------
+# NAME: Export Filename IST Timestamp Slug Builder
+# FORMULA: slug = YYYYMMDD_HHMMSS_IST from last_scan or current IST clock
+# WHAT IT DOES: Builds deterministic IST timestamp suffixes for file downloads
+# HOW IT HELPS: Prevents browser overwrite collisions like results (4).zip
+# QUANTITIES:
+#   slug : Formatted IST filename timestamp suffix (string)
+# ---------------------------------------------------------------------
+def build_run_timestamp_slug():
+    # Step 1: Resolve IST timezone and read last_scan or last_update timestamp
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    st = load_synchronized_state()
+    raw_ts = str(st.get("last_scan", "")).strip()
+    if len(raw_ts) == 0:
+        raw_ts = str(st.get("last_update", "")).strip()
+
+    # Step 2: Parse ISO-8601 string and convert to IST YYYYMMDD_HHMMSS_IST
+    if len(raw_ts) > 0:
+        clean_ts = raw_ts
+        if clean_ts.endswith("Z"):
+            clean_ts = clean_ts[:-1] + "+00:00"
+        if clean_ts.endswith(" IST"):
+            clean_ts = clean_ts[:-4].strip() + "+05:30"
+        try:
+            dt_obj = datetime.datetime.fromisoformat(clean_ts)
+            if dt_obj.tzinfo is not None:
+                dt_ist = dt_obj.astimezone(ist_tz)
+            else:
+                dt_ist = dt_obj.replace(tzinfo=ist_tz)
+            return dt_ist.strftime("%Y%m%d_%H%M%S_IST")
+        except Exception:
+            pass
+
+    now_ist = datetime.datetime.now(ist_tz)
+    return now_ist.strftime("%Y%m%d_%H%M%S_IST")
+
+
+# ---------------------------------------------------------------------
 # NAME: Runtime State File Updater
 # FORMULA: state_json = merge(existing_state, updates)
 # WHAT IT DOES: Merges updates into state.json using consistent IST timestamps
@@ -608,6 +667,9 @@ def build_offline_report_html(relative_paths=False):
     .metric-val { color: #f0f6fc; font-weight: 600; word-break: break-word; }
     .plot-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid #30363d; display: block; margin-bottom: 8px; }
     .file-link { color: #58a6ff; font-size: 12px; font-weight: 600; text-decoration: none; }
+    .log-details { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-top: 16px; }
+    .log-details summary { cursor: pointer; font-weight: 700; color: #58a6ff; font-size: 14px; }
+    .log-pre { background: #010409; border: 1px solid #30363d; border-radius: 6px; color: #8b949e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 10px; margin-top: 10px; max-height: 360px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -615,6 +677,10 @@ def build_offline_report_html(relative_paths=False):
     <h1>XWorlds Scientific Discovery Report</h1>
     <p class="subtitle">Static Offline Export | Candidates: """ + str(len(reversed_records)) + """ | Generated: """ + html.escape(gen_time) + """</p>
     """ + cards_body + """
+    <details class='log-details'>
+      <summary>Worker Telemetry Log</summary>
+      <pre class='log-pre'>""" + html.escape(read_worker_telemetry_text()) + """</pre>
+    </details>
   </div>
 </body>
 </html>
@@ -625,12 +691,12 @@ def build_offline_report_html(relative_paths=False):
 
 # ---------------------------------------------------------------------
 # NAME: In-Memory Results Archive Generator
-# FORMULA: total_files = 4 + (2 * len(records))
-# WHAT IT DOES: Packages catalogs, state, offline HTML, and referenced exports
+# FORMULA: total_files = 5 + (2 * len(records))
+# WHAT IT DOES: Packages catalogs, state, offline HTML, telemetry log, and exports
 # HOW IT HELPS: Ensures unzipped bundles match candidates.csv with zero orphans
 # QUANTITIES:
 #   buf       : In-memory byte buffer (io.BytesIO)
-#   zip_bytes : Compressed zip archive bytes containing 4 + 2*N files (bytes)
+#   zip_bytes : Compressed zip archive bytes containing 5 + 2*N files (bytes)
 # ---------------------------------------------------------------------
 def build_dynamic_zip_export():
     buf = io.BytesIO()
@@ -648,9 +714,13 @@ def build_dynamic_zip_export():
         else:
             zf.writestr(fn, "# Data file: " + fn + "\n")
 
-    # Step 2: Generate self-contained offline index.html using relative exports/ paths (4th root file)
+    # Step 2: Generate self-contained offline index.html and worker_telemetry.log (4th and 5th root files)
     offline_zip_html = build_offline_report_html(relative_paths=True)
     zf.writestr("index.html", offline_zip_html)
+    if LOG_FILE and os.path.exists(LOG_FILE):
+        zf.write(LOG_FILE, arcname="worker_telemetry.log")
+    else:
+        zf.writestr("worker_telemetry.log", read_worker_telemetry_text())
 
     # Step 3: Add ONLY the PNG and FITS files referenced by candidates.csv (2*N files)
     records = parse_candidates_dicts()
@@ -796,31 +866,45 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 f.close()
             else:
                 ecsv_bytes = b"# %ECSV 1.0\n# ---\ntarget decision\n"
+            slug = build_run_timestamp_slug()
             send_bytes_response(
                 self,
                 "text/plain; charset=utf-8",
                 ecsv_bytes,
-                disposition='attachment; filename="candidates_scientific.ecsv"'
+                disposition='attachment; filename="xworlds_catalog_' + slug + '.ecsv"'
             )
 
         # Route 6: Self-Contained Offline HTML Report (Base64 plots, zero fetch)
         elif p == "/api/export_html":
             offline_bytes = build_offline_report_html(relative_paths=False)
+            slug = build_run_timestamp_slug()
             send_bytes_response(
                 self,
                 "text/html; charset=utf-8",
                 offline_bytes,
-                disposition='attachment; filename="candidates_export.html"'
+                disposition='attachment; filename="xworlds_report_' + slug + '.html"'
             )
 
         # Route 7: Complete Discovery ZIP Bundle
         elif p == "/api/export_zip":
             zip_bytes = build_dynamic_zip_export()
+            slug = build_run_timestamp_slug()
             send_bytes_response(
                 self,
                 "application/zip",
                 zip_bytes,
-                disposition='attachment; filename="exoplanet_results.zip"'
+                disposition='attachment; filename="xworlds_results_' + slug + '.zip"'
+            )
+
+        # Route 7b: Full Worker Telemetry Log Download
+        elif p == "/api/export_log":
+            log_bytes = read_worker_telemetry_text().encode("utf-8")
+            slug = build_run_timestamp_slug()
+            send_bytes_response(
+                self,
+                "text/plain; charset=utf-8",
+                log_bytes,
+                disposition='attachment; filename="xworlds_telemetry_' + slug + '.log"'
             )
 
         # Route 8: Launch Worker Discovery Scan
@@ -929,7 +1013,8 @@ class ExoHandler(SimpleHTTPRequestHandler):
                     "target,ra,dec,t0_days,period_days,depth,duration_days,sde,"
                     + "oe_ratio,box_sharpness,mono_snr,teff_k,rstar_rsun,"
                     + "scan_mode,decision,image_path,fits_path,"
-                    + "r_comp_rjup,secondary_snr,centroid_sigma,simbad_type,vsx_type\n"
+                    + "r_comp_rjup,secondary_snr,centroid_sigma,simbad_type,vsx_type,"
+                    + "exofop_status,multisector_status,extra_sectors_checked,hlsp_source\n"
                 )
                 f_c = open(CANDIDATES_CSV, "w", encoding="utf-8")
                 f_c.write(header_line)

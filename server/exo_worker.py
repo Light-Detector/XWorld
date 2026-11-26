@@ -1178,13 +1178,18 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
                 "sibling",
                 extra_fields={"active_url": fits_url}
             )
-            stream = data_fetch.fetch_fits_to_ram(fits_url)
+            stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(fits_url)
+            if stream is None:
+                log_worker_event(
+                    log_path,
+                    "MAST download failed (" + fetch_err + ") for " + label + " | URL=" + fits_url + "; skipping target."
+                )
+                continue
             t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
-            if stream is not None:
-                stream.close()
-                del stream
+            stream.close()
+            del stream
             if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "Insufficient FITS cadences for " + label + ". Skipping.")
+                log_worker_event(log_path, "Insufficient FITS cadences for " + label + " | URL=" + fits_url + "; skipping.")
                 continue
 
             if meta.get("ra", 0.0) == 0.0:
@@ -1264,6 +1269,18 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
             count=targets_count,
             offline=offline
         )
+        if not offline:
+            if len(target_items) == 0:
+                log_worker_event(
+                    log_path,
+                    "No TESS Sector " + str(sector) + " targets retrieved from MAST (network offline or empty); skipping synthetic fallback."
+                )
+                return 0
+            src_used = str(target_items[0].get("source", "mast_manifest"))
+            log_worker_event(
+                log_path,
+                "Loaded " + str(len(target_items)) + " Sector " + str(sector) + " targets via " + src_used + "."
+            )
 
     found_count = 0
     batch_mono_records = []
@@ -1301,13 +1318,18 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
                     continue
 
             log_worker_event(log_path, "Streaming MAST URL: " + item["url"])
-            stream = data_fetch.fetch_fits_to_ram(item["url"])
+            stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(item["url"])
+            if stream is None:
+                log_worker_event(
+                    log_path,
+                    "MAST download failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "; skipping target."
+                )
+                continue
             t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
-            if stream is not None:
-                stream.close()
-                del stream
+            stream.close()
+            del stream
             if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "FITS stream empty or invalid for " + tic_id + ". Skipping.")
+                log_worker_event(log_path, "FITS stream empty or invalid for " + tic_id + " | URL=" + item["url"] + "; skipping.")
                 continue
             if meta.get("sector", 0) == 0:
                 meta["sector"] = sector
@@ -1392,12 +1414,28 @@ def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, 
             count=targets_count,
             offline=offline
         )
+        if not offline:
+            if len(target_items) == 0:
+                log_worker_event(
+                    log_path,
+                    "No live QLP/TGLC HLSP targets retrieved (archive unreachable or empty); skipping synthetic fallback."
+                )
+                return 0
+            fb_sec = int(target_items[0].get("fallback_from_sector", 0))
+            if fb_sec > 0:
+                log_worker_event(
+                    log_path,
+                    "No QLP/TGLC HLSP files released for Sector "
+                    + str(fb_sec)
+                    + "; auto-querying latest released HLSP sector (Sector 55)"
+                )
 
     found_count = 0
     batch_mono_records = []
     for item in target_items:
         tic_id = str(item.get("tic_id", "TIC_UNKNOWN"))
         hlsp_src = str(item.get("hlsp_source", "QLP"))
+        actual_sec = int(item.get("sector", sector))
         update_pipeline_state(
             "running",
             tic_id,
@@ -1407,8 +1445,8 @@ def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, 
             extra_fields={"active_url": item.get("url", "")}
         )
 
-        # Step 2: Stream HLSP FITS bytes into RAM or synthesize offline faint benchmark
-        if offline or item.get("source", "") == "offline_fallback":
+        # Step 2: Stream live HLSP FITS bytes into RAM or synthesize offline benchmark
+        if offline:
             t, f = generate_simulated_star(4.15, 1.10, 0.014, 0.14, 0.0020)
             err = np.full_like(f, 0.0020, dtype=np.float64)
             meta = {
@@ -1416,16 +1454,13 @@ def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, 
                 "dec": 13.5436,
                 "teff": 4450.0,
                 "rstar": 0.72,
-                "sector": int(sector),
+                "sector": actual_sec,
                 "ticid": 5114860,
                 "hlsp_source": hlsp_src
             }
             if tic_id == "TIC_UNKNOWN":
                 tic_id = "TIC_5114860"
-            if offline:
-                active_mode = "offline"
-            else:
-                active_mode = "faint"
+            active_mode = "offline"
         else:
             if tic_id.startswith("TIC_") and item.get("source", "") != "custom_url":
                 is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
@@ -1434,16 +1469,21 @@ def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, 
                     continue
 
             log_worker_event(log_path, "Streaming " + hlsp_src + " URL: " + item["url"])
-            stream = data_fetch.fetch_fits_to_ram(item["url"])
+            stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(item["url"])
+            if stream is None:
+                log_worker_event(
+                    log_path,
+                    "MAST HLSP download failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "; skipping target."
+                )
+                continue
             t, f, err, meta = data_fetch.parse_hlsp_lightcurve(stream)
-            if stream is not None:
-                stream.close()
-                del stream
+            stream.close()
+            del stream
             if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + ". Skipping.")
+                log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + " | URL=" + item["url"] + "; skipping.")
                 continue
             if meta.get("sector", 0) == 0:
-                meta["sector"] = int(sector)
+                meta["sector"] = actual_sec
             parsed_src = str(meta.get("hlsp_source", "")).strip()
             if len(parsed_src) > 0:
                 hlsp_src = parsed_src
@@ -1720,24 +1760,29 @@ def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_pa
     use_fallback = (len(alerts) == 0)
     if use_fallback:
         if offline:
-            log_worker_event(log_path, "OGLE mode running offline Roman synthetic benchmark fallback...")
+            log_worker_event(log_path, "OGLE mode running offline Roman synthetic benchmark fallback (1 event)...")
         else:
-            log_worker_event(log_path, "Warning: OGLE EWS unreachable; falling back to Roman synthetic benchmark.")
-        for idx in range(safe_count):
-            alerts.append(
-                {
-                    "event_id": "ROMAN_SIM_" + str(idx + 1).zfill(3),
-                    "ra": 268.9102,
-                    "dec": -28.1122,
-                    "t0_guess": 0.0,
-                    "tE_guess": 12.0,
-                    "u0_guess": 0.15,
-                    "phot_url": "",
-                    "alt_phot_url": "",
-                    "source": "roman_fallback",
-                    "seed": (42 + idx)
-                }
+            ogle_err = data_fetch.get_last_ogle_error()
+            if len(ogle_err) == 0:
+                ogle_err = "no BLG alerts returned"
+            log_worker_event(
+                log_path,
+                "Warning: OGLE EWS unreachable (" + ogle_err + "); falling back to 1 Roman synthetic benchmark event."
             )
+        alerts.append(
+            {
+                "event_id": "ROMAN_SIM_001",
+                "ra": 268.9102,
+                "dec": -28.1122,
+                "t0_guess": 0.0,
+                "tE_guess": 12.0,
+                "u0_guess": 0.15,
+                "phot_url": "",
+                "alt_phot_url": "",
+                "source": "roman_fallback",
+                "seed": 42
+            }
+        )
 
     # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
     for idx, item in enumerate(alerts):
@@ -1775,13 +1820,26 @@ def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_pa
             e_in = raw_e[valid]
             fit_telescop = "ROMAN"
         else:
-            t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
-                item.get("phot_url", ""),
-                alt_phot_url=item.get("alt_phot_url", ""),
-                offline=offline
-            )
+            rel_p = item.get("rel_phot_url", "")
+            if len(str(rel_p)) > 0:
+                t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
+                    item.get("phot_url", ""),
+                    alt_phot_url=item.get("alt_phot_url", ""),
+                    offline=offline,
+                    extra_urls=[rel_p]
+                )
+            else:
+                t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
+                    item.get("phot_url", ""),
+                    alt_phot_url=item.get("alt_phot_url", ""),
+                    offline=offline
+                )
             if t_in is None or len(t_in) < 20:
-                log_worker_event(log_path, "OGLE phot.dat empty or invalid for " + event_id + ". Skipping.")
+                err_det = data_fetch.get_last_ogle_error()
+                log_worker_event(
+                    log_path,
+                    "OGLE phot.dat fetch failed (" + err_det + ") for " + event_id + " | URL=" + active_url + "; skipping."
+                )
                 continue
             fit_telescop = "OGLE"
 

@@ -478,6 +478,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
             "STATE_JSON": exo_daemon.STATE_JSON,
             "ECSV_FILE": exo_daemon.ECSV_FILE,
+            "LOG_FILE": exo_daemon.LOG_FILE,
             "EXPORTS_DIR": config.EXPORTS_DIR,
         }
         with tempfile.TemporaryDirectory() as tmp_d:
@@ -487,6 +488,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             bak_p = os.path.join(tmp_d, "candidates_backup.csv")
             ecsv_p = os.path.join(tmp_d, "candidates_scientific.ecsv")
             state_p = os.path.join(tmp_d, "state.json")
+            log_p = os.path.join(tmp_d, "pipeline.log")
 
             valid_png = os.path.join(exp_dir, "valid_plot.png")
             valid_fits = os.path.join(exp_dir, "valid_lc.fits")
@@ -499,6 +501,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                 fo.write(png_bytes)
             with open(valid_fits, "wb") as ff:
                 ff.write(b"SIMPLE  =                    T")
+            with open(log_p, "w", encoding="utf-8") as fl:
+                fl.write("[15:58:36 IST] Worker test log line <escaped>\n")
 
             export_tools.save_candidates_csv_row(
                 csv_p, "TIC_HTTP_1", 15.0, -25.0, 2.0, 4.5, 0.01, 0.12, 12.0,
@@ -511,6 +515,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             exo_daemon.CANDIDATES_BACKUP_CSV = bak_p
             exo_daemon.ECSV_FILE = ecsv_p
             exo_daemon.STATE_JSON = state_p
+            exo_daemon.LOG_FILE = log_p
             config.EXPORTS_DIR = exp_dir
             config.CANDIDATES_CSV = csv_p
             config.CANDIDATES_ECSV = ecsv_p
@@ -522,19 +527,49 @@ class TestXWorldsPipeline(unittest.TestCase):
             t_srv.start()
             base_url = "http://127.0.0.1:" + str(port)
             try:
-                html_out = urllib.request.urlopen(base_url + "/api/export_html", timeout=5).read().decode("utf-8")
+                slug = exo_daemon.build_run_timestamp_slug()
+                self.assertTrue(slug.endswith("_IST"))
+
+                resp_html = urllib.request.urlopen(base_url + "/api/export_html", timeout=5)
+                self.assertIn(
+                    "xworlds_report_" + slug + ".html",
+                    resp_html.headers.get("Content-Disposition", "")
+                )
+                html_out = resp_html.read().decode("utf-8")
                 self.assertNotIn("fetch(", html_out)
                 self.assertIn("data:image/png;base64,", html_out)
+                self.assertIn("<details class='log-details'>", html_out)
+                self.assertIn("Worker test log line &lt;escaped&gt;", html_out)
 
-                zip_bytes = urllib.request.urlopen(base_url + "/api/export_zip", timeout=5).read()
+                resp_ecsv = urllib.request.urlopen(base_url + "/api/export_ecsv", timeout=5)
+                self.assertIn(
+                    "xworlds_catalog_" + slug + ".ecsv",
+                    resp_ecsv.headers.get("Content-Disposition", "")
+                )
+
+                resp_log = urllib.request.urlopen(base_url + "/api/export_log", timeout=5)
+                self.assertIn(
+                    "xworlds_telemetry_" + slug + ".log",
+                    resp_log.headers.get("Content-Disposition", "")
+                )
+                self.assertIn("Worker test log line <escaped>", resp_log.read().decode("utf-8"))
+
+                resp_zip = urllib.request.urlopen(base_url + "/api/export_zip", timeout=5)
+                self.assertIn(
+                    "xworlds_results_" + slug + ".zip",
+                    resp_zip.headers.get("Content-Disposition", "")
+                )
+                zip_bytes = resp_zip.read()
                 with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
                     names = zf.namelist()
-                    self.assertEqual(len(names), 4 + (2 * 1))
+                    self.assertEqual(len(names), 5 + (2 * 1))
+                    self.assertIn("worker_telemetry.log", names)
                     self.assertIn("exports/valid_plot.png", names)
                     self.assertIn("exports/valid_lc.fits", names)
                     self.assertNotIn("exports/orphan_junk.png", names)
                     z_idx = zf.read("index.html").decode("utf-8")
                     self.assertIn("exports/valid_plot.png", z_idx)
+                    self.assertIn("Worker Telemetry Log", z_idx)
                     self.assertNotIn("fetch(", z_idx)
 
                 stop_res = urllib.request.urlopen(base_url + "/api/stop_scan", timeout=5).read().decode("utf-8")
@@ -552,6 +587,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 exo_daemon.CANDIDATES_BACKUP_CSV = orig_attrs["CANDIDATES_BACKUP_CSV"]
                 exo_daemon.STATE_JSON = orig_attrs["STATE_JSON"]
                 exo_daemon.ECSV_FILE = orig_attrs["ECSV_FILE"]
+                exo_daemon.LOG_FILE = orig_attrs["LOG_FILE"]
                 config.EXPORTS_DIR = orig_attrs["EXPORTS_DIR"]
                 config.CANDIDATES_CSV = orig_attrs["CANDIDATES_CSV"]
                 config.CANDIDATES_ECSV = orig_attrs["ECSV_FILE"]
@@ -1261,7 +1297,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                 return qlp_sh
             return tglc_sh
 
-        with patch.object(data_fetch, "slice_manifest_range", side_effect=fake_slice):
+        with patch.object(data_fetch, "_query_hlsp_caom_api", return_value=[]), \
+             patch.object(data_fetch, "slice_manifest_range", side_effect=fake_slice):
             items = data_fetch.fetch_faint_hlsp_targets(55, offset=0, count=3, offline=False)
         self.assertEqual(len(items), 3)
         self.assertEqual(items[0]["hlsp_source"], "QLP")
@@ -1339,7 +1376,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             out_paths = exo_worker.build_output_paths(tmp_d)
             with patch.object(data_fetch, "fetch_faint_hlsp_targets", return_value=stub_targets), \
                  patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
-                 patch.object(data_fetch, "fetch_fits_to_ram", return_value=io.BytesIO(tglc_bytes)), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", return_value=(io.BytesIO(tglc_bytes), "")), \
                  patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
                  patch.object(data_fetch, "query_vsx_type", return_value="none"), \
                  patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
@@ -1583,6 +1620,105 @@ class TestXWorldsPipeline(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_phase7_targeted_fixes_and_exports(self):
+        """Verify slug formatting, no fake live fallbacks, Sector 55 HLSP redirect, peak sigma, and UI."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+        from xworlds import microlensing_math
+
+        # Step 1: Verify timestamp slug parses explicit state.json last_scan IST string
+        with tempfile.TemporaryDirectory() as tmp_d:
+            st_p = os.path.join(tmp_d, "state.json")
+            with open(st_p, "w", encoding="utf-8") as fs:
+                json.dump({"last_scan": "2026-11-26T15:58:36+05:30"}, fs)
+            orig_st = exo_daemon.STATE_JSON
+            exo_daemon.STATE_JSON = st_p
+            try:
+                self.assertEqual(exo_daemon.build_run_timestamp_slug(), "20261126_155836_IST")
+            finally:
+                exo_daemon.STATE_JSON = orig_st
+
+        # Step 2: Verify UI removes static download filenames, adds Download Log, and locks user mode
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            ui_src = fh.read()
+        self.assertNotIn('download="exoplanet_results.zip"', ui_src)
+        self.assertIn('href="/api/export_log">Download Log</a>', ui_src)
+        self.assertIn("userChangedMode", ui_src)
+
+        # Step 3: Verify full-curve max_sigma beats negative wing excursion (-17.8 vs +194.2)
+        t_ms = np.linspace(-30.0, 30.0, 300)
+        e_ms = np.full_like(t_ms, 0.01, dtype=np.float64)
+        mod_ms = np.ones_like(t_ms, dtype=np.float64)
+        f_ms = np.ones_like(t_ms, dtype=np.float64)
+        # Longer negative wing run of 8 points at -17.8 sigma
+        f_ms[40:48] = 1.0 - (17.8 * 0.01)
+        # Sharper positive caustic spike of 4 points at +194.2 sigma
+        f_ms[150:154] = 1.0 + (194.2 * 0.01)
+        cls_res = microlensing_math.classify_microlensing_event(
+            t_ms, f_ms, e_ms, {"t0_days": 0.0, "tE_days": 10.0, "max_mag": 2.94, "delta_chi2_vs_flat": 5000.0}, mod_ms
+        )
+        self.assertAlmostEqual(cls_res["max_sigma"], 194.2, places=1)
+
+        # Step 4: Verify live offline=False never fakes TIC_5114860/352626643 and logs HTTP 404 errors
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", return_value=[]):
+                n_zero = exo_worker.scan_faint_hlsp_targets(108, 0, 5, "", False, out_paths)
+            self.assertEqual(n_zero, 0)
+            self.assertFalse(os.path.exists(out_paths["candidates_csv"]))
+
+            dead_item = [{
+                "tic_id": "TIC_999999000",
+                "url": "https://mast.example.test/missing_404.fits",
+                "sector": 108,
+                "hlsp_source": "QLP",
+                "source": "hlsp_manifest"
+            }]
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", return_value=dead_item), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", return_value=(None, "HTTP 404")):
+                n_dead = exo_worker.scan_faint_hlsp_targets(108, 0, 1, "", False, out_paths)
+            self.assertEqual(n_dead, 0)
+            with open(out_paths["log_file"], "r", encoding="utf-8") as fl:
+                log_txt = fl.read()
+            self.assertIn("HTTP 404", log_txt)
+            self.assertIn("https://mast.example.test/missing_404.fits", log_txt)
+
+            # Verify Sector 108 empty auto-falls back to live Sector 55 HLSP query
+            s55_item = [{
+                "tic_id": "TIC_5114860",
+                "url": "https://mast.example.test/s0055_real.fits",
+                "sector": 55,
+                "hlsp_source": "QLP",
+                "source": "hlsp_manifest"
+            }]
+
+            def fake_hlsp_sec(sec_num, off_num, cnt_num):
+                if int(sec_num) == 108:
+                    return []
+                return list(s55_item)
+
+            with patch.object(data_fetch, "_query_hlsp_sector_urls", side_effect=fake_hlsp_sec):
+                got_108 = data_fetch.fetch_faint_hlsp_targets(108, 0, 3, offline=False)
+            self.assertEqual(len(got_108), 1)
+            self.assertEqual(got_108[0]["sector"], 55)
+            self.assertEqual(got_108[0]["fallback_from_sector"], 108)
+
+            # Step 5: Verify Sector 108 blind CAOM fallback never returns fake items when offline=False
+            with patch.object(data_fetch, "slice_manifest_range", return_value=""), \
+                 patch.object(data_fetch.subprocess, "run", side_effect=OSError("net down")):
+                self.assertEqual(data_fetch.fetch_sector_manifest_urls(108, 0, 3, offline=False), [])
+
+            # Step 6: Verify OGLE unreachable creates ONLY 1 synthetic benchmark event even with targets=15
+            with tempfile.TemporaryDirectory() as tmp_ogle:
+                out_og = exo_worker.build_output_paths(tmp_ogle)
+                with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=[]):
+                    n_fb = exo_worker.scan_ogle_microlensing_targets(15, "", False, out_og)
+                self.assertEqual(n_fb, 1)
+                recs_fb = export_tools.count_unique_candidates(out_og["candidates_csv"])
+                self.assertEqual(recs_fb, 1)
 
     def test_static_style_and_stdlib_isolation(self):
         """Verify strict coding rules, stdlib daemon isolation, and doc blocks."""
