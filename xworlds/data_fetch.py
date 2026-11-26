@@ -23,6 +23,201 @@ except ImportError:
 
 LAST_OGLE_ERROR = ""
 
+DOH_RESOLVER_CANDIDATES = [
+    "",
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
+    "https://[2001:4860:4860::8888]/dns-query",
+]
+
+DOH_RESOLVER_LABELS = {
+    "": "system DNS",
+    "https://1.1.1.1/dns-query": "Cloudflare IPv4 DoH (https://1.1.1.1/dns-query)",
+    "https://8.8.8.8/dns-query": "Google IPv4 DoH (https://8.8.8.8/dns-query)",
+    "https://[2606:4700:4700::1111]/dns-query": "Cloudflare IPv6 DoH (https://[2606:4700:4700::1111]/dns-query)",
+    "https://[2001:4860:4860::8888]/dns-query": "Google IPv6 DoH (https://[2001:4860:4860::8888]/dns-query)",
+}
+
+_ACTIVE_DOH_URL = ""
+_TELEMETRY_LOG_PATH = ""
+
+
+def set_telemetry_log_path(log_path):
+    global _TELEMETRY_LOG_PATH
+    if log_path and len(str(log_path).strip()) > 0:
+        _TELEMETRY_LOG_PATH = str(log_path).strip()
+    else:
+        _TELEMETRY_LOG_PATH = ""
+
+
+def _get_resolver_label(resolver_url):
+    key = str(resolver_url)
+    if key in DOH_RESOLVER_LABELS:
+        return DOH_RESOLVER_LABELS[key]
+    if len(key) == 0:
+        return "system DNS"
+    return key
+
+
+def _log_dns_switch(resolver_url):
+    # Step 1: Format IST log line matching worker telemetry format
+    label = _get_resolver_label(resolver_url)
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    hms_str = datetime.datetime.now(ist_tz).strftime("%H:%M:%S IST")
+    msg = "Network DNS switched to: " + label
+    formatted_line = "[" + hms_str + "] " + msg
+    print(formatted_line, flush=True)
+
+    # Step 2: Append message to active worker telemetry log file
+    target_log = _TELEMETRY_LOG_PATH
+    if len(target_log) == 0:
+        target_log = str(getattr(config, "LOG_FILE", "")).strip()
+
+    if len(target_log) > 0:
+        try:
+            log_dir = os.path.dirname(target_log)
+            if len(log_dir) > 0:
+                os.makedirs(log_dir, exist_ok=True)
+            f_log = open(target_log, "a", encoding="utf-8")
+            f_log.write(formatted_line + "\n")
+            f_log.close()
+        except Exception:
+            pass
+
+
+def _build_curl_cmd_for_resolver(cmd_args, doh_url, timeout_sec):
+    base_args = list(cmd_args)
+    if len(base_args) == 0 or base_args[0] != "curl":
+        base_args.insert(0, "curl")
+
+    clean_args = ["curl"]
+    idx = 1
+    while idx < len(base_args):
+        tok = str(base_args[idx])
+        if tok == "--doh-url":
+            idx = (idx + 2)
+            continue
+        if tok.startswith("--doh-url="):
+            idx = (idx + 1)
+            continue
+        clean_args.append(tok)
+        idx = (idx + 1)
+
+    has_max_time = False
+    for tok in clean_args[1:]:
+        if tok == "--max-time" or tok == "-m" or tok.startswith("--max-time="):
+            has_max_time = True
+            break
+
+    insert_pos = 1
+    if doh_url and len(doh_url) > 0:
+        clean_args.insert(insert_pos, "--doh-url")
+        clean_args.insert(insert_pos + 1, doh_url)
+        insert_pos = (insert_pos + 2)
+
+    if (not has_max_time) and (timeout_sec is not None):
+        safe_t = max(1, int(timeout_sec))
+        clean_args.insert(insert_pos, "--max-time")
+        clean_args.insert(insert_pos + 1, str(safe_t))
+
+    return clean_args
+
+
+def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
+    if timeout_sec is not None:
+        proc_timeout = max(2.0, float(timeout_sec) + 5.0)
+    else:
+        proc_timeout = 20.0
+
+    try:
+        if text_mode:
+            proc = subprocess.run(
+                attempt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=proc_timeout
+            )
+        else:
+            proc = subprocess.run(
+                attempt_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=proc_timeout
+            )
+        return proc
+    except subprocess.TimeoutExpired:
+        if text_mode:
+            empty_out = ""
+            err_txt = "curl subprocess timeout"
+        else:
+            empty_out = b""
+            err_txt = b"curl subprocess timeout"
+        return subprocess.CompletedProcess(attempt_cmd, 28, empty_out, err_txt)
+
+
+# ---------------------------------------------------------------------
+# NAME: Centralized Auto-DoH Curl Runner
+# FORMULA: try _ACTIVE_DOH_URL -> on rc in {6,7,28} iterate DOH_RESOLVER_CANDIDATES
+# WHAT IT DOES: Runs curl using cached resolver first and switches to DoH on failure
+# HOW IT HELPS: Keeps remote NASA, SIMBAD, VSX, and OGLE fetches online across networks
+# QUANTITIES:
+#   cmd_args    : Base curl command argument list (list)
+#   timeout_sec : Request timeout bound in seconds (integer, s)
+#   text_mode   : Decode stdout/stderr as text when True, bytes when False (boolean)
+#   proc        : CompletedProcess object returned by curl execution
+# ---------------------------------------------------------------------
+def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
+    global _ACTIVE_DOH_URL
+
+    # Step 1: Build ordered resolver list starting with active cached resolver
+    current_active = str(_ACTIVE_DOH_URL)
+    candidates = [current_active]
+    for cand in DOH_RESOLVER_CANDIDATES:
+        if cand != current_active:
+            candidates.append(cand)
+
+    # Step 2: Execute first attempt using active resolver
+    first_cmd = _build_curl_cmd_for_resolver(cmd_args, current_active, timeout_sec)
+    first_proc = _execute_single_curl(first_cmd, timeout_sec, text_mode)
+    first_rc = int(first_proc.returncode)
+    if first_rc == 0:
+        return first_proc
+
+    # Step 3: Trigger fallback on system DNS failure (rc=6) or active DoH failure
+    should_fallback = False
+    if len(current_active) == 0:
+        if first_rc == 6:
+            should_fallback = True
+    else:
+        if first_rc in (6, 7, 28):
+            should_fallback = True
+
+    if not should_fallback:
+        return first_proc
+
+    # Step 4: Try remaining IP-literal DoH resolvers until one returns rc=0
+    last_proc = first_proc
+    for alt_doh in candidates[1:]:
+        alt_cmd = _build_curl_cmd_for_resolver(cmd_args, alt_doh, timeout_sec)
+        alt_proc = _execute_single_curl(alt_cmd, timeout_sec, text_mode)
+        alt_rc = int(alt_proc.returncode)
+        last_proc = alt_proc
+
+        if alt_rc == 0:
+            _ACTIVE_DOH_URL = alt_doh
+            _log_dns_switch(alt_doh)
+            return alt_proc
+
+        if alt_rc not in (6, 7, 28):
+            return alt_proc
+
+    if len(current_active) > 0:
+        _ACTIVE_DOH_URL = ""
+
+    return last_proc
+
 
 def get_last_ogle_error():
     return str(LAST_OGLE_ERROR)
@@ -81,8 +276,15 @@ def slice_manifest_range(url, start_byte, end_byte):
         url
     ]
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        output = proc.stdout
+        proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
+        if proc.returncode == 0 and proc.stdout is not None:
+            if isinstance(proc.stdout, bytes):
+                output = proc.stdout.decode("utf-8", errors="replace")
+            else:
+                output = str(proc.stdout)
+        else:
+            print("Failed to slice manifest via curl: rc=" + str(proc.returncode))
+            output = ""
     except Exception as err:
         print("Failed to slice manifest via curl:", err)
         output = ""
@@ -187,9 +389,13 @@ def fetch_fits_to_ram_with_status(url_or_path):
             url_or_path
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = run_curl_with_dns_fallback(cmd, 30, text_mode=False)
             http_code = _extract_http_status_from_headers(proc.stderr)
             raw_bytes = proc.stdout
+            if raw_bytes is None:
+                raw_bytes = b""
+            elif isinstance(raw_bytes, str):
+                raw_bytes = raw_bytes.encode("latin1", errors="replace")
             if proc.returncode != 0:
                 err_info = "curl exit " + str(proc.returncode)
                 if http_code > 0:
@@ -774,7 +980,7 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False):
             "https://mast.stsci.edu/api/v0/invoke"
         ]
         try:
-            proc_caom = subprocess.run(cmd_caom, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc_caom = run_curl_with_dns_fallback(cmd_caom, 12, text_mode=True)
             if proc_caom.returncode == 0 and proc_caom.stdout and len(proc_caom.stdout.strip()) > 0:
                 payload = json.loads(proc_caom.stdout)
                 caom_rows = payload.get("data", [])
@@ -928,7 +1134,7 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
     attempts = max(1, int(max_retries))
     for _ in range(attempts):
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = run_curl_with_dns_fallback(cmd, int(timeout_s), text_mode=True)
             if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
                 payload = json.loads(proc.stdout)
                 if isinstance(payload, dict) and "data" in payload:
@@ -1201,7 +1407,7 @@ def query_exofop_tess(tic_id, period_d=0.0):
     raw_text = ""
     for _ in range(2):
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = run_curl_with_dns_fallback(cmd, 10, text_mode=True)
             if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
                 raw_text = proc.stdout
                 break
@@ -1383,7 +1589,7 @@ def fetch_other_tess_sector_urls(tic_id, current_sector, max_sectors=3):
     payload = None
     for _ in range(2):
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = run_curl_with_dns_fallback(cmd, 12, text_mode=True)
             if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
                 candidate_json = json.loads(proc.stdout)
                 if isinstance(candidate_json, dict) and "data" in candidate_json:
@@ -1531,7 +1737,7 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count):
     ]
     rows_out = []
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = run_curl_with_dns_fallback(cmd, 6, text_mode=True)
         if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
             payload = json.loads(proc.stdout)
             raw_data = payload.get("data", [])
@@ -1995,10 +2201,17 @@ def fetch_ogle_ews_alerts(year=None, count=3):
             cand_url
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = run_curl_with_dns_fallback(cmd, 12, text_mode=False)
             http_code = _extract_http_status_from_headers(proc.stderr)
-            if proc.returncode == 0 and proc.stdout and ("-BLG-" in proc.stdout or "-blg-" in proc.stdout):
-                raw_html = proc.stdout
+            raw_out = proc.stdout
+            if isinstance(raw_out, bytes):
+                out_str = raw_out.decode("latin1", errors="replace")
+            elif raw_out is not None:
+                out_str = str(raw_out)
+            else:
+                out_str = ""
+            if proc.returncode == 0 and len(out_str) > 0 and ("-BLG-" in out_str or "-blg-" in out_str):
+                raw_html = out_str
                 used_ews_url = cand_url
                 break
             err_tag = cand_url + " -> rc=" + str(proc.returncode)
@@ -2244,10 +2457,17 @@ def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=N
             url
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = run_curl_with_dns_fallback(cmd, 12, text_mode=False)
             http_code = _extract_http_status_from_headers(proc.stderr)
-            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
-                hjd, flx, ferr = parse_ogle_photometry(proc.stdout)
+            raw_out = proc.stdout
+            if isinstance(raw_out, bytes):
+                out_txt = raw_out.decode("latin1", errors="replace")
+            elif raw_out is not None:
+                out_txt = str(raw_out)
+            else:
+                out_txt = ""
+            if proc.returncode == 0 and len(out_txt.strip()) > 0:
+                hjd, flx, ferr = parse_ogle_photometry(out_txt)
                 if hjd is not None:
                     LAST_OGLE_ERROR = ""
                     return hjd, flx, ferr

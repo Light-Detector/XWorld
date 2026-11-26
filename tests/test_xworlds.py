@@ -1445,7 +1445,8 @@ class TestXWorldsPipeline(unittest.TestCase):
             + "<TD>2461065.105<TD>2026-01-24.61<TD>42.900<TD>0.182<TD>5.551<TD>1.861<TD>1.000<TD>17.971<TD>17.971</TR>"
             + "</TABLE></BODY></HTML>"
         )
-        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ews_html)):
+        ews_bytes = ews_html.encode("latin1") + b"<!-- \xf3 -->"
+        with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ews_bytes)):
             alerts = data_fetch.fetch_ogle_ews_alerts(count=2)
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]["event_id"], "OGLE-2026-BLG-0001")
@@ -1775,6 +1776,121 @@ class TestXWorldsPipeline(unittest.TestCase):
                     elif isinstance(node, ast.ImportFrom) and node.module:
                         mod_root = node.module.split(".")[0]
                         self.assertIn(mod_root, stdlib_mods)
+
+    def test_auto_doh_fallback_on_rc6_and_cache(self):
+        """Verify rc=6 triggers DoH fallback, caches _ACTIVE_DOH_URL, and logs once."""
+        import tempfile
+        from unittest.mock import patch
+
+        class FakeProc:
+            def __init__(self, rc, out_txt):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = ""
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_log_path = getattr(data_fetch, "_TELEMETRY_LOG_PATH", "")
+        recorded_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            recorded_cmds.append(list(cmd))
+            if "--doh-url" in cmd:
+                doh_idx = cmd.index("--doh-url")
+                doh_val = cmd[doh_idx + 1]
+                if doh_val == "https://1.1.1.1/dns-query":
+                    if len(recorded_cmds) <= 3:
+                        return FakeProc(0, "ok-1111")
+                    return FakeProc(7, "")
+                if doh_val == "https://8.8.8.8/dns-query":
+                    return FakeProc(28, "")
+                if doh_val == "https://[2606:4700:4700::1111]/dns-query":
+                    return FakeProc(0, "ok-v6")
+                return FakeProc(6, "")
+            return FakeProc(6, "")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            tmp_log = os.path.join(tmp_d, "pipeline.log")
+            try:
+                data_fetch._ACTIVE_DOH_URL = ""
+                data_fetch.set_telemetry_log_path(tmp_log)
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_run):
+                    proc1 = data_fetch.run_curl_with_dns_fallback(
+                        ["curl", "-s", "-L", "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"],
+                        12
+                    )
+                    self.assertEqual(proc1.returncode, 0)
+                    self.assertEqual(len(recorded_cmds), 2)
+                    self.assertNotIn("--doh-url", recorded_cmds[0])
+                    self.assertIn("--doh-url", recorded_cmds[1])
+                    self.assertIn("https://1.1.1.1/dns-query", recorded_cmds[1])
+                    self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://1.1.1.1/dns-query")
+
+                    proc2 = data_fetch.run_curl_with_dns_fallback(
+                        ["curl", "-s", "-L", "https://archive.stsci.edu/manifest.sh"],
+                        20
+                    )
+                    self.assertEqual(proc2.returncode, 0)
+                    self.assertEqual(len(recorded_cmds), 3)
+                    self.assertIn("--doh-url", recorded_cmds[2])
+                    self.assertIn("https://1.1.1.1/dns-query", recorded_cmds[2])
+
+                    # Simulate roaming onto IPv6-only network where 1.1.1.1 fails (rc=7)
+                    proc3 = data_fetch.run_curl_with_dns_fallback(
+                        ["curl", "-s", "-L", "https://mast.stsci.edu/api/v0/invoke"],
+                        12
+                    )
+                    self.assertEqual(proc3.returncode, 0)
+                    self.assertEqual(
+                        data_fetch._ACTIVE_DOH_URL,
+                        "https://[2606:4700:4700::1111]/dns-query"
+                    )
+
+                with open(tmp_log, "r", encoding="utf-8") as fl:
+                    log_txt = fl.read()
+                self.assertEqual(log_txt.count("Network DNS switched to:"), 2)
+                self.assertIn("https://1.1.1.1/dns-query", log_txt)
+                self.assertIn("https://[2606:4700:4700::1111]/dns-query", log_txt)
+            finally:
+                data_fetch._ACTIVE_DOH_URL = orig_active
+                data_fetch.set_telemetry_log_path(orig_log_path)
+
+    def test_auto_doh_single_call_on_rc0(self):
+        """Verify rc=0 executes exactly 1 curl call without DoH fallback."""
+        import tempfile
+        from unittest.mock import patch
+
+        class FakeProc:
+            def __init__(self, rc, out_txt):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = ""
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_log_path = getattr(data_fetch, "_TELEMETRY_LOG_PATH", "")
+        recorded_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            recorded_cmds.append(list(cmd))
+            return FakeProc(0, "ok-system")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            tmp_log = os.path.join(tmp_d, "pipeline.log")
+            try:
+                data_fetch._ACTIVE_DOH_URL = ""
+                data_fetch.set_telemetry_log_path(tmp_log)
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_run):
+                    proc = data_fetch.run_curl_with_dns_fallback(
+                        ["curl", "-s", "-L", "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"],
+                        10
+                    )
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertEqual(len(recorded_cmds), 1)
+                    self.assertNotIn("--doh-url", recorded_cmds[0])
+                    self.assertEqual(data_fetch._ACTIVE_DOH_URL, "")
+                self.assertFalse(os.path.exists(tmp_log))
+            finally:
+                data_fetch._ACTIVE_DOH_URL = orig_active
+                data_fetch.set_telemetry_log_path(orig_log_path)
 
 
 if __name__ == "__main__":

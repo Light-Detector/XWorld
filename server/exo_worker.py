@@ -1119,6 +1119,7 @@ def scan_single_star(target_id, ra, dec):
 def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
     # Step 1: Load requested specific TOI or TOI catalog batch
     log_path = output_paths["log_file"]
+    data_fetch.set_telemetry_log_path(log_path)
     if toi_override and len(toi_override.strip()) > 0:
         log_worker_event(log_path, "Looking up target " + toi_override + "...")
         one_item = data_fetch.fetch_single_toi_by_name(toi_override, offline=offline)
@@ -1248,6 +1249,7 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths):
 def scan_sector_targets(sector, offset, targets_count, custom_url, offline, output_paths):
     # Step 1: Build target list from custom URL or MAST sector slice
     log_path = output_paths["log_file"]
+    data_fetch.set_telemetry_log_path(log_path)
     target_items = []
     if custom_url and len(custom_url.strip()) > 0:
         target_items.append(
@@ -1386,6 +1388,7 @@ def scan_sector_targets(sector, offset, targets_count, custom_url, offline, outp
 def scan_faint_hlsp_targets(sector, offset, targets_count, custom_url, offline, output_paths):
     # Step 1: Resolve custom URL or QLP/TGLC manifest slice
     log_path = output_paths["log_file"]
+    data_fetch.set_telemetry_log_path(log_path)
     target_items = []
     if custom_url and len(custom_url.strip()) > 0:
         target_items.append(
@@ -1735,6 +1738,7 @@ def scan_ogle_microlensing_targets(targets_count, custom_url, offline, output_pa
     from lab.demonstration.simulate import simulate_light_curve
 
     log_path = output_paths["log_file"]
+    data_fetch.set_telemetry_log_path(log_path)
     found_count = 0
     safe_count = max(1, int(targets_count))
 
@@ -2025,6 +2029,7 @@ def run_worker_pipeline():
     args = parse_worker_args()
     output_paths = build_output_paths(args.output_dir)
     log_path = output_paths["log_file"]
+    data_fetch.set_telemetry_log_path(log_path)
 
     # Step 1: Write worker PID files when operating in active runtime directory
     if len(args.output_dir) == 0:
