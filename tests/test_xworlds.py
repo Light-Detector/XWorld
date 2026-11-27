@@ -2117,6 +2117,287 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertIn("/api/status", ui_html)
         self.assertNotIn('id="scan-sector"', ui_html)
 
+    def test_toi_cache_read_write_and_error_logging(self):
+        """Verify 20-TOI cache read, 24h TTL expiry, atomic write, and curl exit logging."""
+        import tempfile
+        import time
+        from unittest.mock import patch
+
+        class FakeProc:
+            def __init__(self, rc, out_txt, err_txt=""):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = err_txt
+
+        header = (
+            "TIC ID,TOI,TFOPWG Disposition,RA,Dec,"
+            "Epoch (BJD),Period (days),Duration (hours),Depth (ppm),"
+            "Stellar Eff Temp (K),Stellar Radius (R_Sun)"
+        )
+        csv_lines = [header]
+        for idx in range(25):
+            tid_num = 100001 + idx
+            toi_num = str(500 + idx) + ".01"
+            csv_lines.append(
+                f"{tid_num},{toi_num},PC,12:26:17.8,-54:49:50.96,"
+                f"2459000.5,4.25,2.4,1500,5600,0.95"
+            )
+        csv_payload = "\n".join(csv_lines) + "\n"
+
+        orig_cache = getattr(data_fetch, "TOI_CACHE_FILE", "")
+        orig_log = getattr(data_fetch, "_TELEMETRY_LOG_PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            cache_p = os.path.join(tmp_d, "toi_cache.csv")
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            try:
+                data_fetch.TOI_CACHE_FILE = cache_p
+                data_fetch.set_telemetry_log_path(log_p)
+
+                # Step 1: Fresh cache reads 20 TOIs in < 1s without network calls
+                with open(cache_p, "w", encoding="utf-8") as fc:
+                    fc.write(csv_payload)
+
+                with patch.object(
+                    data_fetch,
+                    "run_curl_with_dns_fallback",
+                    side_effect=AssertionError("Must not fetch live when cache is fresh")
+                ):
+                    t0 = time.time()
+                    cached_list = data_fetch.fetch_toi_target_catalog(limit=20, offline=False)
+                    dt_cache = time.time() - t0
+                    self.assertLess(dt_cache, 1.0)
+                    self.assertEqual(len(cached_list), 20)
+                    self.assertEqual(cached_list[0]["tic_id"], "TIC_100001")
+                    self.assertGreater(cached_list[0]["ra"], 180.0)
+                    self.assertLess(cached_list[0]["dec"], -50.0)
+
+                    ds_list = data_fetch.fetch_toi_targets_for_dataset(
+                        limit=20,
+                        sector=0,
+                        dataset_url=data_fetch.EXOFOP_TOI_CSV_URL,
+                        offline=False
+                    )
+                    self.assertEqual(len(ds_list), 20)
+
+                with open(log_p, "r", encoding="utf-8") as fl:
+                    log_txt = fl.read()
+                self.assertIn("TOI catalog loaded: 20 targets (source=cache)", log_txt)
+
+                # Step 2: Cache miss downloads live ExoFOP CSV with 20s timeout and writes cache atomically
+                os.unlink(cache_p)
+                with patch.object(
+                    data_fetch,
+                    "run_curl_with_dns_fallback",
+                    return_value=FakeProc(0, csv_payload.encode("utf-8"), b"HTTP/2 200\r\n")
+                ) as m_curl:
+                    live_list = data_fetch.fetch_toi_target_catalog(limit=20, offline=False)
+                self.assertEqual(len(live_list), 20)
+                self.assertTrue(os.path.exists(cache_p))
+                self.assertEqual(m_curl.call_count, 1)
+                self.assertEqual(m_curl.call_args[0][1], 20)
+                with open(log_p, "r", encoding="utf-8") as fl:
+                    log_txt2 = fl.read()
+                self.assertIn("TOI catalog loaded: 20 targets (source=live)", log_txt2)
+
+                # Step 3: Expired cache (>24h) + failed live curl logs exact rc and falls back
+                old_ts = time.time() - (25 * 3600)
+                os.utime(cache_p, (old_ts, old_ts))
+                with patch.object(
+                    data_fetch,
+                    "run_curl_with_dns_fallback",
+                    return_value=FakeProc(28, b"", b"curl: (28) Operation timed out")
+                ):
+                    fb_list = data_fetch.fetch_toi_target_catalog(limit=20, offline=False)
+                self.assertEqual(len(fb_list), 3)
+                self.assertEqual(fb_list[0]["source"], "offline_fallback")
+                with open(log_p, "r", encoding="utf-8") as fl:
+                    log_txt3 = fl.read()
+                self.assertIn("28", log_txt3)
+                self.assertIn("TOI catalog loaded: 3 targets (source=fallback)", log_txt3)
+            finally:
+                if orig_cache:
+                    data_fetch.TOI_CACHE_FILE = orig_cache
+                data_fetch.set_telemetry_log_path(orig_log)
+
+    def test_mast_toi_lookup_doh_and_failure_logging(self):
+        """Verify MAST TOI FITS lookup uses DoH fallback and logs exact curl/HTTP failures."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        class FakeProc:
+            def __init__(self, rc, out_txt, err_txt=""):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = err_txt
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_log = getattr(data_fetch, "_TELEMETRY_LOG_PATH", "")
+
+        caom_ok = json.dumps({
+            "status": "COMPLETE",
+            "data": [
+                {"sequence_number": 37, "dataRights": "PUBLIC", "dataURL": "mast:TESS/product/s37-a_fast-lc.fits"},
+                {"sequence_number": 37, "dataRights": "EXCLUSIVE_ACCESS", "dataURL": "mast:TESS/product/s37-priv-s_lc.fits"},
+                {"sequence_number": 39, "dataRights": "PUBLIC", "dataURL": "mast:TESS/product/s39-dvt.fits"},
+                {"sequence_number": 10, "dataRights": "PUBLIC", "dataURL": "mast:TESS/product/s10-s_lc.fits"},
+                {"sequence_number": 37, "dataRights": "PUBLIC", "dataURL": "mast:TESS/product/s37-s_lc.fits"},
+            ]
+        }).encode("utf-8")
+
+        def fake_doh_run(cmd, **kwargs):
+            if "--doh-url" in cmd:
+                return FakeProc(0, caom_ok, b"HTTP/2 200\r\n")
+            return FakeProc(6, b"", b"Could not resolve host")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            try:
+                data_fetch._ACTIVE_DOH_URL = ""
+                data_fetch.set_telemetry_log_path(log_p)
+
+                # Step 1: Verify DoH fallback resolves public _lc.fits and prefers requested sector
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_doh_run):
+                    fits_url = data_fetch.resolve_tic_fits_url("TIC_260647166", preferred_sector=37)
+                self.assertIn("s37-s_lc.fits", fits_url)
+                self.assertNotIn("fast-lc.fits", fits_url)
+                self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://1.1.1.1/dns-query")
+
+                # Step 2: Verify exact curl exit code and HTTP status logged on failure
+                data_fetch._ACTIVE_DOH_URL = ""
+                with patch.object(
+                    data_fetch.subprocess,
+                    "run",
+                    return_value=FakeProc(28, b"", b"curl: (28) timeout")
+                ):
+                    fail_url = data_fetch.resolve_tic_fits_url("TIC_260647166", preferred_sector=108)
+                self.assertEqual(fail_url, "")
+
+                with patch.object(
+                    data_fetch.subprocess,
+                    "run",
+                    return_value=FakeProc(0, b"", b"HTTP/2 503\r\n")
+                ):
+                    fail_503 = data_fetch.resolve_tic_fits_url("TIC_307210830", preferred_sector=108)
+                self.assertEqual(fail_503, "")
+
+                with open(log_p, "r", encoding="utf-8") as fl:
+                    log_txt = fl.read()
+                self.assertIn("MAST lookup failed for TIC_260647166 (rc=28, http=0)", log_txt)
+                self.assertIn("MAST lookup failed for TIC_307210830 (rc=0, http=503)", log_txt)
+                self.assertNotIn("No public TESS FITS URL", log_txt)
+
+                # Step 3: Verify scan_toi_siblings does not emit "No public TESS FITS URL"
+                out_paths = exo_worker.build_output_paths(tmp_d)
+                toi_stub = [{
+                    "tic_id": "TIC_260647166",
+                    "tid": 260647166,
+                    "toi": "1233.01",
+                    "period": 14.17,
+                    "epoch": 1574.27,
+                    "duration": 0.145,
+                    "depth": 0.0012,
+                    "ra": 186.57,
+                    "dec": -51.36,
+                    "source": "exofop_csv"
+                }]
+                with patch.object(data_fetch, "fetch_toi_targets_for_dataset", return_value=toi_stub), \
+                     patch.object(data_fetch.subprocess, "run", return_value=FakeProc(28, b"", b"")):
+                    n_found = exo_worker.scan_toi_siblings(1, "", False, out_paths)
+                self.assertEqual(n_found, 0)
+                with open(out_paths["log_file"], "r", encoding="utf-8") as flw:
+                    w_log = flw.read()
+                self.assertIn("MAST lookup failed for TIC_260647166 (rc=28, http=0)", w_log)
+                self.assertNotIn("No public TESS FITS URL", w_log)
+            finally:
+                data_fetch._ACTIVE_DOH_URL = orig_active
+                data_fetch.set_telemetry_log_path(orig_log)
+
+    def test_daemon_scan_blocks_overlapping_scan_409_and_ui_button(self):
+        """Verify POST /api/scan returns HTTP 409 when worker is alive and UI disables scan button."""
+        import http.server
+        import json
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_state = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            cache_file = os.path.join(tmp_d, "catalog_index.json")
+            state_file = os.path.join(tmp_d, "state.json")
+
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = cache_file
+                exo_daemon.STATE_JSON = state_file
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates.ecsv")
+
+                with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                    catalog_index.discover_live_catalog_options(cache_file, force_refresh=True, ttl_hours=6)
+
+                # Step 1: Running state with live PID must trigger HTTP 409
+                with open(state_file, "w", encoding="utf-8") as fs:
+                    json.dump({"status": "running", "pid": os.getpid(), "mode": "sibling"}, fs)
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+
+                try:
+                    req_conflict = urllib.request.Request(
+                        base + "/api/scan",
+                        data=json.dumps({"mode": "sibling", "targets": 5, "offline": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                        with self.assertRaises(urllib.error.HTTPError) as ctx_409:
+                            urllib.request.urlopen(req_conflict, timeout=5)
+                        self.assertEqual(ctx_409.exception.code, 409)
+                        err_json = json.loads(ctx_409.exception.read().decode("utf-8"))
+                        self.assertEqual(
+                            err_json.get("error"),
+                            "A discovery scan is already running. Wait for it to finish or click Stop Scan."
+                        )
+                        m_popen.assert_not_called()
+
+                    # Step 2: Stale dead PID must NOT block new scan
+                    with open(state_file, "w", encoding="utf-8") as fs:
+                        json.dump({"status": "running", "pid": 99999999, "mode": "sibling"}, fs)
+                    req_ok = urllib.request.Request(
+                        base + "/api/scan",
+                        data=json.dumps({"mode": "sibling", "targets": 5, "offline": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen_ok:
+                        r_ok = urllib.request.urlopen(req_ok, timeout=5)
+                        self.assertEqual(r_ok.status, 200)
+                        m_popen_ok.assert_called_once()
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn('id="run-scan-btn"', ui_html)
+        self.assertIn("runBtn.disabled = true", ui_html)
+        self.assertIn("runBtn.disabled = false", ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()

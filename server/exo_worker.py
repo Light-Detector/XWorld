@@ -1174,7 +1174,9 @@ def scan_toi_siblings(targets_count, toi_override, offline, output_paths, sector
             if len(fits_url) == 0:
                 fits_url = data_fetch.resolve_tic_fits_url(tic_id, preferred_sector=sector)
             if len(fits_url) == 0:
-                log_worker_event(log_path, "No public TESS FITS URL for " + tic_id + ". Skipping.")
+                mast_err = data_fetch.get_last_mast_error()
+                if len(mast_err) == 0:
+                    log_worker_event(log_path, "MAST lookup failed for " + tic_id + " (no public _lc.fits URL); skipping.")
                 continue
 
             log_worker_event(log_path, "Streaming FITS for " + label + ": " + fits_url)

@@ -12,6 +12,7 @@ import re
 import csv
 import json
 import math
+import time
 import datetime
 import subprocess
 import urllib.parse
@@ -24,6 +25,13 @@ except ImportError:
     import config
 
 LAST_OGLE_ERROR = ""
+LAST_MAST_ERROR = ""
+
+EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=id&output=csv"
+_DEFAULT_DATA_DIR = config.DATA_DIR
+_DEFAULT_TOI_CACHE_FILE = os.path.join(_DEFAULT_DATA_DIR, "toi_cache.csv")
+TOI_CACHE_FILE = _DEFAULT_TOI_CACHE_FILE
+TOI_CACHE_TTL_HOURS = 24.0
 
 DOH_RESOLVER_CANDIDATES = [
     "",
@@ -62,13 +70,19 @@ def _get_resolver_label(resolver_url):
     return key
 
 
-def _log_dns_switch(resolver_url):
+# ---------------------------------------------------------------------
+# NAME: Telemetry Log Writer
+# FORMULA: line = "[" + hms_ist + "] " + message
+# WHAT IT DOES: Prints IST log lines and appends them to active telemetry log
+# HOW IT HELPS: Surfaces DNS switches, cache hits, and curl error codes in UI
+# QUANTITIES:
+#   message : Event or error text to record (string)
+# ---------------------------------------------------------------------
+def _log_telemetry(message):
     # Step 1: Format IST log line matching worker telemetry format
-    label = _get_resolver_label(resolver_url)
     ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     hms_str = datetime.datetime.now(ist_tz).strftime("%H:%M:%S IST")
-    msg = "Network DNS switched to: " + label
-    formatted_line = "[" + hms_str + "] " + msg
+    formatted_line = "[" + hms_str + "] " + str(message)
     print(formatted_line, flush=True)
 
     # Step 2: Append message to active worker telemetry log file
@@ -84,8 +98,13 @@ def _log_dns_switch(resolver_url):
             f_log = open(target_log, "a", encoding="utf-8")
             f_log.write(formatted_line + "\n")
             f_log.close()
-        except Exception:
-            pass
+        except Exception as log_err:
+            print("Telemetry log write failed:", log_err, flush=True)
+
+
+def _log_dns_switch(resolver_url):
+    label = _get_resolver_label(resolver_url)
+    _log_telemetry("Network DNS switched to: " + label)
 
 
 def _build_curl_cmd_for_resolver(cmd_args, doh_url, timeout_sec):
@@ -225,6 +244,18 @@ def get_last_ogle_error():
     return str(LAST_OGLE_ERROR)
 
 
+def get_last_mast_error():
+    return str(LAST_MAST_ERROR)
+
+
+def _decode_proc_text(raw_val):
+    if raw_val is None:
+        return ""
+    if isinstance(raw_val, bytes):
+        return raw_val.decode("utf-8", errors="replace")
+    return str(raw_val)
+
+
 def _extract_http_status_from_headers(hdr_bytes):
     if not hdr_bytes:
         return 0
@@ -280,15 +311,12 @@ def slice_manifest_range(url, start_byte, end_byte):
     try:
         proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
         if proc.returncode == 0 and proc.stdout is not None:
-            if isinstance(proc.stdout, bytes):
-                output = proc.stdout.decode("utf-8", errors="replace")
-            else:
-                output = str(proc.stdout)
+            output = _decode_proc_text(proc.stdout)
         else:
-            print("Failed to slice manifest via curl: rc=" + str(proc.returncode))
+            _log_telemetry("Failed to slice manifest via curl: rc=" + str(proc.returncode))
             output = ""
     except Exception as err:
-        print("Failed to slice manifest via curl:", err)
+        _log_telemetry("Failed to slice manifest via curl: " + str(err))
         output = ""
 
     return output
@@ -317,7 +345,7 @@ def query_exoplanet_archive(table_name, select_str, where_str):
         )
         return result_tab
     except Exception as err:
-        print("NASA Archive query skipped (offline or timeout):", err)
+        _log_telemetry("NASA Archive query skipped (offline or timeout): " + str(err))
         return None
 
 
@@ -820,49 +848,139 @@ def fetch_single_toi_by_name(toi_label, offline=False):
     return None
 
 
+def _resolve_toi_cache_path(cache_path=None):
+    if cache_path and len(str(cache_path).strip()) > 0:
+        return str(cache_path).strip()
+    if TOI_CACHE_FILE != _DEFAULT_TOI_CACHE_FILE:
+        return TOI_CACHE_FILE
+    if config.DATA_DIR != _DEFAULT_DATA_DIR:
+        return os.path.join(config.DATA_DIR, "toi_cache.csv")
+    return TOI_CACHE_FILE
+
+
+def _save_toi_cache_atomic(cache_file, csv_text):
+    try:
+        abs_path = os.path.abspath(cache_file)
+        cache_dir = os.path.dirname(abs_path)
+        if len(cache_dir) > 0:
+            os.makedirs(cache_dir, exist_ok=True)
+        tmp_path = abs_path + ".tmp." + str(os.getpid())
+        f_out = open(tmp_path, "w", encoding="utf-8")
+        f_out.write(csv_text)
+        f_out.close()
+        os.replace(tmp_path, abs_path)
+        return True
+    except Exception as cache_err:
+        _log_telemetry("Failed to save TOI cache (" + str(cache_file) + "): " + str(cache_err))
+        return False
+
+
+def _load_fresh_toi_cache(cache_file, limit, ttl_hours=TOI_CACHE_TTL_HOURS):
+    if not cache_file or (not os.path.isfile(cache_file)):
+        return []
+    try:
+        age_sec = time.time() - os.path.getmtime(cache_file)
+        ttl_sec = max(0.0, float(ttl_hours) * 3600.0)
+        if age_sec >= ttl_sec:
+            return []
+        f_in = open(cache_file, "r", encoding="utf-8", errors="replace")
+        csv_text = f_in.read()
+        f_in.close()
+        parsed = _parse_exofop_toi_csv_rows(csv_text, limit=limit)
+        return parsed
+    except Exception as read_err:
+        _log_telemetry("Failed to read TOI cache (" + str(cache_file) + "): " + str(read_err))
+        return []
+
+
+def _fetch_exofop_toi_catalog(limit=20, source_url="", cache_path=None, ttl_hours=TOI_CACHE_TTL_HOURS):
+    safe_limit = max(1, int(limit))
+    cache_file = _resolve_toi_cache_path(cache_path)
+
+    # Step 1: Return cached TOIs immediately when cache exists within 24-hour TTL
+    cached_rows = _load_fresh_toi_cache(cache_file, safe_limit, ttl_hours=ttl_hours)
+    if len(cached_rows) > 0:
+        _log_telemetry("TOI catalog loaded: " + str(len(cached_rows)) + " targets (source=cache)")
+        return cached_rows[:safe_limit]
+
+    # Step 2: Download ExoFOP-TESS TOI CSV via centralized DoH curl runner
+    target_url = str(source_url).strip()
+    if (not target_url.startswith("https://")) and (not target_url.startswith("http://")):
+        target_url = EXOFOP_TOI_CSV_URL
+
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "-D",
+        "/dev/stderr",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        target_url
+    ]
+    try:
+        proc = run_curl_with_dns_fallback(cmd, 20, text_mode=False)
+        rc = int(proc.returncode)
+        http_code = _extract_http_status_from_headers(proc.stderr)
+        csv_text = _decode_proc_text(proc.stdout)
+        if rc == 0 and (http_code == 0 or http_code < 400) and len(csv_text.strip()) > 0:
+            live_rows = _parse_exofop_toi_csv_rows(csv_text, limit=safe_limit)
+            if len(live_rows) > 0:
+                _save_toi_cache_atomic(cache_file, csv_text)
+                _log_telemetry("TOI catalog loaded: " + str(len(live_rows)) + " targets (source=live)")
+                return live_rows[:safe_limit]
+            _log_telemetry(
+                "ExoFOP TOI fetch failed (curl exit "
+                + str(rc)
+                + ", http="
+                + str(http_code)
+                + ", empty or invalid CSV)"
+            )
+        else:
+            _log_telemetry(
+                "ExoFOP TOI fetch failed (curl exit "
+                + str(rc)
+                + ", http="
+                + str(http_code)
+                + ")"
+            )
+    except Exception as err:
+        _log_telemetry("ExoFOP TOI fetch failed (exception: " + str(err) + ")")
+
+    # Step 3: Fall back to verified offline catalog when live fetch fails
+    fallback_rows = get_verified_toi_fallback()[:safe_limit]
+    _log_telemetry("TOI catalog loaded: " + str(len(fallback_rows)) + " targets (source=fallback)")
+    return fallback_rows
+
+
 # ---------------------------------------------------------------------
-# NAME: NASA TOI Single-Planet Catalog Query
-# FORMULA: epoch_btjd = bjd_epoch - 2457000.0; dur_days = dur_hours / 24.0
-# WHAT IT DOES: Fetches TESS Objects of Interest with primary orbit parameters
-# HOW IT HELPS: Supplies real host stars and transit windows for sibling hunting
+# NAME: ExoFOP TOI Target Catalog Loader
+# FORMULA: cache_age < 24h -> cache; else curl(20s, DoH) -> atomic tmp+replace
+# WHAT IT DOES: Loads TOI host targets from 24h CSV cache, live ExoFOP, or fallback
+# HOW IT HELPS: Eliminates 52-second TOI waits on mobile data and logs curl errors
 # QUANTITIES:
-#   limit   : Maximum number of TOI rows to return (integer)
-#   offline : Use vetted fallback catalog when True (boolean)
-#   targets : List of TOI dictionaries with consistent TIC and orbit values
+#   limit      : Maximum number of TOI rows to return (integer)
+#   offline    : Use vetted fallback catalog when True (boolean)
+#   cache_path : Optional override path for TOI CSV cache (string or None)
+#   targets    : List of TOI dictionaries with consistent TIC and orbit values
 # ---------------------------------------------------------------------
-def fetch_toi_target_catalog(limit=20, offline=False):
+def fetch_toi_target_catalog(limit=20, offline=False, cache_path=None):
     # Step 1: Validate target limit count
     safe_limit = int(limit)
     if safe_limit <= 0:
         safe_limit = 1
 
-    # Step 2: Query NASA Exoplanet Archive TOI table when online
-    targets = []
-    if not offline:
-        select_limit = (safe_limit * 2)
-        select_cols = (
-            "top "
-            + str(select_limit)
-            + " tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
-        )
-        where_clause = "tfopwg_disp='PC'"
-        tab = query_exoplanet_archive("toi", select_cols, where_clause)
-    else:
-        tab = None
-
-    # Step 3: Parse rows ensuring TIC ID and orbital parameters stay coupled
-    if tab is not None and len(tab) > 0:
-        for row in tab:
-            parsed = parse_toi_archive_row(row)
-            if parsed is not None:
-                targets.append(parsed)
-
-    # Step 4: Use verified fallback catalog when offline or empty
-    if len(targets) == 0:
+    # Step 2: Return verified fallback catalog immediately when offline
+    if offline:
         fallback_catalog = get_verified_toi_fallback()
         targets = fallback_catalog[:safe_limit]
+        _log_telemetry("TOI catalog loaded: " + str(len(targets)) + " targets (source=fallback)")
+        return targets
 
-    return targets[:safe_limit]
+    # Step 3: Load from fresh 24-hour CSV cache or live ExoFOP download
+    return _fetch_exofop_toi_catalog(limit=safe_limit, source_url=EXOFOP_TOI_CSV_URL, cache_path=cache_path)
 
 
 # ---------------------------------------------------------------------
@@ -1068,8 +1186,104 @@ def fetch_sector_manifest_urls(sector, offset=0, count=15, offline=False, datase
 
 
 # ---------------------------------------------------------------------
+# NAME: MAST CAOM TESS Light Curve Row Query Helper
+# FORMULA: Mast.Caom.Filtered(target_name=tic, obs_collection=TESS, timeseries)
+# WHAT IT DOES: Queries MAST CAOM JSON API via DoH curl and logs failures
+# HOW IT HELPS: Shares DoH-enabled MAST lookup across TOI and multi-sector tools
+# QUANTITIES:
+#   tic_num     : Numeric TESS Input Catalog star ID (integer)
+#   timeout_sec : Request timeout in seconds (integer, s)
+#   rows        : List of CAOM data row dicts or None on failure
+# ---------------------------------------------------------------------
+def _query_mast_caom_tess_lc_rows(tic_num, timeout_sec=15):
+    global LAST_MAST_ERROR
+    LAST_MAST_ERROR = ""
+
+    req_obj = {
+        "service": "Mast.Caom.Filtered",
+        "format": "json",
+        "params": {
+            "columns": "obs_id,sequence_number,dataURL,dataproduct_type,dataRights",
+            "filters": [
+                {"paramName": "target_name", "values": [str(tic_num)]},
+                {"paramName": "obs_collection", "values": ["TESS"]},
+                {"paramName": "dataproduct_type", "values": ["timeseries"]}
+            ]
+        }
+    }
+    post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
+    safe_t = max(2, int(timeout_sec))
+    timeout_str = str(safe_t)
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "-D",
+        "/dev/stderr",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        timeout_str,
+        "-X",
+        "POST",
+        "-d",
+        post_body,
+        "https://mast.stsci.edu/api/v0/invoke"
+    ]
+
+    try:
+        proc = run_curl_with_dns_fallback(cmd, safe_t, text_mode=False)
+        rc = int(proc.returncode)
+        http_code = _extract_http_status_from_headers(proc.stderr)
+        raw_txt = _decode_proc_text(proc.stdout).strip()
+    except Exception as err:
+        err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (exception: " + str(err) + ")"
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
+        return None
+
+    if rc != 0 or http_code >= 400:
+        err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (rc=" + str(rc) + ", http=" + str(http_code) + ")"
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
+        return None
+
+    if len(raw_txt) == 0:
+        err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (rc=" + str(rc) + ", http=" + str(http_code) + ", empty body)"
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
+        return None
+
+    try:
+        payload = json.loads(raw_txt)
+    except Exception as json_err:
+        err_msg = (
+            "MAST lookup failed for TIC_"
+            + str(tic_num)
+            + " (rc="
+            + str(rc)
+            + ", http="
+            + str(http_code)
+            + ", JSON error: "
+            + str(json_err)
+            + ")"
+        )
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
+        return None
+
+    if not isinstance(payload, dict) or "data" not in payload or not isinstance(payload.get("data"), list):
+        err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (rc=" + str(rc) + ", http=" + str(http_code) + ", invalid payload)"
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
+        return None
+
+    return payload.get("data", [])
+
+
+# ---------------------------------------------------------------------
 # NAME: MAST Single-Star FITS URL Resolver
-# FORMULA: uri = product["dataURI"]
+# FORMULA: uri = product["dataURL"]
 # WHAT IT DOES: Finds one public TESS 1D light curve FITS URL for a TIC ID
 # HOW IT HELPS: Streams real NASA TOI light curves into RAM for sibling search
 # QUANTITIES:
@@ -1077,9 +1291,15 @@ def fetch_sector_manifest_urls(sector, offset=0, count=15, offline=False, datase
 #   fits_url : Direct HTTPS download link for light curve FITS or empty string
 # ---------------------------------------------------------------------
 def resolve_tic_fits_url(tic_id, preferred_sector=0):
+    global LAST_MAST_ERROR
+    LAST_MAST_ERROR = ""
+
     # Step 1: Extract numeric TIC identifier
-    clean_id = str(tic_id).strip().replace("TIC", "").replace("_", "")
-    if not clean_id.isdigit():
+    tic_num = _extract_tic_number(tic_id)
+    if tic_num <= 0:
+        err_msg = "MAST lookup failed for " + str(tic_id) + " (invalid TIC ID)"
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
         return ""
 
     try:
@@ -1087,41 +1307,50 @@ def resolve_tic_fits_url(tic_id, preferred_sector=0):
     except Exception:
         pref_sec = 0
 
-    # Step 2: Query MAST observations preferring selected sector if provided
-    fits_url = ""
-    try:
-        from astroquery.mast import Observations
-        Observations.TIMEOUT = 10
-        obs = None
-        if pref_sec > 0:
-            obs = Observations.query_criteria(
-                obs_collection="TESS",
-                target_name=clean_id,
-                dataproduct_type="timeseries",
-                sequence_number=pref_sec
-            )
-        if obs is None or len(obs) == 0:
-            obs = Observations.query_criteria(
-                obs_collection="TESS",
-                target_name=clean_id,
-                dataproduct_type="timeseries"
-            )
-        if len(obs) > 0:
-            products = Observations.get_product_list(obs[:3])
-            for row in products:
-                fname = str(row["productFilename"])
-                rights = str(row["dataRights"])
-                if fname.endswith("_lc.fits") and rights == "PUBLIC":
-                    data_uri = str(row["dataURI"])
-                    fits_url = (
-                        "https://mast.stsci.edu/api/v0.1/Download/file?uri="
-                        + urllib.parse.quote(data_uri)
-                    )
-                    break
-    except Exception as err:
-        print("MAST URL resolve skipped (offline or timeout):", err)
+    # Step 2: Query MAST CAOM API via DoH-enabled curl helper
+    rows = _query_mast_caom_tess_lc_rows(tic_num, timeout_sec=15)
+    if rows is None:
+        return ""
 
-    return fits_url
+    # Step 3: Select public SPOC _lc.fits matching preferred sector or newest sector
+    best_url = ""
+    best_sec = -1
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rights = str(row.get("dataRights", "")).strip().upper()
+        if len(rights) > 0 and rights != "PUBLIC":
+            continue
+        data_uri = str(row.get("dataURL", "")).strip()
+        low_uri = data_uri.lower()
+        if not low_uri.endswith("_lc.fits"):
+            continue
+        if low_uri.endswith("fast-lc.fits"):
+            continue
+
+        try:
+            sec_num = int(row.get("sequence_number", 0))
+        except Exception:
+            sec_num = 0
+
+        if data_uri.startswith("http://") or data_uri.startswith("https://"):
+            cand_url = data_uri
+        else:
+            cand_url = "https://mast.stsci.edu/api/v0.1/Download/file?uri=" + urllib.parse.quote(data_uri)
+
+        if pref_sec > 0 and sec_num == pref_sec:
+            return cand_url
+
+        if len(best_url) == 0 or sec_num > best_sec:
+            best_url = cand_url
+            best_sec = sec_num
+
+    if len(best_url) == 0:
+        err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (rc=0, http=200, no public _lc.fits)"
+        LAST_MAST_ERROR = err_msg
+        _log_telemetry(err_msg)
+
+    return best_url
 
 
 def _parse_exofop_toi_csv_rows(csv_text, limit=20):
@@ -1155,8 +1384,16 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
             epoch_btjd = mid_val
 
         dep_ppm = safe_float_cell(row.get("Depth (ppm)", row.get("pl_trandep")), 1000.0)
-        ra_deg = safe_float_cell(row.get("RA", row.get("ra")), 0.0)
-        dec_deg = safe_float_cell(row.get("Dec", row.get("dec")), 0.0)
+        raw_ra = row.get("RA", row.get("ra"))
+        raw_dec = row.get("Dec", row.get("dec"))
+        if raw_ra is not None and ":" in str(raw_ra):
+            ra_deg = _hms_to_deg(raw_ra)
+        else:
+            ra_deg = safe_float_cell(raw_ra, 0.0)
+        if raw_dec is not None and ":" in str(raw_dec):
+            dec_deg = _dms_to_deg(raw_dec)
+        else:
+            dec_deg = safe_float_cell(raw_dec, 0.0)
         teff_k = safe_float_cell(row.get("Stellar Eff Temp (K)", row.get("st_teff")), 0.0)
         rstar_sun = safe_float_cell(row.get("Stellar Radius (R_Sun)", row.get("st_rad")), 0.0)
         disp_str = str(row.get("TFOPWG Disposition", row.get("tfopwg_disp", "PC"))).strip()
@@ -1201,10 +1438,10 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
 #   offline     : Use vetted offline fallback catalog when True (boolean)
 #   targets     : List of TOI target dictionaries (list)
 # ---------------------------------------------------------------------
-def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=False):
+def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=False, cache_path=None):
     safe_limit = max(1, int(limit))
     if offline:
-        return fetch_toi_target_catalog(limit=safe_limit, offline=True)
+        return fetch_toi_target_catalog(limit=safe_limit, offline=True, cache_path=cache_path)
 
     clean_ds = str(dataset_url).strip()
 
@@ -1226,46 +1463,45 @@ def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=Fa
                 tid_strs.append(str(t_num))
 
         if len(tid_strs) > 0:
-            select_cols = "tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
-            where_in = "tid in (" + ",".join(tid_strs[:60]) + ")"
-            tab = query_exoplanet_archive("toi", select_cols, where_in)
+            cache_file = _resolve_toi_cache_path(cache_path)
+            cached_all = _load_fresh_toi_cache(cache_file, limit=20000)
             matched = []
-            if tab is not None and len(tab) > 0:
-                for row in tab:
-                    parsed = parse_toi_archive_row(row)
-                    if parsed is not None:
-                        tid_int = int(parsed.get("tid", 0))
-                        if tid_int in url_by_tid:
-                            parsed["fits_url"] = url_by_tid[tid_int]
-                        matched.append(parsed)
+            if len(cached_all) > 0:
+                for c_item in cached_all:
+                    tid_int = int(c_item.get("tid", 0))
+                    if tid_int in url_by_tid:
+                        c_copy = dict(c_item)
+                        c_copy["fits_url"] = url_by_tid[tid_int]
+                        matched.append(c_copy)
                         if len(matched) >= safe_limit:
                             break
-            if len(matched) > 0:
-                return matched
+                if len(matched) > 0:
+                    _log_telemetry("TOI catalog loaded: " + str(len(matched)) + " targets (source=cache)")
+                    return matched
+            else:
+                select_cols = "tid,toi,ra,dec,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,st_teff,st_rad,tfopwg_disp"
+                where_in = "tid in (" + ",".join(tid_strs[:60]) + ")"
+                tab = query_exoplanet_archive("toi", select_cols, where_in)
+                if tab is not None and len(tab) > 0:
+                    for row in tab:
+                        parsed = parse_toi_archive_row(row)
+                        if parsed is not None:
+                            tid_int = int(parsed.get("tid", 0))
+                            if tid_int in url_by_tid:
+                                parsed["fits_url"] = url_by_tid[tid_int]
+                            matched.append(parsed)
+                            if len(matched) >= safe_limit:
+                                break
+                if len(matched) > 0:
+                    _log_telemetry("TOI catalog loaded: " + str(len(matched)) + " targets (source=live)")
+                    return matched
 
-    # Step 2: Query attached ExoFOP-TESS live TOI CSV URL when selected
+    # Step 2: Query attached ExoFOP-TESS live TOI CSV URL with 24h local cache
     if "exofop.ipac.caltech.edu" in clean_ds and "download_toi.php" in clean_ds:
-        cmd = [
-            "curl",
-            "-s",
-            "-L",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            clean_ds
-        ]
-        try:
-            proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
-            if proc.returncode == 0 and proc.stdout:
-                exofop_targets = _parse_exofop_toi_csv_rows(proc.stdout, limit=safe_limit)
-                if len(exofop_targets) > 0:
-                    return exofop_targets
-        except Exception:
-            pass
+        return _fetch_exofop_toi_catalog(limit=safe_limit, source_url=clean_ds, cache_path=cache_path)
 
-    # Step 3: Fall back to NASA Exoplanet Archive TOI query
-    return fetch_toi_target_catalog(limit=safe_limit, offline=False)
+    # Step 3: Fall back to cached or live ExoFOP-TESS TOI catalog
+    return fetch_toi_target_catalog(limit=safe_limit, offline=False, cache_path=cache_path)
 
 
 # ---------------------------------------------------------------------
@@ -1293,6 +1529,8 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
         "curl",
         "-s",
         "-L",
+        "-D",
+        "/dev/stderr",
         "--connect-timeout",
         timeout_str,
         "--max-time",
@@ -1302,16 +1540,23 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
 
     # Step 2: Execute bounded curl call with bounded retries on network timeout
     attempts = max(1, int(max_retries))
+    last_err = ""
     for _ in range(attempts):
         try:
             proc = run_curl_with_dns_fallback(cmd, int(timeout_s), text_mode=True)
-            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
-                payload = json.loads(proc.stdout)
+            http_code = _extract_http_status_from_headers(proc.stderr)
+            out_txt = _decode_proc_text(proc.stdout).strip()
+            if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt) > 0:
+                payload = json.loads(out_txt)
                 if isinstance(payload, dict) and "data" in payload:
                     return payload
-        except Exception:
-            pass
+                last_err = "missing data key (rc=" + str(proc.returncode) + ", http=" + str(http_code) + ")"
+            else:
+                last_err = "rc=" + str(proc.returncode) + ", http=" + str(http_code)
+        except Exception as tap_err:
+            last_err = str(tap_err)
 
+    _log_telemetry("TAP JSON query failed for " + str(endpoint_url) + " (" + last_err + ")")
     return None
 
 
@@ -1527,7 +1772,8 @@ def _extract_exofop_js_array(raw_html, var_name):
         parsed_obj, _ = decoder.raw_decode(raw_html, start_idx)
         if isinstance(parsed_obj, list):
             return parsed_obj
-    except Exception:
+    except Exception as js_err:
+        _log_telemetry("ExoFOP JS array parse failed for " + str(var_name) + ": " + str(js_err))
         return []
     return []
 
@@ -1566,6 +1812,8 @@ def query_exofop_tess(tic_id, period_d=0.0):
         "curl",
         "-s",
         "-L",
+        "-D",
+        "/dev/stderr",
         "--connect-timeout",
         "10",
         "--max-time",
@@ -1575,16 +1823,21 @@ def query_exofop_tess(tic_id, period_d=0.0):
 
     # Step 2: Fetch ExoFOP target page via curl with two bounded attempts
     raw_text = ""
+    last_exo_err = ""
     for _ in range(2):
         try:
             proc = run_curl_with_dns_fallback(cmd, 10, text_mode=True)
-            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
-                raw_text = proc.stdout
+            http_code = _extract_http_status_from_headers(proc.stderr)
+            out_txt = _decode_proc_text(proc.stdout)
+            if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt.strip()) > 0:
+                raw_text = out_txt
                 break
-        except Exception:
-            pass
+            last_exo_err = "rc=" + str(proc.returncode) + ", http=" + str(http_code)
+        except Exception as exo_err:
+            last_exo_err = str(exo_err)
 
     if len(raw_text) == 0:
+        _log_telemetry("ExoFOP target query failed for TIC_" + str(tic_num) + " (" + last_exo_err + ")")
         return "catalog_offline"
 
     # Step 3: Decode JSON or ExoFOP embedded AG-Grid rowData payloads
@@ -1728,57 +1981,17 @@ def fetch_other_tess_sector_urls(tic_id, current_sector, max_sectors=3):
         lim = 3
 
     # Step 2: Query MAST CAOM JSON API for TESS time-series observations
-    req_obj = {
-        "service": "Mast.Caom.Filtered",
-        "format": "json",
-        "params": {
-            "columns": "obs_id,sequence_number,dataURL,dataproduct_type",
-            "filters": [
-                {"paramName": "target_name", "values": [str(tic_num)]},
-                {"paramName": "obs_collection", "values": ["TESS"]},
-                {"paramName": "dataproduct_type", "values": ["timeseries"]}
-            ]
-        }
-    }
-    post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "12",
-        "-X",
-        "POST",
-        "-d",
-        post_body,
-        "https://mast.stsci.edu/api/v0/invoke"
-    ]
-
-    payload = None
-    for _ in range(2):
-        try:
-            proc = run_curl_with_dns_fallback(cmd, 12, text_mode=True)
-            if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
-                candidate_json = json.loads(proc.stdout)
-                if isinstance(candidate_json, dict) and "data" in candidate_json:
-                    payload = candidate_json
-                    break
-        except Exception:
-            pass
-
-    if payload is None:
-        return []
-
-    rows = payload.get("data", [])
-    if not isinstance(rows, list) or len(rows) == 0:
+    rows = _query_mast_caom_tess_lc_rows(tic_num, timeout_sec=12)
+    if rows is None or len(rows) == 0:
         return []
 
     # Step 3: Filter distinct non-current SPOC 2-minute _lc.fits sectors
     by_sector = {}
     for row in rows:
         if not isinstance(row, dict):
+            continue
+        rights = str(row.get("dataRights", "")).strip().upper()
+        if len(rights) > 0 and rights != "PUBLIC":
             continue
         try:
             sec_num = int(row.get("sequence_number", 0))
@@ -1904,6 +2117,8 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count, provenance_list=N
         "curl",
         "-s",
         "-L",
+        "-D",
+        "/dev/stderr",
         "--connect-timeout",
         "6",
         "--max-time",
@@ -1917,8 +2132,19 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count, provenance_list=N
     rows_out = []
     try:
         proc = run_curl_with_dns_fallback(cmd, 6, text_mode=True)
-        if proc.returncode == 0 and proc.stdout and len(proc.stdout.strip()) > 0:
-            payload = json.loads(proc.stdout)
+        http_code = _extract_http_status_from_headers(proc.stderr)
+        out_txt = _decode_proc_text(proc.stdout).strip()
+        if proc.returncode != 0 or http_code >= 400:
+            _log_telemetry(
+                "MAST HLSP CAOM query failed (rc="
+                + str(proc.returncode)
+                + ", http="
+                + str(http_code)
+                + ")"
+            )
+            return []
+        if len(out_txt) > 0:
+            payload = json.loads(out_txt)
             raw_data = payload.get("data", [])
             if isinstance(raw_data, list):
                 for row in raw_data:
@@ -1952,7 +2178,8 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count, provenance_list=N
                             "source": "hlsp_caom_api"
                         }
                     )
-    except Exception:
+    except Exception as hlsp_err:
+        _log_telemetry("MAST HLSP CAOM query failed: " + str(hlsp_err))
         return []
     return rows_out
 
@@ -2171,7 +2398,8 @@ def parse_hlsp_lightcurve(raw_bytes):
 
     try:
         hdulist = fits.open(stream)
-    except Exception:
+    except Exception as fits_err:
+        _log_telemetry("HLSP FITS open failed: " + str(fits_err))
         return None, None, None, {}
 
     if len(hdulist) < 2 or hdulist[1].data is None:

@@ -44,6 +44,71 @@ LOCAL_PID_DAEMON = config.LOCAL_PID_DAEMON
 PID_WORKER = config.PID_WORKER
 LOCAL_PID_WORKER = config.LOCAL_PID_WORKER
 AUTH_TOKEN_FILE = os.path.join(config.DATA_DIR, ".exo_daemon.token")
+_ACTIVE_WORKER_PROCS = []
+
+
+# ---------------------------------------------------------------------
+# NAME: Active Worker Process State Check
+# FORMULA: active = (status == "running") and is_pid_alive(pid)
+# WHAT IT DOES: Checks whether a worker process PID is currently running
+# HOW IT HELPS: Prevents concurrent worker scans from corrupting catalogs
+# QUANTITIES:
+#   pid_val : Candidate process identifier value (int or None)
+#   alive   : True when process exists and is not a zombie (boolean)
+# ---------------------------------------------------------------------
+def is_pid_alive(pid_val):
+    if pid_val is None or isinstance(pid_val, bool):
+        return False
+    try:
+        pid_int = int(pid_val)
+    except Exception:
+        return False
+    if pid_int <= 1:
+        return False
+
+    try:
+        os.kill(pid_int, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    stat_path = "/proc/" + str(pid_int) + "/stat"
+    if os.path.exists(stat_path):
+        try:
+            f_st = open(stat_path, "r", encoding="utf-8", errors="replace")
+            stat_txt = f_st.read()
+            f_st.close()
+            rp_idx = stat_txt.rfind(")")
+            if rp_idx >= 0:
+                rest = stat_txt[(rp_idx + 1):].strip()
+                if len(rest) > 0 and rest[0] in ("Z", "X"):
+                    return False
+        except Exception:
+            pass
+
+    return True
+
+
+def _reap_finished_workers():
+    kept = []
+    for proc_obj in _ACTIVE_WORKER_PROCS:
+        try:
+            if proc_obj.poll() is None:
+                kept.append(proc_obj)
+        except Exception:
+            pass
+    _ACTIVE_WORKER_PROCS[:] = kept
+
+
+def is_worker_scan_active():
+    _reap_finished_workers()
+    st = load_synchronized_state()
+    if str(st.get("status", "")).strip() != "running":
+        return False
+    return is_pid_alive(st.get("pid"))
 
 
 # ---------------------------------------------------------------------
@@ -942,6 +1007,14 @@ class ExoHandler(SimpleHTTPRequestHandler):
         return resolved, ""
 
     def _execute_scan_request(self, params):
+        if is_worker_scan_active():
+            err_obj = {
+                "error": "A discovery scan is already running. Wait for it to finish or click Stop Scan."
+            }
+            err_bytes = json.dumps(err_obj).encode("utf-8")
+            send_bytes_response(self, "application/json", err_bytes, status_code=409)
+            return
+
         resolved, err_msg = self._validate_and_resolve_scan(params)
         if resolved is None:
             send_bytes_response(self, "text/plain; charset=utf-8", err_msg.encode("utf-8"), status_code=400)
@@ -986,7 +1059,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
         if resolved["offline"]:
             cmd.append("--offline")
 
-        subprocess.Popen(cmd)
+        proc = subprocess.Popen(cmd)
+        worker_pid = getattr(proc, "pid", None)
+        if isinstance(worker_pid, int) and (not isinstance(worker_pid, bool)) and worker_pid > 1:
+            _ACTIVE_WORKER_PROCS.append(proc)
+            save_state_updates({"pid": worker_pid})
+
         msg = "OK: Worker scan launched (mode=" + resolved["mode"] + ", targets=" + str(resolved["targets"]) + ")\n"
         send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
 

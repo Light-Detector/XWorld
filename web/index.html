@@ -162,6 +162,7 @@
       flex: 1 1 auto;
     }
     .btn:active { opacity: 0.85; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-launch { background: #238636; }
     .btn-warn { background: #9e6a03; }
     .btn-muted { background: #30363d; }
@@ -322,7 +323,7 @@
       <div id="active-mast-url" class="active-url-bar">Active Dynamic MAST URL: Ready</div>
 
       <div class="btn-row">
-        <button class="btn btn-launch" type="button" onclick="launchScan()">Run Discovery Scan</button>
+        <button id="run-scan-btn" class="btn btn-launch" type="button" onclick="launchScan()">Run Discovery Scan</button>
         <button class="btn btn-warn" type="button" onclick="stopScan()">Stop Scan</button>
       </div>
 
@@ -525,6 +526,10 @@
       userChangedMode = true;
       userChangedDataset = true;
       formSyncedOnce = true;
+      var runBtn = document.getElementById("run-scan-btn");
+      if (runBtn) {
+        runBtn.disabled = true;
+      }
       var mode = document.getElementById("scan-mode").value;
       var entry = getSelectedDatasetEntry();
       var sector = entry ? entry.sector : 108;
@@ -553,13 +558,30 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       })
-        .then(function(r) { return r.text(); })
-        .then(function(msg) {
+        .then(function(r) {
+          return r.text().then(function(txt) {
+            return { ok: r.ok, status: r.status, text: txt };
+          });
+        })
+        .then(function(res) {
+          var msg = res.text;
+          if (!res.ok) {
+            try {
+              var parsed = JSON.parse(res.text);
+              if (parsed && parsed.error) {
+                msg = "Error (" + res.status + "): " + parsed.error;
+              }
+            } catch (e) {}
+          }
           var logBox = document.getElementById("worker-log");
           logBox.textContent = msg + "\n" + logBox.textContent;
+          refreshAll();
           setTimeout(refreshAll, 1000);
         })
         .catch(function(err) {
+          if (runBtn) {
+            runBtn.disabled = false;
+          }
           alert("Scan start failed: " + err);
         });
     }
@@ -608,12 +630,19 @@
         .then(function(st) {
           var badge = document.getElementById("status-badge");
           var detail = document.getElementById("status-detail");
+          var runBtn = document.getElementById("run-scan-btn");
           var statusText = String(st.status || "idle").toUpperCase();
           badge.textContent = "STATUS: " + statusText;
           if (st.status === "running") {
             badge.className = "badge badge-running";
+            if (runBtn) {
+              runBtn.disabled = true;
+            }
           } else {
             badge.className = "badge";
+            if (runBtn) {
+              runBtn.disabled = false;
+            }
           }
 
           var modeLabel = st.mode ? (" | Mode: " + st.mode) : "";
