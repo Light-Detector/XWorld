@@ -1739,6 +1739,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             os.path.join(BASE_DIR, "xworlds", "microlensing_math.py"),
             os.path.join(BASE_DIR, "xworlds", "data_fetch.py"),
             os.path.join(BASE_DIR, "xworlds", "export_tools.py"),
+            os.path.join(BASE_DIR, "xworlds", "vetting.py"),
             os.path.join(BASE_DIR, "server", "exo_worker.py"),
             os.path.join(BASE_DIR, "server", "exo_daemon.py"),
         ]
@@ -2397,6 +2398,331 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertIn('id="run-scan-btn"', ui_html)
         self.assertIn("runBtn.disabled = true", ui_html)
         self.assertIn("runBtn.disabled = false", ui_html)
+
+    def test_clear_log_endpoint_and_ui_button(self):
+        """Verify POST /api/clear-log truncates telemetry log without deleting science files."""
+        import http.server
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_log = exo_daemon.LOG_FILE
+            orig_worker_log = getattr(exo_daemon, "WORKER_TELEMETRY_LOG", "")
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            orig_exports = config.EXPORTS_DIR
+
+            exp_dir = os.path.join(tmp_d, "exports")
+            os.makedirs(exp_dir, exist_ok=True)
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            w_log_p = os.path.join(tmp_d, "worker_telemetry.log")
+            csv_p = os.path.join(tmp_d, "candidates.csv")
+            ecsv_p = os.path.join(tmp_d, "candidates_scientific.ecsv")
+            png_p = os.path.join(exp_dir, "keep_me.png")
+            fits_p = os.path.join(exp_dir, "keep_me.fits")
+
+            with open(log_p, "w", encoding="utf-8") as fl:
+                fl.write("old line 1\nold line 2\n")
+            with open(w_log_p, "w", encoding="utf-8") as fwl:
+                fwl.write("old telemetry 1\nold telemetry 2\n")
+            with open(csv_p, "w", encoding="utf-8") as fc:
+                fc.write("target,decision\nTIC_KEEP,planet_candidate\n")
+            with open(ecsv_p, "w", encoding="utf-8") as fe:
+                fe.write("# %ECSV 1.0\n")
+            with open(png_p, "wb") as fp:
+                fp.write(b"PNG")
+            with open(fits_p, "wb") as ff:
+                ff.write(b"SIMPLE")
+
+            try:
+                exo_daemon.LOG_FILE = log_p
+                exo_daemon.WORKER_TELEMETRY_LOG = w_log_p
+                exo_daemon.CANDIDATES_CSV = csv_p
+                exo_daemon.ECSV_FILE = ecsv_p
+                config.EXPORTS_DIR = exp_dir
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+                try:
+                    req = urllib.request.Request(base + "/api/clear-log", data=b"", method="POST")
+                    resp = urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(resp.status, 200)
+                    res_obj = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn("Telemetry log cleared by user.", res_obj.get("message", ""))
+
+                    with open(w_log_p, "r", encoding="utf-8") as fwl:
+                        lines_w = fwl.read().splitlines()
+                    self.assertEqual(len(lines_w), 1)
+                    self.assertTrue(lines_w[0].endswith("IST] Telemetry log cleared by user."))
+
+                    with open(log_p, "r", encoding="utf-8") as fl:
+                        lines_p = fl.read().splitlines()
+                    self.assertEqual(len(lines_p), 1)
+                    self.assertTrue(lines_p[0].endswith("IST] Telemetry log cleared by user."))
+
+                    # Science outputs must remain intact
+                    self.assertTrue(os.path.exists(csv_p))
+                    self.assertTrue(os.path.exists(ecsv_p))
+                    self.assertTrue(os.path.exists(png_p))
+                    self.assertTrue(os.path.exists(fits_p))
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.LOG_FILE = orig_log
+                if orig_worker_log:
+                    exo_daemon.WORKER_TELEMETRY_LOG = orig_worker_log
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+                config.EXPORTS_DIR = orig_exports
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn("/api/clear-log", ui_html)
+        self.assertIn("Clear Log", ui_html)
+
+    def test_candidate_bucket_classification_and_report_tabs(self):
+        """Verify positive/unsure/known/negative bucket classification and filter tabs."""
+        import tempfile
+
+        cases = [
+            ({"target": "TIC_LIVE_P", "decision": "planet_candidate", "simbad_type": "*", "vsx_type": "none", "exofop_status": "clear_novel"}, "positive"),
+            ({"target": "TIC_MONO_P", "decision": "monotransit_candidate", "simbad_type": "none", "vsx_type": "none", "exofop_status": "clear_novel"}, "positive"),
+            ({"target": "ROMAN_SIM_001", "decision": "microlensing_anomaly", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "positive"),
+            ({"target": "OGLE-2026-BLG-0002", "decision": "microlensing_wing_anomaly", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "positive"),
+            ({"target": "OGLE-FFP-1", "decision": "microlensing_ffp_candidate", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "positive"),
+            ({"target": "TIC_768070", "decision": "rejected_non_repeating", "simbad_type": "catalog_offline", "vsx_type": "catalog_offline", "exofop_status": "clear_novel"}, "unsure"),
+            ({"target": "TIC_6253850", "decision": "rejected_variable", "sde": "9.32", "oe_ratio": "0.754", "r_comp_rjup": "1.146", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "unsure"),
+            ({"target": "OGLE-2026-BLG-0020", "decision": "pspl_normal", "sde": "7.67", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "unsure"),
+            ({"target": "TIC_KNOWN_TOI", "decision": "rejected_alias", "simbad_type": "*", "vsx_type": "none", "exofop_status": "known_toi"}, "known"),
+            ({"target": "TIC_KNOWN_EP", "decision": "planet_candidate", "simbad_type": "*", "vsx_type": "EP (Known Exoplanet)", "exofop_status": "clear_novel"}, "known"),
+            ({"target": "TIC_KNOWN_EB", "decision": "rejected_known_binary", "simbad_type": "EB*", "vsx_type": "none", "exofop_status": "skipped"}, "known"),
+            ({"target": "TIC_NEG_1", "decision": "no_transit", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "negative"),
+            ({"target": "TIC_NEG_EB", "decision": "rejected_eclipsing_binary", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "negative"),
+            ({"target": "OGLE-2026-BLG-0001", "decision": "pspl_normal", "sde": "4.28", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "negative"),
+        ]
+        for rec, expected_bucket in cases:
+            self.assertEqual(export_tools.classify_candidate_bucket(rec), expected_bucket, rec["target"])
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            csv_p = os.path.join(tmp_d, "candidates.csv")
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            with open(log_p, "w", encoding="utf-8") as fl:
+                fl.write("[12:00:00 IST] Test log\n")
+            export_tools.save_candidates_csv_row(
+                csv_p, "ROMAN_SIM_001", 268.9, -28.1, 0.0, 12.0, 6.3, 1.1, 194.9,
+                "microlensing_anomaly", "none.png", "none.fits", scan_mode="microlensing",
+                simbad_type="skipped", vsx_type="skipped", exofop_status="skipped"
+            )
+            export_tools.save_candidates_csv_row(
+                csv_p, "TIC_6253850", 282.9, -53.0, 4184.6, 6.5, 0.007, 0.25, 9.32,
+                "rejected_variable", "none.png", "none.fits", oe_ratio=0.754, rstar_rsun=1.401,
+                r_comp_rjup=1.146, scan_mode="faint",
+                simbad_type="skipped", vsx_type="skipped", exofop_status="skipped"
+            )
+            export_tools.save_candidates_csv_row(
+                csv_p, "TIC_KNOWN_TOI", 120.0, -45.0, 1.0, 3.5, 0.01, 0.1, 11.0,
+                "rejected_alias", "none.png", "none.fits", scan_mode="sector",
+                simbad_type="*", vsx_type="none", exofop_status="known_toi"
+            )
+            export_tools.save_candidates_csv_row(
+                csv_p, "TIC_NEG_1", 120.0, -45.0, 1.0, 3.5, 0.001, 0.1, 4.2,
+                "no_transit", "none.png", "none.fits", scan_mode="sector",
+                simbad_type="skipped", vsx_type="skipped", exofop_status="skipped"
+            )
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_log = exo_daemon.LOG_FILE
+            try:
+                exo_daemon.CANDIDATES_CSV = csv_p
+                exo_daemon.LOG_FILE = log_p
+                report_html = exo_daemon.build_offline_report_html(relative_paths=False).decode("utf-8")
+                self.assertNotIn("fetch(", report_html)
+                self.assertIn("All (4)", report_html)
+                self.assertIn("Positives (1)", report_html)
+                self.assertIn("Unsure (1)", report_html)
+                self.assertIn("Known (1)", report_html)
+                self.assertIn("Negatives (1)", report_html)
+                self.assertIn("Benchmark", report_html)
+                self.assertIn("data-bucket='positive'", report_html)
+                self.assertIn("data-bucket='unsure'", report_html)
+                self.assertIn("data-bucket='known'", report_html)
+                self.assertIn("data-bucket='negative'", report_html)
+            finally:
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.LOG_FILE = orig_log
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        for tab_lbl in ("Positives", "Unsure", "Known", "Negatives", "Benchmark"):
+            self.assertIn(tab_lbl, ui_html)
+
+    def test_catalog_tap_simbad_get_nasa_doh_and_vizier_timeout(self):
+        """Verify SIMBAD GET+160-char 404 log, NASA Archive DoH query, and 20s VizieR timeout."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        class FakeProc:
+            def __init__(self, rc, out_txt, err_txt=""):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = err_txt
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_log = getattr(data_fetch, "_TELEMETRY_LOG_PATH", "")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            try:
+                data_fetch._ACTIVE_DOH_URL = ""
+                data_fetch.set_telemetry_log_path(log_p)
+
+                # 1. SIMBAD uses HTTP GET with lang=adql and logs first 160 chars on HTTP 404
+                body_404 = "<!doctype html><title>Page unavailable - CDS</title>" + ("X" * 220)
+                seen_simbad_cmds = []
+
+                def fake_simbad_run(cmd, **kwargs):
+                    seen_simbad_cmds.append(list(cmd))
+                    url_arg = cmd[-1]
+                    if "simbad.cds.unistra.fr" in url_arg:
+                        return FakeProc(0, body_404, "HTTP/1.1 404 Not Found\r\n")
+                    ok_json = json.dumps({"metadata": [{"name": "main_id"}, {"name": "otype"}], "data": [["V* Test", "EB*"]]})
+                    return FakeProc(0, ok_json, "HTTP/1.1 200 OK\r\n")
+
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_simbad_run):
+                    otype = data_fetch.query_simbad_otype(120.0, -45.0)
+                self.assertEqual(otype, "EB*")
+                self.assertIn("lang=adql", seen_simbad_cmds[0][-1])
+                self.assertIn("request=doQuery", seen_simbad_cmds[0][-1])
+                self.assertNotIn("-X", seen_simbad_cmds[0])
+
+                with open(log_p, "r", encoding="utf-8") as fl:
+                    log_txt = fl.read()
+                self.assertIn("http=404", log_txt)
+                self.assertIn("Page unavailable - CDS", log_txt)
+                self.assertNotIn("X" * 165, log_txt)
+
+                # 2. NASA Exoplanet Archive TAP routes via run_curl_with_dns_fallback (DoH on rc=6)
+                seen_nasa_cmds = []
+
+                def fake_nasa_run(cmd, **kwargs):
+                    seen_nasa_cmds.append(list(cmd))
+                    if "--doh-url" in cmd:
+                        return FakeProc(0, "pl_name\n\"TOI-1233 b\"\n", "HTTP/2 200\r\n")
+                    return FakeProc(6, "", "Could not resolve host")
+
+                data_fetch._ACTIVE_DOH_URL = ""
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_nasa_run):
+                    tab = data_fetch.query_exoplanet_archive("ps", "pl_name", "tic_id = 'TIC 260647166'")
+                self.assertIsNotNone(tab)
+                self.assertEqual(len(tab), 1)
+                self.assertFalse(data_fetch.check_nasa_tap_novelty("TIC_260647166"))
+
+                # 3. VizieR TAP uses 20s timeout
+                seen_vsx_cmds = []
+
+                def fake_vsx_run(cmd, **kwargs):
+                    seen_vsx_cmds.append(list(cmd))
+                    return FakeProc(0, json.dumps({"metadata": [{"name": "Type"}], "data": []}), "HTTP/1.1 200\r\n")
+
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_vsx_run):
+                    data_fetch.query_vsx_type(120.0, -45.0)
+                self.assertIn("20", seen_vsx_cmds[0])
+            finally:
+                data_fetch._ACTIVE_DOH_URL = orig_active
+                data_fetch.set_telemetry_log_path(orig_log)
+
+    def test_vetting_centroid_before_stage_d_edge_trim_rstar_and_sharpness(self):
+        """Verify centroid gate blocks Stage D, 0.25d edge trim, rstar<=0 sanitization, and sharpness."""
+        import tempfile
+        from unittest.mock import patch
+        from astropy.table import Table
+
+        # 1. Centroid-shift > 5 sigma (even small px shift) skips Stage D/E1/E2 for periodic & mono
+        rng = np.random.RandomState(23)
+        t, f = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0012)
+        err = np.full_like(f, 0.0012, dtype=np.float64)
+        shifted_tr = (t - 1.25) + (0.5 * 3.52)
+        phase_tr = np.mod(shifted_tr, 3.52) - (0.5 * 3.52)
+        in_tr = (np.abs(phase_tr) <= 0.06)
+
+        c1 = 100.0 + rng.normal(0.0, 0.002, len(t))
+        c2 = 200.0 + rng.normal(0.0, 0.002, len(t))
+        # Small pixel shift (0.03 px < 0.05 px) yet huge >10 sigma offset like TIC_768070
+        c1[in_tr] += 0.03
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta_neg_r = {
+                "ra": 74.76,
+                "dec": -28.89,
+                "teff": 5800.0,
+                "rstar": -1.0,
+                "sector": 108,
+                "ticid": 768070,
+                "mom_centr1": c1,
+                "mom_centr2": c2
+            }
+            with patch.object(data_fetch, "query_simbad_otype", side_effect=AssertionError("Stage D must skip")) as m_sim, \
+                 patch.object(data_fetch, "query_vsx_type", side_effect=AssertionError("Stage D must skip")) as m_vsx, \
+                 patch.object(data_fetch, "query_exofop_tess", side_effect=AssertionError("Stage E1 must skip")) as m_exo, \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", side_effect=AssertionError("Stage E2 must skip")) as m_sec:
+                verdict = exo_worker.evaluate_transit_signal(
+                    "TIC_768070", meta_neg_r, t, f, err, out_paths, scan_mode="sector", offline=False
+                )
+            self.assertEqual(verdict, "rejected_background_eb")
+            m_sim.assert_not_called()
+            m_vsx.assert_not_called()
+            m_exo.assert_not_called()
+            m_sec.assert_not_called()
+
+            # 2. Negative rstar_rsun (-1.0) must sanitize to 0.0 in CSV and ECSV
+            tab = Table.read(out_paths["candidates_ecsv"], format="ascii.ecsv")
+            self.assertEqual(float(tab["rstar_rsun"][0]), 0.0)
+
+        # 3. 0.25d edge trim removes spacecraft gap edges from each orbit segment
+        t_seg1 = np.linspace(4180.0, 4185.0, 300)
+        t_seg2 = np.linspace(4186.0, 4192.0, 300)
+        t_gap = np.concatenate([t_seg1, t_seg2])
+        f_gap = np.ones_like(t_gap)
+        e_gap = np.full_like(t_gap, 0.001)
+        tc_gap, _, _ = transit_math.clean_tess_outliers_and_gaps(t_gap, f_gap, e_gap)
+        self.assertGreaterEqual(float(tc_gap[0]), 4180.25)
+        self.assertLessEqual(float(tc_gap[-1]), 4191.75)
+        left_seg = tc_gap[tc_gap < 4185.5]
+        right_seg = tc_gap[tc_gap > 4185.5]
+        self.assertLessEqual(float(left_seg[-1]), 4184.75)
+        self.assertGreaterEqual(float(right_seg[0]), 4186.25)
+
+        # 4. Clean flat-bottom transit with box_sharpness in 1.26-1.34 and raw_var <= 1.5 is NOT rejected_variable
+        t_syn = np.linspace(0.0, 27.0, 3888)
+        f_syn = np.ones_like(t_syn)
+        p_syn = 4.0
+        t0_syn = 1.5
+        dur_syn = 0.16
+        ph_syn = np.abs(t_syn - (t0_syn + (np.round((t_syn - t0_syn) / p_syn) * p_syn)))
+        f_syn[ph_syn <= (dur_syn * 0.20)] = 0.985
+        f_syn[(ph_syn > (dur_syn * 0.20)) & (ph_syn <= (dur_syn * 0.50))] = 0.990
+        rng_syn = np.random.RandomState(99)
+        f_syn = f_syn + rng_syn.normal(0.0, 0.0012, len(t_syn))
+        # Modest baseline ripple keeping raw_var <= 1.5 while testing sharpness calibration
+        f_syn = f_syn + (0.0012 * np.sin((2.0 * np.pi * t_syn) / 2.5))
+        sharp_syn, _ = transit_math.calc_box_sharpness(t_syn, f_syn, p_syn, t0_syn, dur_syn)
+        self.assertGreaterEqual(sharp_syn, 1.2)
+        with tempfile.TemporaryDirectory() as tmp_d2:
+            out_p2 = exo_worker.build_output_paths(tmp_d2)
+            meta_syn = {"ra": 10.0, "dec": 20.0, "teff": 5500.0, "rstar": -1.0, "sector": 108, "ticid": 888999}
+            v_syn = exo_worker.evaluate_transit_signal(
+                "TIC_SHARP_SYN", meta_syn, t_syn, f_syn, np.full_like(t_syn, 0.0012),
+                out_p2, scan_mode="sector", offline=True
+            )
+            self.assertNotEqual(v_syn, "rejected_variable")
+            self.assertEqual(v_syn, "planet_candidate")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,452 @@
+# =====================================================================
+# FILE: vetting.py
+# WHAT IT IS: Pure standard-library candidate bucketing and report module
+# WHAT IT DOES: Sanitizes radii, classifies buckets, and builds offline HTML
+# HOW IT HELPS: Shares clean vetting rules across daemon and science workers
+# =====================================================================
+
+import os
+import math
+import html
+import base64
+
+_NEUTRAL_CATALOG_TOKENS = (
+    "",
+    "none",
+    "skipped",
+    "catalog_offline",
+    "unknown",
+    "clear_novel"
+)
+
+_NEUTRAL_SIMBAD_TOKENS = (
+    "",
+    "none",
+    "skipped",
+    "catalog_offline",
+    "unknown",
+    "clear_novel",
+    "*",
+    "star"
+)
+
+_KNOWN_DECISION_TOKENS = (
+    "known_exoplanet",
+    "known_toi",
+    "known_eb",
+    "known_variable",
+    "known_fp",
+    "known_ctoi_match",
+    "rejected_known_binary",
+    "rejected_known_variable",
+    "rejected_exofop_fp"
+)
+
+_POSITIVE_DECISION_TOKENS = (
+    "planet_candidate",
+    "sibling_candidate",
+    "monotransit_candidate",
+    "microlensing_anomaly",
+    "microlensing_wing_anomaly",
+    "microlensing_ffp_candidate",
+    "ffp_candidate",
+    "anomaly_candidate"
+)
+
+
+# ---------------------------------------------------------------------
+# NAME: Float Parsing Helper
+# FORMULA: val = float(raw_val) if finite else default_val
+# WHAT IT DOES: Converts candidate metric strings into safe finite floats
+# HOW IT HELPS: Prevents ValueError crashes on missing or non-numeric cells
+# QUANTITIES:
+#   raw_val     : Input string, float, integer, or None
+#   default_val : Fallback float when conversion fails (float)
+#   parsed      : Finite floating-point result (float)
+# ---------------------------------------------------------------------
+def _safe_float(raw_val, default_val=0.0):
+    if raw_val is None:
+        return float(default_val)
+    text = str(raw_val).strip()
+    if len(text) == 0:
+        return float(default_val)
+    try:
+        parsed = float(text)
+    except Exception:
+        return float(default_val)
+    if not math.isfinite(parsed):
+        return float(default_val)
+    return parsed
+
+
+# ---------------------------------------------------------------------
+# NAME: Stellar Radius Sanitizer
+# FORMULA: clean_r = rstar if (finite(rstar) and rstar > 0.0) else 0.0
+# WHAT IT DOES: Clamps missing or negative stellar radii to 0.0 R_Sun
+# HOW IT HELPS: Prevents invalid -1.0 R_Sun catalog metadata from breaking vetting
+# QUANTITIES:
+#   rstar_val : Raw stellar radius from FITS header or TOI table (float/str)
+#   clean_r   : Validated stellar radius in solar radii or 0.0 (float, R_Sun)
+# ---------------------------------------------------------------------
+def sanitize_stellar_radius(rstar_val):
+    # Step 1: Parse input safely and reject non-finite or non-positive values
+    val = _safe_float(rstar_val, 0.0)
+    if val <= 0.0:
+        return 0.0
+    return val
+
+
+# ---------------------------------------------------------------------
+# NAME: Benchmark Target Detector
+# FORMULA: is_bench = target.upper().startswith("ROMAN_SIM_")
+# WHAT IT DOES: Identifies synthetic Roman benchmark targets in result views
+# HOW IT HELPS: Adds a Benchmark badge so live positives stand out clearly
+# QUANTITIES:
+#   target_name : Candidate target identifier string (string)
+#   is_bench    : True when target is a Roman simulation benchmark (bool)
+# ---------------------------------------------------------------------
+def is_benchmark_target(target_name):
+    clean = str(target_name).strip().upper()
+    return clean.startswith("ROMAN_SIM_")
+
+
+# ---------------------------------------------------------------------
+# NAME: Candidate UI Bucket Classifier
+# FORMULA: bucket in ("positive", "unsure", "known", "negative")
+# WHAT IT DOES: Maps candidate decisions and catalog tags into four UI buckets
+# HOW IT HELPS: Keeps dashboard tabs and offline HTML report tabs identical
+# QUANTITIES:
+#   record : Normalized candidate dictionary from CSV or API JSON (dict)
+#   bucket : UI classification bucket string (string)
+# ---------------------------------------------------------------------
+def classify_candidate_bucket(record):
+    # Step 1: Extract normalized decision and catalog tag strings
+    dec = str(record.get("decision", "")).strip().lower()
+    simbad = str(record.get("simbad_type", "")).strip().lower()
+    vsx = str(record.get("vsx_type", "")).strip().lower()
+    exofop = str(record.get("exofop_status", "")).strip().lower()
+
+    # Step 2: Match known catalog entries across ExoFOP, VSX, SIMBAD, or decision
+    if dec in _KNOWN_DECISION_TOKENS:
+        return "known"
+    if exofop not in _NEUTRAL_CATALOG_TOKENS:
+        return "known"
+    if vsx not in _NEUTRAL_CATALOG_TOKENS:
+        return "known"
+    if simbad not in _NEUTRAL_SIMBAD_TOKENS:
+        return "known"
+
+    # Step 3: Route offline catalog verification rows into unsure bucket
+    if "catalog_offline" in (simbad, vsx, exofop):
+        return "unsure"
+
+    # Step 4: Match confirmed novel planet, monotransit, and microlensing positives
+    if dec in _POSITIVE_DECISION_TOKENS:
+        return "positive"
+
+    # Step 5: Route strong borderline TESS variables and OGLE high-SDE rows into unsure
+    sde_val = _safe_float(record.get("sde"), 0.0)
+    oe_val = _safe_float(record.get("oe_ratio"), 0.0)
+    r_comp_val = _safe_float(record.get("r_comp_rjup"), 0.0)
+
+    raw_var_ok = True
+    if "raw_var" in record and str(record.get("raw_var", "")).strip() != "":
+        raw_var_ok = (_safe_float(record.get("raw_var"), 0.0) <= 1.5)
+
+    if dec == "rejected_variable":
+        if sde_val >= 7.2 and oe_val >= 0.65 and r_comp_val > 0.0 and r_comp_val <= 2.5 and raw_var_ok:
+            return "unsure"
+
+    if dec == "pspl_normal" and sde_val >= 7.0:
+        return "unsure"
+
+    # Step 6: Default all remaining rejections and non-detections to negative
+    return "negative"
+
+
+# ---------------------------------------------------------------------
+# NAME: Static Offline HTML Discovery Report Builder
+# FORMULA: html_bytes = template(filter_tabs, cards_by_bucket, log).encode("utf-8")
+# WHAT IT DOES: Builds standalone mobile-ready HTML report with zero fetch calls
+# HOW IT HELPS: Enables offline inspection by Positives, Unsure, Known, Negatives
+# QUANTITIES:
+#   records        : Candidate record dictionaries ordered oldest-to-newest (list)
+#   telemetry_text : Complete worker telemetry log text (string)
+#   gen_time       : IST generation timestamp string (string)
+#   exports_dir    : Directory containing exported PNG/FITS files (string)
+#   relative_paths : True for ZIP relative exports/ paths, False for Base64 PNGs
+#   html_bytes     : UTF-8 encoded HTML document bytes (bytes)
+# ---------------------------------------------------------------------
+def build_offline_report_html_from_records(records, telemetry_text, gen_time, exports_dir, relative_paths=False):
+    # Step 1: Reverse records newest-first for report presentation
+    reversed_records = []
+    idx = len(records) - 1
+    while idx >= 0:
+        reversed_records.append(records[idx])
+        idx = (idx - 1)
+
+    bucket_counts = {
+        "all": len(reversed_records),
+        "positive": 0,
+        "unsure": 0,
+        "known": 0,
+        "negative": 0
+    }
+    cards_html = []
+
+    # Step 2: Render candidate cards tagged with bucket attributes and badges
+    for rec in reversed_records:
+        bucket = classify_candidate_bucket(rec)
+        if bucket in bucket_counts:
+            bucket_counts[bucket] = (bucket_counts[bucket] + 1)
+
+        target_raw = rec.get("target", "")
+        target_esc = html.escape(str(target_raw))
+        dec_raw = str(rec.get("decision", ""))
+        dec_esc = html.escape(dec_raw)
+        mode_raw = str(rec.get("scan_mode", ""))
+
+        card_cls = "card"
+        tag_cls = "tag"
+        if "planet" in dec_raw or "sibling" in dec_raw or "monotransit" in dec_raw or "ctoi" in dec_raw or "ffp" in dec_raw:
+            card_cls = "card card-planet"
+            tag_cls = "tag tag-planet"
+        elif "microlensing" in dec_raw or "anomaly" in dec_raw:
+            card_cls = "card card-anomaly"
+            tag_cls = "tag tag-anomaly"
+        elif bucket == "unsure":
+            card_cls = "card card-unsure"
+            tag_cls = "tag tag-unsure"
+        elif bucket == "known":
+            card_cls = "card card-known"
+            tag_cls = "tag tag-known"
+        elif "rejected" in dec_raw:
+            card_cls = "card card-rejected"
+            tag_cls = "tag tag-rejected"
+
+        is_micro = False
+        if "microlensing" in dec_raw or mode_raw in ("microlensing", "ogle") or "ffp" in dec_raw or "pspl" in dec_raw:
+            is_micro = True
+        elif "anomaly" in dec_raw and mode_raw not in ("sibling", "sector", "faint"):
+            is_micro = True
+
+        if is_micro:
+            try:
+                amp_val = float(rec["depth"])
+                peak_mag = (1.0 + amp_val)
+                amp_text = str(round(peak_mag, 2)) + "x Peak (+" + str(round(amp_val, 2)) + "x Amp)"
+            except Exception:
+                amp_text = html.escape(str(rec.get("depth", "")))
+            try:
+                anom_hr = (float(rec["duration_days"]) * 24.0)
+                dur_text = str(round(anom_hr, 2)) + " h"
+            except Exception:
+                dur_text = html.escape(str(rec.get("duration_days", "")))
+
+            lbl_p = "Timescale tE (d)"
+            lbl_d = "Magnification Peak"
+            lbl_dur = "Anomaly Duration"
+            lbl_sig = "Peak Deviation"
+            sig_val = html.escape(str(rec.get("sde", ""))) + " sigma"
+        else:
+            try:
+                dep_val = float(rec["depth"])
+                pct_val = round(dep_val * 100.0, 3)
+                ppm_val = int(round(dep_val * 1000000.0))
+                amp_text = str(pct_val) + "% (" + str(ppm_val) + " ppm)"
+            except Exception:
+                amp_text = html.escape(str(rec.get("depth", "")))
+            try:
+                dur_hr = (float(rec["duration_days"]) * 24.0)
+                dur_text = str(round(dur_hr, 2)) + " h"
+            except Exception:
+                dur_text = html.escape(str(rec.get("duration_days", "")))
+
+            lbl_p = "Period (d)"
+            lbl_d = "Transit Depth"
+            lbl_dur = "Duration"
+            lbl_sig = "BLS SDE"
+            sig_val = html.escape(str(rec.get("sde", "")))
+
+        img_name = os.path.basename(str(rec.get("image_path", "")))
+        fits_name = os.path.basename(str(rec.get("fits_path", "")))
+        img_html = ""
+        fits_html = ""
+
+        if relative_paths:
+            if len(img_name) > 0 and img_name != "none.png":
+                rel_img = "exports/" + html.escape(img_name)
+                img_html = "<img class='plot-img' src='" + rel_img + "' alt='Diagnostic Plot'>"
+            if len(fits_name) > 0 and fits_name != "none.fits":
+                rel_fits = "exports/" + html.escape(fits_name)
+                fits_html = "<a class='file-link' href='" + rel_fits + "'>Download HLSP FITS</a>"
+        else:
+            full_img_path = os.path.join(exports_dir, img_name)
+            if len(img_name) > 0 and os.path.exists(full_img_path):
+                f_img = open(full_img_path, "rb")
+                img_b64 = base64.b64encode(f_img.read()).decode("ascii")
+                f_img.close()
+                img_html = "<img class='plot-img' src='data:image/png;base64," + img_b64 + "' alt='Diagnostic Plot'>"
+            if len(fits_name) > 0:
+                fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
+
+        src_esc = html.escape(str(rec.get("hlsp_source", "none")))
+        if is_micro:
+            extra_metrics_html = ""
+        else:
+            rcomp_esc = html.escape(str(rec.get("r_comp_rjup", "0.0")))
+            simbad_esc = html.escape(str(rec.get("simbad_type", "none")))
+            vsx_esc = html.escape(str(rec.get("vsx_type", "none")))
+            exofop_esc = html.escape(str(rec.get("exofop_status", "none")))
+            msec_raw = str(rec.get("multisector_status", "none"))
+            xsec_raw = str(rec.get("extra_sectors_checked", "0"))
+            try:
+                xsec_n = int(float(xsec_raw))
+            except Exception:
+                xsec_n = 0
+            if xsec_n > 0:
+                msec_disp = msec_raw + " (" + str(xsec_n) + ")"
+            else:
+                msec_disp = msec_raw
+            msec_esc = html.escape(msec_disp)
+            extra_metrics_html = (
+                "<div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>"
+                + rcomp_esc
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>"
+                + simbad_esc
+                + " / "
+                + vsx_esc
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>"
+                + exofop_esc
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>"
+                + msec_esc
+                + "</span></div>"
+            )
+
+        benchmark_html = ""
+        if is_benchmark_target(target_raw):
+            benchmark_html = "<span class='tag tag-benchmark'>Benchmark</span>"
+
+        card_block = (
+            "<div class='" + card_cls + "' data-bucket='" + bucket + "'>"
+            + "<div class='card-header'>"
+            + "<div class='card-title'>" + target_esc + "</div>"
+            + "<div class='tag-group'>" + benchmark_html + "<span class='" + tag_cls + "'>" + dec_esc + "</span></div>"
+            + "</div>"
+            + "<div class='metrics-grid'>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_p + "</span><span class='metric-val'>" + html.escape(str(rec.get("period_days", ""))) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + html.escape(str(rec.get("t0_days", ""))) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_d + "</span><span class='metric-val'>" + amp_text + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_dur + "</span><span class='metric-val'>" + dur_text + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>" + lbl_sig + "</span><span class='metric-val'>" + sig_val + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + html.escape(str(rec.get("oe_ratio", ""))) + " | " + html.escape(str(rec.get("box_sharpness", ""))) + "</span></div>"
+            + extra_metrics_html
+            + "<div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + src_esc + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(str(rec.get("ra", ""))) + ", " + html.escape(str(rec.get("dec", ""))) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + html.escape(str(rec.get("teff_k", ""))) + "</span></div>"
+            + "</div>"
+            + img_html
+            + "<div class='card-links'>" + fits_html + "</div>"
+            + "</div>"
+        )
+        cards_html.append(card_block)
+
+    if len(cards_html) == 0:
+        cards_body = "<p class='subtitle'>No candidate rows in catalog.</p>"
+    else:
+        cards_body = "\n".join(cards_html)
+
+    tabs_html = (
+        "<div class='tabs-bar' role='tablist'>"
+        + "<button class='tab-btn active' data-filter='all' onclick=\"filterReportCards('all', this)\">All (" + str(bucket_counts["all"]) + ")</button>"
+        + "<button class='tab-btn' data-filter='positive' onclick=\"filterReportCards('positive', this)\">Positives (" + str(bucket_counts["positive"]) + ")</button>"
+        + "<button class='tab-btn' data-filter='unsure' onclick=\"filterReportCards('unsure', this)\">Unsure (" + str(bucket_counts["unsure"]) + ")</button>"
+        + "<button class='tab-btn' data-filter='known' onclick=\"filterReportCards('known', this)\">Known (" + str(bucket_counts["known"]) + ")</button>"
+        + "<button class='tab-btn' data-filter='negative' onclick=\"filterReportCards('negative', this)\">Negatives (" + str(bucket_counts["negative"]) + ")</button>"
+        + "</div>"
+    )
+
+    # Step 3: Wrap tabs, cards, log panel, and offline DOM filter script into HTML bytes
+    full_html = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>XWorlds Offline Discovery Report</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { background: #0d1117; color: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 12px; line-height: 1.4; }
+    .container { max-width: 960px; margin: 0 auto; }
+    h1 { color: #58a6ff; font-size: 20px; margin: 0 0 4px 0; }
+    .subtitle { color: #8b949e; font-size: 13px; margin: 0 0 12px 0; }
+    .tabs-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .tab-btn { background: #161b22; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .tab-btn.active { background: #1f6feb; color: #ffffff; border-color: #1f6feb; }
+    .card { background: #161b22; border: 1px solid #30363d; border-left: 4px solid #8b949e; border-radius: 8px; padding: 12px; margin-bottom: 14px; }
+    .card-planet { border-left-color: #3fb950; }
+    .card-anomaly { border-left-color: #f0883e; }
+    .card-unsure { border-left-color: #d29922; }
+    .card-known { border-left-color: #58a6ff; }
+    .card-rejected { border-left-color: #f85149; }
+    .card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+    .card-title { font-size: 15px; font-weight: 700; color: #f0f6fc; word-break: break-word; }
+    .tag-group { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; align-items: center; }
+    .tag { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; background: #30363d; color: #c9d1d9; white-space: nowrap; }
+    .tag-planet { background: #23863633; color: #3fb950; }
+    .tag-anomaly { background: #f0883e33; color: #f0883e; }
+    .tag-unsure { background: #d2992233; color: #e3b341; }
+    .tag-known { background: #1f6feb33; color: #79c0ff; }
+    .tag-rejected { background: #da363333; color: #f85149; }
+    .tag-benchmark { background: #6e40c933; color: #d2a8ff; border: 1px solid #6e40c9; }
+    .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-size: 12px; margin-bottom: 10px; }
+    .metric-item { background: #0d1117; border: 1px solid #21262d; border-radius: 4px; padding: 5px 7px; }
+    .metric-label { color: #8b949e; font-size: 10px; display: block; }
+    .metric-val { color: #f0f6fc; font-weight: 600; word-break: break-word; }
+    .plot-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid #30363d; display: block; margin-bottom: 8px; }
+    .file-link { color: #58a6ff; font-size: 12px; font-weight: 600; text-decoration: none; }
+    .log-details { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-top: 16px; }
+    .log-details summary { cursor: pointer; font-weight: 700; color: #58a6ff; font-size: 14px; }
+    .log-pre { background: #010409; border: 1px solid #30363d; border-radius: 6px; color: #8b949e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 10px; margin-top: 10px; max-height: 360px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>XWorlds Scientific Discovery Report</h1>
+    <p class="subtitle">Static Offline Export | Candidates: """ + str(len(reversed_records)) + """ | Generated: """ + html.escape(str(gen_time)) + """</p>
+    """ + tabs_html + """
+    <div id="cards-list">
+    """ + cards_body + """
+    </div>
+    <details class='log-details'>
+      <summary>Worker Telemetry Log</summary>
+      <pre class='log-pre'>""" + html.escape(str(telemetry_text)) + """</pre>
+    </details>
+  </div>
+  <script>
+    function filterReportCards(bucketName, btnEl) {
+      var btns = document.querySelectorAll('.tab-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.remove('active');
+      }
+      if (btnEl) {
+        btnEl.classList.add('active');
+      }
+      var cards = document.querySelectorAll('.card[data-bucket]');
+      for (var j = 0; j < cards.length; j++) {
+        var b = cards[j].getAttribute('data-bucket');
+        if (bucketName === 'all' || b === bucketName) {
+          cards[j].style.display = '';
+        } else {
+          cards[j].style.display = 'none';
+        }
+      }
+    }
+  </script>
+</body>
+</html>
+"""
+    html_bytes = full_html.encode("utf-8")
+    return html_bytes

@@ -19,7 +19,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from xworlds import config, data_fetch, transit_math, microlensing_math, export_tools
+from xworlds import config, data_fetch, transit_math, microlensing_math, export_tools, vetting
 
 
 # ---------------------------------------------------------------------
@@ -631,7 +631,7 @@ def evaluate_transit_signal(
     ra_deg = float(meta.get("ra", 0.0))
     dec_deg = float(meta.get("dec", 0.0))
     teff_k = float(meta.get("teff", 0.0))
-    rstar_sun = float(meta.get("rstar", 0.0))
+    rstar_sun = vetting.sanitize_stellar_radius(meta.get("rstar", 0.0))
     sector_num = int(meta.get("sector", 0))
     tic_num = int(meta.get("ticid", 0))
 
@@ -665,9 +665,21 @@ def evaluate_transit_signal(
         c2_work,
         in_transit_mask
     )
+    if ((not has_transit_sig) or (shift_sig <= 5.0)) and is_mono and mono_epoch > 0.0:
+        mono_tr_mask = (np.abs(t_work - mono_epoch) <= 0.15)
+        mono_sig, mono_px = transit_math.calc_centroid_shift_sigma(
+            c1_work,
+            c2_work,
+            mono_tr_mask
+        )
+        if mono_sig > shift_sig:
+            shift_sig = mono_sig
+            shift_px = mono_px
+            has_transit_sig = True
+
     is_strong_signal = ((best_sde > 7.2) or (best_depth > config.ECLIPSE_DEPTH_MAX))
-    is_bg_eb_raw = (shift_sig > 5.0 and shift_px > 0.05)
-    is_bg_eb = (has_transit_sig and is_strong_signal and is_bg_eb_raw)
+    is_bg_eb_raw = (shift_sig > 5.0)
+    is_bg_eb = (has_transit_sig and is_bg_eb_raw)
 
     # Step 7: Check masked TOI period aliases and shared batch monotransit epochs
     is_alias = False
@@ -721,13 +733,13 @@ def evaluate_transit_signal(
                 decision = "planet_candidate"
         else:
             decision = "anomaly_candidate"
-    elif is_mono and not is_inst_mono and not shared_epoch_glitch and (raw_var < 1.3 or sharpness > 2.4):
+    elif is_mono and not is_inst_mono and not shared_epoch_glitch and ((raw_var <= 1.5 and sharpness >= 1.2) or raw_var < 1.3 or sharpness > 2.4):
         decision = "monotransit_candidate"
     elif is_inst_mono:
         decision = "rejected_instrumental"
-    elif best_sde <= 7.2 and raw_var < 1.3:
+    elif best_sde <= 7.2 and raw_var <= 1.5:
         decision = "no_transit"
-    elif raw_var >= 1.3 or (best_sde > 7.2 and sharpness <= 2.4) or best_sde >= config.SDE_THRESHOLD:
+    elif raw_var > 1.5 or (best_sde > 7.2 and sharpness < 1.2):
         decision = "rejected_variable"
     else:
         decision = "no_transit"

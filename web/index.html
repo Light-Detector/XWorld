@@ -169,6 +169,50 @@
     .btn-ecsv { background: #6e40c9; }
     .btn-zip { background: #0e7490; }
     .btn-stop { background: #da3633; }
+    .btn-sm {
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      border-radius: 5px;
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      min-height: 28px;
+    }
+    .btn-sm:active { opacity: 0.85; }
+    .log-header-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin: 6px 0 4px 0;
+    }
+    .log-title {
+      font-size: 11px;
+      color: #8b949e;
+      font-weight: 600;
+    }
+    .tabs-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      background: #0d1117;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: #1f6feb;
+      color: #ffffff;
+      border-color: #1f6feb;
+    }
     .log-box {
       background: #010409;
       border: 1px solid #30363d;
@@ -193,6 +237,8 @@
     }
     .card-planet { border-left-color: #3fb950; }
     .card-anomaly { border-left-color: #f0883e; }
+    .card-unsure { border-left-color: #d29922; }
+    .card-known { border-left-color: #58a6ff; }
     .card-rejected { border-left-color: #f85149; }
     .card-header {
       display: flex;
@@ -207,6 +253,13 @@
       color: #f0f6fc;
       word-break: break-word;
     }
+    .tag-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      justify-content: flex-end;
+      align-items: center;
+    }
     .tag {
       display: inline-block;
       padding: 2px 7px;
@@ -219,7 +272,10 @@
     }
     .tag-planet { background: #23863633; color: #3fb950; }
     .tag-anomaly { background: #f0883e33; color: #f0883e; }
+    .tag-unsure { background: #d2992233; color: #e3b341; }
+    .tag-known { background: #1f6feb33; color: #79c0ff; }
     .tag-rejected { background: #da363333; color: #f85149; }
+    .tag-benchmark { background: #6e40c933; color: #d2a8ff; border: 1px solid #6e40c9; }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -341,11 +397,22 @@
         <button class="btn btn-stop" type="button" onclick="stopServer()">Stop Server</button>
       </div>
 
+      <div class="log-header-row">
+        <span class="log-title">Worker Telemetry Log</span>
+        <button id="clear-log-btn" class="btn-sm" type="button" onclick="clearLog()">Clear Log</button>
+      </div>
       <pre id="worker-log" class="log-box">Loading worker telemetry...</pre>
     </div>
 
     <div class="panel">
       <h2 class="panel-title">Discovery Candidates (<span id="cand-count">0</span>)</h2>
+      <div id="filter-tabs" class="tabs-bar" role="tablist">
+        <button class="tab-btn active" data-filter="all" type="button" onclick="setBucketFilter('all', this)">All (0)</button>
+        <button class="tab-btn" data-filter="positive" type="button" onclick="setBucketFilter('positive', this)">Positives (0)</button>
+        <button class="tab-btn" data-filter="unsure" type="button" onclick="setBucketFilter('unsure', this)">Unsure (0)</button>
+        <button class="tab-btn" data-filter="known" type="button" onclick="setBucketFilter('known', this)">Known (0)</button>
+        <button class="tab-btn" data-filter="negative" type="button" onclick="setBucketFilter('negative', this)">Negatives (0)</button>
+      </div>
       <div id="cards-container" class="cards-list">
         <p class="subtitle">Loading candidates catalog...</p>
       </div>
@@ -603,6 +670,13 @@
         .catch(function() {});
     }
 
+    function clearLog() {
+      fetch("/api/clear-log", { method: "POST" })
+        .then(function(r) { return r.json(); })
+        .then(function() { refreshLogs(); })
+        .catch(function() {});
+    }
+
     function restoreCards() {
       fetch("/api/restore")
         .then(function() { refreshAll(); })
@@ -674,118 +748,237 @@
         .catch(function() {});
     }
 
+    var activeBucketFilter = "all";
+    var cachedCandidateRecords = [];
+
+    function isBenchmarkTarget(targetName) {
+      return String(targetName || "").trim().toUpperCase().indexOf("ROMAN_SIM_") === 0;
+    }
+
+    function classifyCandidateBucket(item) {
+      var dec = String(item.decision || "").trim().toLowerCase();
+      var simbad = String(item.simbad_type || "").trim().toLowerCase();
+      var vsx = String(item.vsx_type || "").trim().toLowerCase();
+      var exofop = String(item.exofop_status || "").trim().toLowerCase();
+
+      var neutralCatalog = { "": true, "none": true, "skipped": true, "catalog_offline": true, "unknown": true, "clear_novel": true };
+      var neutralSimbad = { "": true, "none": true, "skipped": true, "catalog_offline": true, "unknown": true, "clear_novel": true, "*": true, "star": true };
+      var knownDecisions = {
+        "known_exoplanet": true, "known_toi": true, "known_eb": true,
+        "known_variable": true, "known_fp": true, "known_ctoi_match": true,
+        "rejected_known_binary": true, "rejected_known_variable": true, "rejected_exofop_fp": true
+      };
+      var positiveDecisions = {
+        "planet_candidate": true, "sibling_candidate": true, "monotransit_candidate": true,
+        "microlensing_anomaly": true, "microlensing_wing_anomaly": true,
+        "microlensing_ffp_candidate": true, "ffp_candidate": true, "anomaly_candidate": true
+      };
+
+      if (knownDecisions[dec] || !neutralCatalog[exofop] || !neutralCatalog[vsx] || !neutralSimbad[simbad]) {
+        return "known";
+      }
+      if (simbad === "catalog_offline" || vsx === "catalog_offline" || exofop === "catalog_offline") {
+        return "unsure";
+      }
+      if (positiveDecisions[dec]) {
+        return "positive";
+      }
+
+      var sdeVal = parseFloat(item.sde);
+      var oeVal = parseFloat(item.oe_ratio);
+      var rCompVal = parseFloat(item.r_comp_rjup);
+      if (isNaN(sdeVal)) { sdeVal = 0.0; }
+      if (isNaN(oeVal)) { oeVal = 0.0; }
+      if (isNaN(rCompVal)) { rCompVal = 0.0; }
+
+      var rawVarOk = true;
+      if (item.raw_var !== undefined && String(item.raw_var).trim() !== "") {
+        var rvVal = parseFloat(item.raw_var);
+        rawVarOk = (!isNaN(rvVal) && rvVal <= 1.5);
+      }
+
+      if (dec === "rejected_variable" && sdeVal >= 7.2 && oeVal >= 0.65 && rCompVal > 0.0 && rCompVal <= 2.5 && rawVarOk) {
+        return "unsure";
+      }
+      if (dec === "pspl_normal" && sdeVal >= 7.0) {
+        return "unsure";
+      }
+      return "negative";
+    }
+
+    function updateFilterTabCounts(counts) {
+      var tabSpecs = [
+        { key: "all", label: "All" },
+        { key: "positive", label: "Positives" },
+        { key: "unsure", label: "Unsure" },
+        { key: "known", label: "Known" },
+        { key: "negative", label: "Negatives" }
+      ];
+      for (var i = 0; i < tabSpecs.length; i++) {
+        var sp = tabSpecs[i];
+        var btn = document.querySelector("#filter-tabs .tab-btn[data-filter='" + sp.key + "']");
+        if (btn) {
+          btn.textContent = sp.label + " (" + String(counts[sp.key] || 0) + ")";
+        }
+      }
+    }
+
+    function setBucketFilter(bucketName, btnEl) {
+      activeBucketFilter = bucketName || "all";
+      var btns = document.querySelectorAll("#filter-tabs .tab-btn");
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.remove("active");
+      }
+      if (btnEl) {
+        btnEl.classList.add("active");
+      }
+      renderCandidateCards(cachedCandidateRecords);
+    }
+
+    function renderCandidateCards(records) {
+      var counts = { all: 0, positive: 0, unsure: 0, known: 0, negative: 0 };
+      var reversed = (records || []).slice().reverse();
+      var filtered = [];
+      for (var k = 0; k < reversed.length; k++) {
+        var rec = reversed[k];
+        var b = classifyCandidateBucket(rec);
+        counts.all += 1;
+        counts[b] = (counts[b] || 0) + 1;
+        if (activeBucketFilter === "all" || b === activeBucketFilter) {
+          filtered.push({ rec: rec, bucket: b });
+        }
+      }
+      updateFilterTabCounts(counts);
+      document.getElementById("cand-count").textContent = String(counts.all);
+
+      var container = document.getElementById("cards-container");
+      if (counts.all === 0) {
+        container.innerHTML = "<p class='subtitle'>No candidate records yet. Start a scan or click Restore Cards.</p>";
+        return;
+      }
+      if (filtered.length === 0) {
+        container.innerHTML = "<p class='subtitle'>No candidates in the selected filter tab.</p>";
+        return;
+      }
+
+      var maxCards = (activeBucketFilter === "all") ? 40 : 100;
+      var htmlOut = "";
+      for (var i = 0; i < Math.min(filtered.length, maxCards); i++) {
+        var item = filtered[i].rec;
+        var bucket = filtered[i].bucket;
+        var dec = item.decision || "";
+        var scanMode = item.scan_mode || "";
+        var cardClass = "card";
+        var tagClass = "tag";
+        if (dec.indexOf("planet") >= 0 || dec.indexOf("sibling") >= 0 || dec.indexOf("monotransit") >= 0 || dec.indexOf("ctoi") >= 0 || dec.indexOf("ffp") >= 0) {
+          cardClass += " card-planet";
+          tagClass += " tag-planet";
+        } else if (dec.indexOf("anomaly") >= 0 || dec.indexOf("microlensing") >= 0) {
+          cardClass += " card-anomaly";
+          tagClass += " tag-anomaly";
+        } else if (bucket === "unsure") {
+          cardClass += " card-unsure";
+          tagClass += " tag-unsure";
+        } else if (bucket === "known") {
+          cardClass += " card-known";
+          tagClass += " tag-known";
+        } else if (dec.indexOf("rejected") >= 0) {
+          cardClass += " card-rejected";
+          tagClass += " tag-rejected";
+        }
+
+        var isMicro = (dec.indexOf("microlensing") >= 0 || scanMode === "microlensing" || scanMode === "ogle" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanMode !== "sibling" && scanMode !== "sector" && scanMode !== "faint"));
+        var ampFloat = parseFloat(item.depth);
+        var durFloat = parseFloat(item.duration_days);
+        var depthDisplay = "";
+        var durDisplay = "";
+        var lblPeriod = "Period (d)";
+        var lblDepth = "Transit Depth";
+        var lblDur = "Duration";
+        var lblSig = "BLS SDE";
+        var sigDisplay = escapeHtml(item.sde);
+
+        if (isMicro) {
+          lblPeriod = "Timescale tE (d)";
+          lblDepth = "Magnification Peak";
+          lblDur = "Anomaly Duration";
+          lblSig = "Peak Deviation";
+          if (!isNaN(ampFloat)) {
+            var peakMag = (1.0 + ampFloat).toFixed(2);
+            depthDisplay = peakMag + "x Peak (+" + ampFloat.toFixed(2) + "x Amp)";
+          } else {
+            depthDisplay = escapeHtml(item.depth);
+          }
+          durDisplay = !isNaN(durFloat) ? ((durFloat * 24.0).toFixed(2) + " h") : escapeHtml(item.duration_days);
+          sigDisplay = escapeHtml(item.sde) + " sigma";
+        } else {
+          if (!isNaN(ampFloat)) {
+            depthDisplay = (ampFloat * 100.0).toFixed(3) + "% (" + Math.round(ampFloat * 1000000.0) + " ppm)";
+          } else {
+            depthDisplay = escapeHtml(item.depth);
+          }
+          durDisplay = !isNaN(durFloat) ? ((durFloat * 24.0).toFixed(2) + " h") : escapeHtml(item.duration_days);
+        }
+
+        var benchTag = isBenchmarkTarget(item.target) ? "<span class='tag tag-benchmark'>Benchmark</span>" : "";
+
+        htmlOut += "<div class='" + cardClass + "' data-bucket='" + bucket + "'>";
+        htmlOut += "  <div class='card-header'>";
+        htmlOut += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
+        htmlOut += "    <div class='tag-group'>" + benchTag + "<span class='" + tagClass + "'>" + escapeHtml(dec) + "</span></div>";
+        htmlOut += "  </div>";
+        htmlOut += "  <div class='metrics-grid'>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblPeriod + "</span><span class='metric-val'>" + escapeHtml(item.period_days) + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + escapeHtml(item.t0_days) + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDepth + "</span><span class='metric-val'>" + depthDisplay + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDur + "</span><span class='metric-val'>" + durDisplay + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblSig + "</span><span class='metric-val'>" + sigDisplay + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
+        var srcVal = (item.hlsp_source && item.hlsp_source !== "") ? item.hlsp_source : "none";
+        if (!isMicro) {
+          var rCompVal = (item.r_comp_rjup !== undefined && item.r_comp_rjup !== "") ? item.r_comp_rjup : "0.0";
+          var simbadVal = (item.simbad_type && item.simbad_type !== "") ? item.simbad_type : "none";
+          var vsxVal = (item.vsx_type && item.vsx_type !== "") ? item.vsx_type : "none";
+          var exoFopVal = (item.exofop_status && item.exofop_status !== "") ? item.exofop_status : "none";
+          var msecVal = (item.multisector_status && item.multisector_status !== "") ? item.multisector_status : "none";
+          var xSecNum = parseInt(item.extra_sectors_checked || "0", 10);
+          var msecDisplay = (xSecNum > 0) ? (msecVal + " (" + xSecNum + ")") : msecVal;
+          htmlOut += "    <div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>" + escapeHtml(rCompVal) + "</span></div>";
+          htmlOut += "    <div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>" + escapeHtml(simbadVal + " / " + vsxVal) + "</span></div>";
+          htmlOut += "    <div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>" + escapeHtml(exoFopVal) + "</span></div>";
+          htmlOut += "    <div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>" + escapeHtml(msecDisplay) + "</span></div>";
+        }
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + escapeHtml(srcVal) + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + ", " + escapeHtml(item.dec) + "</span></div>";
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + escapeHtml(scanMode) + " | " + escapeHtml(item.teff_k) + "</span></div>";
+        htmlOut += "  </div>";
+
+        if (item.image_path && item.image_path !== "none.png") {
+          htmlOut += "  <a href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>";
+          htmlOut += "    <img class='plot-img' src='/" + encodeURIComponent(item.image_path) + "' alt='Diagnostic Plot' loading='lazy'>";
+          htmlOut += "  </a>";
+        }
+
+        htmlOut += "  <div class='card-links'>";
+        if (item.image_path && item.image_path !== "none.png") {
+          htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>View Plot</a>";
+        }
+        if (item.fits_path && item.fits_path !== "none.fits") {
+          htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.fits_path) + "'>Download FITS</a>";
+        }
+        htmlOut += "  </div>";
+        htmlOut += "</div>";
+      }
+      container.innerHTML = htmlOut;
+    }
+
     function refreshCandidates() {
       if (!serverAlive) { return; }
       fetch("/api/candidates_json")
         .then(function(r) { return r.json(); })
         .then(function(records) {
-          var rows = records.slice().reverse();
-          document.getElementById("cand-count").textContent = String(rows.length);
-          var container = document.getElementById("cards-container");
-          if (rows.length === 0) {
-            container.innerHTML = "<p class='subtitle'>No candidate records yet. Start a scan or click Restore Cards.</p>";
-            return;
-          }
-
-          var htmlOut = "";
-          for (var i = 0; i < Math.min(rows.length, 40); i++) {
-            var item = rows[i];
-            var dec = item.decision || "";
-            var scanMode = item.scan_mode || "";
-            var cardClass = "card";
-            var tagClass = "tag";
-            if (dec.indexOf("planet") >= 0 || dec.indexOf("sibling") >= 0 || dec.indexOf("monotransit") >= 0 || dec.indexOf("ctoi") >= 0 || dec.indexOf("ffp") >= 0) {
-              cardClass += " card-planet";
-              tagClass += " tag-planet";
-            } else if (dec.indexOf("anomaly") >= 0 || dec.indexOf("microlensing") >= 0) {
-              cardClass += " card-anomaly";
-              tagClass += " tag-anomaly";
-            } else if (dec.indexOf("rejected") >= 0) {
-              cardClass += " card-rejected";
-              tagClass += " tag-rejected";
-            }
-
-            var isMicro = (dec.indexOf("microlensing") >= 0 || scanMode === "microlensing" || scanMode === "ogle" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanMode !== "sibling" && scanMode !== "sector" && scanMode !== "faint"));
-            var ampFloat = parseFloat(item.depth);
-            var durFloat = parseFloat(item.duration_days);
-            var depthDisplay = "";
-            var durDisplay = "";
-            var lblPeriod = "Period (d)";
-            var lblDepth = "Transit Depth";
-            var lblDur = "Duration";
-            var lblSig = "BLS SDE";
-            var sigDisplay = escapeHtml(item.sde);
-
-            if (isMicro) {
-              lblPeriod = "Timescale tE (d)";
-              lblDepth = "Magnification Peak";
-              lblDur = "Anomaly Duration";
-              lblSig = "Peak Deviation";
-              if (!isNaN(ampFloat)) {
-                var peakMag = (1.0 + ampFloat).toFixed(2);
-                depthDisplay = peakMag + "x Peak (+" + ampFloat.toFixed(2) + "x Amp)";
-              } else {
-                depthDisplay = escapeHtml(item.depth);
-              }
-              durDisplay = !isNaN(durFloat) ? ((durFloat * 24.0).toFixed(2) + " h") : escapeHtml(item.duration_days);
-              sigDisplay = escapeHtml(item.sde) + " sigma";
-            } else {
-              if (!isNaN(ampFloat)) {
-                depthDisplay = (ampFloat * 100.0).toFixed(3) + "% (" + Math.round(ampFloat * 1000000.0) + " ppm)";
-              } else {
-                depthDisplay = escapeHtml(item.depth);
-              }
-              durDisplay = !isNaN(durFloat) ? ((durFloat * 24.0).toFixed(2) + " h") : escapeHtml(item.duration_days);
-            }
-
-            htmlOut += "<div class='" + cardClass + "'>";
-            htmlOut += "  <div class='card-header'>";
-            htmlOut += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
-            htmlOut += "    <span class='" + tagClass + "'>" + escapeHtml(dec) + "</span>";
-            htmlOut += "  </div>";
-            htmlOut += "  <div class='metrics-grid'>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblPeriod + "</span><span class='metric-val'>" + escapeHtml(item.period_days) + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + escapeHtml(item.t0_days) + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDepth + "</span><span class='metric-val'>" + depthDisplay + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDur + "</span><span class='metric-val'>" + durDisplay + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblSig + "</span><span class='metric-val'>" + sigDisplay + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
-            var srcVal = (item.hlsp_source && item.hlsp_source !== "") ? item.hlsp_source : "none";
-            if (!isMicro) {
-              var rCompVal = (item.r_comp_rjup !== undefined && item.r_comp_rjup !== "") ? item.r_comp_rjup : "0.0";
-              var simbadVal = (item.simbad_type && item.simbad_type !== "") ? item.simbad_type : "none";
-              var vsxVal = (item.vsx_type && item.vsx_type !== "") ? item.vsx_type : "none";
-              var exoFopVal = (item.exofop_status && item.exofop_status !== "") ? item.exofop_status : "none";
-              var msecVal = (item.multisector_status && item.multisector_status !== "") ? item.multisector_status : "none";
-              var xSecNum = parseInt(item.extra_sectors_checked || "0", 10);
-              var msecDisplay = (xSecNum > 0) ? (msecVal + " (" + xSecNum + ")") : msecVal;
-              htmlOut += "    <div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>" + escapeHtml(rCompVal) + "</span></div>";
-              htmlOut += "    <div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>" + escapeHtml(simbadVal + " / " + vsxVal) + "</span></div>";
-              htmlOut += "    <div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>" + escapeHtml(exoFopVal) + "</span></div>";
-              htmlOut += "    <div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>" + escapeHtml(msecDisplay) + "</span></div>";
-            }
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + escapeHtml(srcVal) + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + ", " + escapeHtml(item.dec) + "</span></div>";
-            htmlOut += "    <div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + escapeHtml(scanMode) + " | " + escapeHtml(item.teff_k) + "</span></div>";
-            htmlOut += "  </div>";
-
-            if (item.image_path && item.image_path !== "none.png") {
-              htmlOut += "  <a href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>";
-              htmlOut += "    <img class='plot-img' src='/" + encodeURIComponent(item.image_path) + "' alt='Diagnostic Plot' loading='lazy'>";
-              htmlOut += "  </a>";
-            }
-
-            htmlOut += "  <div class='card-links'>";
-            if (item.image_path && item.image_path !== "none.png") {
-              htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>View Plot</a>";
-            }
-            if (item.fits_path && item.fits_path !== "none.fits") {
-              htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.fits_path) + "'>Download FITS</a>";
-            }
-            htmlOut += "  </div>";
-            htmlOut += "</div>";
-          }
-          container.innerHTML = htmlOut;
+          cachedCandidateRecords = records || [];
+          renderCandidateCards(cachedCandidateRecords);
         })
         .catch(function() {});
     }

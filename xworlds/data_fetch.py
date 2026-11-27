@@ -17,12 +17,14 @@ import datetime
 import subprocess
 import urllib.parse
 import astropy.io.fits as fits
+from astropy.table import Table
 import numpy as np
 
 try:
-    from xworlds import config
+    from xworlds import config, vetting
 except ImportError:
     import config
+    import vetting
 
 LAST_OGLE_ERROR = ""
 LAST_MAST_ERROR = ""
@@ -334,16 +336,44 @@ def slice_manifest_range(url, start_byte, end_byte):
 #   result_tab : Astropy Table returned by archive or None
 # ---------------------------------------------------------------------
 def query_exoplanet_archive(table_name, select_str, where_str):
-    # Step 1: Import astroquery archive client lazily for fast daemon start
+    # Step 1: Build NASA Exoplanet Archive TAP CSV query URL
+    adql = "SELECT " + str(select_str).strip() + " FROM " + str(table_name).strip()
+    if where_str is not None and len(str(where_str).strip()) > 0:
+        adql = adql + " WHERE " + str(where_str).strip()
+
+    encoded_q = urllib.parse.quote(adql, safe="")
+    full_url = config.NASA_TAP_URL + "?query=" + encoded_q + "&format=csv"
+    cmd = [
+        "curl",
+        "-s",
+        "-L",
+        "-D",
+        "/dev/stderr",
+        "--connect-timeout",
+        "20",
+        "--max-time",
+        "20",
+        full_url
+    ]
+
+    # Step 2: Execute via DoH-capable curl wrapper and parse CSV as Astropy Table
     try:
-        from astroquery.ipac.nexsci.nasa_exoplanet_archive import NasaExoplanetArchive
-        NasaExoplanetArchive.TIMEOUT = 10
-        result_tab = NasaExoplanetArchive.query_criteria(
-            table=table_name,
-            select=select_str,
-            where=where_str
+        proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
+        http_code = _extract_http_status_from_headers(proc.stderr)
+        out_txt = _decode_proc_text(proc.stdout).strip()
+        if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt) > 0:
+            result_tab = Table.read(io.BytesIO(out_txt.encode("utf-8")), format="ascii.csv")
+            return result_tab
+        snippet = out_txt.replace("\r", " ").replace("\n", " ")[:160]
+        _log_telemetry(
+            "NASA Archive TAP failed (rc="
+            + str(proc.returncode)
+            + ", http="
+            + str(http_code)
+            + "): "
+            + snippet
         )
-        return result_tab
+        return None
     except Exception as err:
         _log_telemetry("NASA Archive query skipped (offline or timeout): " + str(err))
         return None
@@ -528,6 +558,7 @@ def read_fits_light_curve_with_meta(stream):
     rad_obj = read_header_float(hdr0, hdr1, "RAD", 0.0)
     if rad_obj <= 0.0:
         rad_obj = read_header_float(hdr0, hdr1, "RADIUS", 0.0)
+    rad_obj = vetting.sanitize_stellar_radius(rad_obj)
     sec_float = read_header_float(hdr0, hdr1, "SECTOR", 0.0)
     sector_num = int(round(sec_float))
     tic_float = read_header_float(hdr0, hdr1, "TICID", 0.0)
@@ -678,6 +709,7 @@ def parse_toi_archive_row(row):
     rstar_sun = 0.0
     if "st_rad" in row.colnames:
         rstar_sun = safe_float_cell(row["st_rad"], 0.0)
+    rstar_sun = vetting.sanitize_stellar_radius(rstar_sun)
 
     disp_str = "PC"
     if "tfopwg_disp" in row.colnames:
@@ -1396,6 +1428,7 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
             dec_deg = safe_float_cell(raw_dec, 0.0)
         teff_k = safe_float_cell(row.get("Stellar Eff Temp (K)", row.get("st_teff")), 0.0)
         rstar_sun = safe_float_cell(row.get("Stellar Radius (R_Sun)", row.get("st_rad")), 0.0)
+        rstar_sun = vetting.sanitize_stellar_radius(rstar_sun)
         disp_str = str(row.get("TFOPWG Disposition", row.get("tfopwg_disp", "PC"))).strip()
         if len(disp_str) == 0:
             disp_str = "PC"
@@ -1517,11 +1550,11 @@ def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=Fa
 #   payload      : Parsed JSON response dictionary or None on network error
 # ---------------------------------------------------------------------
 def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=2):
-    # Step 1: Format ADQL query parameters cleanly
-    encoded_q = urllib.parse.quote(adql_query)
+    # Step 1: Format ADQL query parameters cleanly via HTTP GET
+    encoded_q = urllib.parse.quote(adql_query, safe="")
     full_url = (
         endpoint_url
-        + "?request=doQuery&lang=ADQL&format=json&query="
+        + "?request=doQuery&lang=adql&format=json&query="
         + encoded_q
     )
     timeout_str = str(int(timeout_s))
@@ -1541,11 +1574,13 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
     # Step 2: Execute bounded curl call with bounded retries on network timeout
     attempts = max(1, int(max_retries))
     last_err = ""
+    body_snippet = ""
     for _ in range(attempts):
         try:
             proc = run_curl_with_dns_fallback(cmd, int(timeout_s), text_mode=True)
             http_code = _extract_http_status_from_headers(proc.stderr)
             out_txt = _decode_proc_text(proc.stdout).strip()
+            body_snippet = out_txt.replace("\r", " ").replace("\n", " ")[:160]
             if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt) > 0:
                 payload = json.loads(out_txt)
                 if isinstance(payload, dict) and "data" in payload:
@@ -1553,10 +1588,15 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
                 last_err = "missing data key (rc=" + str(proc.returncode) + ", http=" + str(http_code) + ")"
             else:
                 last_err = "rc=" + str(proc.returncode) + ", http=" + str(http_code)
+                if http_code >= 400 and http_code < 500:
+                    break
         except Exception as tap_err:
             last_err = str(tap_err)
 
-    _log_telemetry("TAP JSON query failed for " + str(endpoint_url) + " (" + last_err + ")")
+    err_msg = "TAP JSON query failed for " + str(endpoint_url) + " (" + last_err + ")"
+    if len(body_snippet) > 0:
+        err_msg = err_msg + " | body: " + body_snippet
+    _log_telemetry(err_msg)
     return None
 
 
@@ -1611,10 +1651,18 @@ def query_simbad_otype(ra, dec, radius_deg=0.004167):
         + rad_s
         + "))"
     )
-    endpoint = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
+    simbad_endpoints = [
+        "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
+        "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
+        "https://simbad.idia.ac.za/simbad/sim-tap/sync"
+    ]
 
-    # Step 2: Fetch remote JSON via bounded curl helper
-    payload = fetch_tap_json_via_curl(endpoint, adql, timeout_s=10, max_retries=2)
+    # Step 2: Fetch remote JSON via bounded curl helper across CDS mirrors
+    payload = None
+    for endpoint in simbad_endpoints:
+        payload = fetch_tap_json_via_curl(endpoint, adql, timeout_s=15, max_retries=1)
+        if payload is not None:
+            break
     if payload is None:
         return "catalog_offline"
 
@@ -1674,10 +1722,17 @@ def query_vsx_type(ra, dec, radius_deg=0.004167):
         + rad_s
         + "))"
     )
-    endpoint = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
+    vizier_endpoints = [
+        "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync",
+        "https://tapvizier.u-strasbg.fr/TAPVizieR/tap/sync"
+    ]
 
-    # Step 2: Fetch remote JSON via bounded curl helper
-    payload = fetch_tap_json_via_curl(endpoint, adql, timeout_s=10, max_retries=2)
+    # Step 2: Fetch remote JSON via bounded 20s DoH curl helper and mirror fallback
+    payload = None
+    for endpoint in vizier_endpoints:
+        payload = fetch_tap_json_via_curl(endpoint, adql, timeout_s=20, max_retries=1)
+        if payload is not None:
+            break
     if payload is None:
         return "catalog_offline"
 
@@ -2439,6 +2494,7 @@ def parse_hlsp_lightcurve(raw_bytes):
     rad_obj = read_header_float(hdr0, hdr1, "RAD", 0.0)
     if rad_obj <= 0.0:
         rad_obj = read_header_float(hdr0, hdr1, "RADIUS", 0.0)
+    rad_obj = vetting.sanitize_stellar_radius(rad_obj)
     sector_num = int(round(read_header_float(hdr0, hdr1, "SECTOR", 0.0)))
     tic_num = int(round(read_header_float(hdr0, hdr1, "TICID", 0.0)))
     if tic_num <= 0:

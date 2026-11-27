@@ -100,8 +100,8 @@ def clean_tess_outliers_and_gaps(t, f, err):
     f_s = f[order]
     e_s = err[order]
 
-    # Step 2: Build mask rejecting points within 0.15 d of sector edges or gaps
-    edge_margin_d = 0.15
+    # Step 2: Build mask rejecting points within 0.25 d (6 h) of sector edges or gaps
+    edge_margin_d = 0.25
     gap_threshold_d = 0.20
     keep_mask = np.ones(n, dtype=bool)
 
@@ -537,7 +537,7 @@ def detrend_per_orbit_segments(t, f_raw, err_raw, window_days=0.50):
         # Normalize flux and uncertainty by this orbit segment own median flux
         fn_seg, en_seg = normalize_flux_and_error(f_seg, e_seg)
 
-        # Remove 0.15 d edge ramps and 5-sigma upward spikes inside this orbit
+        # Remove 0.25 d edge ramps and 5-sigma upward spikes inside this orbit
         tc_seg, fc_seg, ec_seg = clean_tess_outliers_and_gaps(t_seg, fn_seg, en_seg)
         if len(tc_seg) < 10:
             continue

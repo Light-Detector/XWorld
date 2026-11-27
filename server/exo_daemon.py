@@ -27,7 +27,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from xworlds import config, catalog_index
+from xworlds import config, catalog_index, vetting
 
 # Data and catalog paths
 CANDIDATES_CSV = config.CANDIDATES_CSV
@@ -36,6 +36,7 @@ STATE_JSON = config.STATE_JSON
 ECSV_FILE = config.CANDIDATES_ECSV
 INDEX_HTML = config.INDEX_HTML
 LOG_FILE = config.LOG_FILE
+WORKER_TELEMETRY_LOG = os.path.join(config.DATA_DIR, "worker_telemetry.log")
 CATALOG_CACHE_FILE = os.path.join(config.DATA_DIR, "catalog_index.json")
 
 # Process management PID and token paths
@@ -480,6 +481,40 @@ def read_worker_telemetry_text():
 
 
 # ---------------------------------------------------------------------
+# NAME: Worker Telemetry Log Clear Utility
+# FORMULA: truncate(log_file, 0) + write("[HH:MM:SS IST] Telemetry log cleared by user.")
+# WHAT IT DOES: Empties worker telemetry log files and writes a single IST marker
+# HOW IT HELPS: Clears log noise cleanly without touching science CSV/ECSV/PNG/FITS
+# QUANTITIES:
+#   clear_line : Single IST confirmation line written to telemetry log (string)
+# ---------------------------------------------------------------------
+def clear_telemetry_log():
+    # Step 1: Build single Indian Standard Time confirmation line
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist_tz)
+    clear_line = "[" + now_ist.strftime("%H:%M:%S IST") + "] Telemetry log cleared by user."
+
+    # Step 2: Truncate worker telemetry log files cleanly to empty and write line
+    target_paths = []
+    for cand_path in (WORKER_TELEMETRY_LOG, LOG_FILE):
+        if cand_path and len(str(cand_path).strip()) > 0:
+            abs_path = os.path.abspath(str(cand_path).strip())
+            if abs_path not in target_paths:
+                target_paths.append(abs_path)
+
+    for out_path in target_paths:
+        parent_dir = os.path.dirname(out_path)
+        if len(parent_dir) > 0:
+            os.makedirs(parent_dir, exist_ok=True)
+        f_out = open(out_path, "w", encoding="utf-8")
+        f_out.write(clear_line + "\n")
+        f_out.flush()
+        f_out.close()
+
+    return clear_line
+
+
+# ---------------------------------------------------------------------
 # NAME: Export Filename IST Timestamp Slug Builder
 # FORMULA: slug = YYYYMMDD_HHMMSS_IST from last_scan or current IST clock
 # WHAT IT DOES: Builds deterministic IST timestamp suffixes for file downloads
@@ -548,216 +583,17 @@ def save_state_updates(updates):
 #   html_bytes     : Encoded UTF-8 HTML document bytes (bytes)
 # ---------------------------------------------------------------------
 def build_offline_report_html(relative_paths=False):
-    # Step 1: Load normalized candidates newest-first
+    # Step 1: Load normalized candidates and telemetry text then delegate HTML builder
     records = parse_candidates_dicts()
-    reversed_records = []
-    idx = len(records) - 1
-    while idx >= 0:
-        reversed_records.append(records[idx])
-        idx = (idx - 1)
-
     gen_time = get_ist_iso_timestamp()
-    cards_html = []
-
-    for rec in reversed_records:
-        target_esc = html.escape(rec["target"])
-        dec_raw = rec["decision"]
-        dec_esc = html.escape(dec_raw)
-        mode_raw = rec["scan_mode"]
-
-        # Choose left stripe and tag color class
-        card_cls = "card"
-        tag_cls = "tag"
-        if "planet" in dec_raw or "sibling" in dec_raw or "monotransit" in dec_raw or "ctoi" in dec_raw or "ffp" in dec_raw:
-            card_cls = "card card-planet"
-            tag_cls = "tag tag-planet"
-        elif "microlensing" in dec_raw or "anomaly" in dec_raw:
-            card_cls = "card card-anomaly"
-            tag_cls = "tag tag-anomaly"
-        elif "rejected" in dec_raw:
-            card_cls = "card card-rejected"
-            tag_cls = "tag tag-rejected"
-
-        is_micro = False
-        if "microlensing" in dec_raw or mode_raw in ("microlensing", "ogle") or "ffp" in dec_raw or "pspl" in dec_raw:
-            is_micro = True
-        elif "anomaly" in dec_raw and mode_raw not in ("sibling", "sector", "faint"):
-            is_micro = True
-
-        # Format metric cells appropriately for transit vs microlensing
-        if is_micro:
-            try:
-                amp_val = float(rec["depth"])
-                peak_mag = (1.0 + amp_val)
-                amp_text = str(round(peak_mag, 2)) + "x Peak (+" + str(round(amp_val, 2)) + "x Amp)"
-            except Exception:
-                amp_text = html.escape(rec["depth"])
-            try:
-                anom_hr = (float(rec["duration_days"]) * 24.0)
-                dur_text = str(round(anom_hr, 2)) + " h"
-            except Exception:
-                dur_text = html.escape(rec["duration_days"])
-
-            lbl_p = "Timescale tE (d)"
-            lbl_d = "Magnification Peak"
-            lbl_dur = "Anomaly Duration"
-            lbl_sig = "Peak Deviation"
-            sig_val = html.escape(rec["sde"]) + " sigma"
-        else:
-            try:
-                dep_val = float(rec["depth"])
-                pct_val = round(dep_val * 100.0, 3)
-                ppm_val = int(round(dep_val * 1000000.0))
-                amp_text = str(pct_val) + "% (" + str(ppm_val) + " ppm)"
-            except Exception:
-                amp_text = html.escape(rec["depth"])
-            try:
-                dur_hr = (float(rec["duration_days"]) * 24.0)
-                dur_text = str(round(dur_hr, 2)) + " h"
-            except Exception:
-                dur_text = html.escape(rec["duration_days"])
-
-            lbl_p = "Period (d)"
-            lbl_d = "Transit Depth"
-            lbl_dur = "Duration"
-            lbl_sig = "BLS SDE"
-            sig_val = html.escape(rec["sde"])
-
-        # Resolve image source: Base64 inline or relative exports/ path
-        img_name = os.path.basename(rec["image_path"])
-        fits_name = os.path.basename(rec["fits_path"])
-        img_html = ""
-        fits_html = ""
-
-        if relative_paths:
-            if len(img_name) > 0 and img_name != "none.png":
-                rel_img = "exports/" + html.escape(img_name)
-                img_html = "<img class='plot-img' src='" + rel_img + "' alt='Diagnostic Plot'>"
-            if len(fits_name) > 0 and fits_name != "none.fits":
-                rel_fits = "exports/" + html.escape(fits_name)
-                fits_html = "<a class='file-link' href='" + rel_fits + "'>Download HLSP FITS</a>"
-        else:
-            full_img_path = os.path.join(config.EXPORTS_DIR, img_name)
-            if len(img_name) > 0 and os.path.exists(full_img_path):
-                f_img = open(full_img_path, "rb")
-                img_b64 = base64.b64encode(f_img.read()).decode("ascii")
-                f_img.close()
-                img_html = "<img class='plot-img' src='data:image/png;base64," + img_b64 + "' alt='Diagnostic Plot'>"
-            if len(fits_name) > 0:
-                fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
-
-        src_esc = html.escape(rec.get("hlsp_source", "none"))
-        if is_micro:
-            extra_metrics_html = ""
-        else:
-            rcomp_esc = html.escape(rec.get("r_comp_rjup", "0.0"))
-            simbad_esc = html.escape(rec.get("simbad_type", "none"))
-            vsx_esc = html.escape(rec.get("vsx_type", "none"))
-            exofop_esc = html.escape(rec.get("exofop_status", "none"))
-            msec_raw = rec.get("multisector_status", "none")
-            xsec_raw = rec.get("extra_sectors_checked", "0")
-            try:
-                xsec_n = int(float(xsec_raw))
-            except Exception:
-                xsec_n = 0
-            if xsec_n > 0:
-                msec_disp = msec_raw + " (" + str(xsec_n) + ")"
-            else:
-                msec_disp = msec_raw
-            msec_esc = html.escape(msec_disp)
-            extra_metrics_html = (
-                "<div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>"
-                + rcomp_esc
-                + "</span></div>"
-                + "<div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>"
-                + simbad_esc
-                + " / "
-                + vsx_esc
-                + "</span></div>"
-                + "<div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>"
-                + exofop_esc
-                + "</span></div>"
-                + "<div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>"
-                + msec_esc
-                + "</span></div>"
-            )
-
-        card_block = (
-            "<div class='" + card_cls + "'>"
-            + "<div class='card-header'>"
-            + "<div class='card-title'>" + target_esc + "</div>"
-            + "<span class='" + tag_cls + "'>" + dec_esc + "</span>"
-            + "</div>"
-            + "<div class='metrics-grid'>"
-            + "<div class='metric-item'><span class='metric-label'>" + lbl_p + "</span><span class='metric-val'>" + html.escape(rec["period_days"]) + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>Epoch t0 (d)</span><span class='metric-val'>" + html.escape(rec["t0_days"]) + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>" + lbl_d + "</span><span class='metric-val'>" + amp_text + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>" + lbl_dur + "</span><span class='metric-val'>" + dur_text + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>" + lbl_sig + "</span><span class='metric-val'>" + sig_val + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + html.escape(rec["oe_ratio"]) + " | " + html.escape(rec["box_sharpness"]) + "</span></div>"
-            + extra_metrics_html
-            + "<div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + src_esc + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(rec["ra"]) + ", " + html.escape(rec["dec"]) + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + html.escape(rec["teff_k"]) + "</span></div>"
-            + "</div>"
-            + img_html
-            + "<div class='card-links'>" + fits_html + "</div>"
-            + "</div>"
-        )
-        cards_html.append(card_block)
-
-    if len(cards_html) == 0:
-        cards_body = "<p class='subtitle'>No candidate rows in catalog.</p>"
-    else:
-        cards_body = "\n".join(cards_html)
-
-    full_html = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>XWorlds Offline Discovery Report</title>
-  <style>
-    * { box-sizing: border-box; }
-    body { background: #0d1117; color: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 12px; line-height: 1.4; }
-    .container { max-width: 960px; margin: 0 auto; }
-    h1 { color: #58a6ff; font-size: 20px; margin: 0 0 4px 0; }
-    .subtitle { color: #8b949e; font-size: 13px; margin: 0 0 12px 0; }
-    .card { background: #161b22; border: 1px solid #30363d; border-left: 4px solid #8b949e; border-radius: 8px; padding: 12px; margin-bottom: 14px; }
-    .card-planet { border-left-color: #3fb950; }
-    .card-anomaly { border-left-color: #f0883e; }
-    .card-rejected { border-left-color: #f85149; }
-    .card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
-    .card-title { font-size: 15px; font-weight: 700; color: #f0f6fc; word-break: break-word; }
-    .tag { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; background: #30363d; color: #c9d1d9; white-space: nowrap; }
-    .tag-planet { background: #23863633; color: #3fb950; }
-    .tag-anomaly { background: #f0883e33; color: #f0883e; }
-    .tag-rejected { background: #da363333; color: #f85149; }
-    .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-size: 12px; margin-bottom: 10px; }
-    .metric-item { background: #0d1117; border: 1px solid #21262d; border-radius: 4px; padding: 5px 7px; }
-    .metric-label { color: #8b949e; font-size: 10px; display: block; }
-    .metric-val { color: #f0f6fc; font-weight: 600; word-break: break-word; }
-    .plot-img { width: 100%; height: auto; border-radius: 6px; border: 1px solid #30363d; display: block; margin-bottom: 8px; }
-    .file-link { color: #58a6ff; font-size: 12px; font-weight: 600; text-decoration: none; }
-    .log-details { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-top: 16px; }
-    .log-details summary { cursor: pointer; font-weight: 700; color: #58a6ff; font-size: 14px; }
-    .log-pre { background: #010409; border: 1px solid #30363d; border-radius: 6px; color: #8b949e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; padding: 10px; margin-top: 10px; max-height: 360px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>XWorlds Scientific Discovery Report</h1>
-    <p class="subtitle">Static Offline Export | Candidates: """ + str(len(reversed_records)) + """ | Generated: """ + html.escape(gen_time) + """</p>
-    """ + cards_body + """
-    <details class='log-details'>
-      <summary>Worker Telemetry Log</summary>
-      <pre class='log-pre'>""" + html.escape(read_worker_telemetry_text()) + """</pre>
-    </details>
-  </div>
-</body>
-</html>
-"""
-    html_bytes = full_html.encode("utf-8")
+    telemetry_text = read_worker_telemetry_text()
+    html_bytes = vetting.build_offline_report_html_from_records(
+        records,
+        telemetry_text,
+        gen_time,
+        config.EXPORTS_DIR,
+        relative_paths=relative_paths
+    )
     return html_bytes
 
 
@@ -1074,6 +910,10 @@ class ExoHandler(SimpleHTTPRequestHandler):
         if p == "/api/scan":
             params = self._parse_post_params(u.query)
             self._execute_scan_request(params)
+        elif p == "/api/clear-log":
+            clear_msg = clear_telemetry_log()
+            payload = json.dumps({"ok": True, "message": clear_msg}).encode("utf-8")
+            send_bytes_response(self, "application/json", payload)
         else:
             send_bytes_response(self, "text/plain; charset=utf-8", b"Not Found\n", status_code=404)
 

@@ -15,9 +15,10 @@ import matplotlib.pyplot as plt
 import astropy.io.fits as fits
 
 try:
-    from xworlds import config
+    from xworlds import config, vetting
 except ImportError:
     import config
+    import vetting
 
 # Canonical 26-column catalog schema shared by CSV and ECSV exports
 CATALOG_HEADER = [
@@ -401,6 +402,9 @@ def normalize_catalog_row(row):
                 out_26[idx] = "none"
             else:
                 out_26[idx] = clean_s
+        clean_rstar_26 = vetting.sanitize_stellar_radius(out_26[12])
+        if clean_rstar_26 <= 0.0:
+            out_26[12] = "0.0"
         try:
             out_26[24] = str(int(float(str(out_26[24]).strip())))
         except Exception:
@@ -410,6 +414,9 @@ def normalize_catalog_row(row):
     # Step 2: Upgrade 17-column rows by backfilling v4, Stage D, E, and B columns
     if n_cols >= 17:
         upgraded_17 = list(row[:17])
+        clean_rstar_17 = vetting.sanitize_stellar_radius(upgraded_17[12])
+        if clean_rstar_17 <= 0.0:
+            upgraded_17[12] = "0.0"
         upgraded_17.extend(["0.0", "0.0", "0.0", "none", "none", "none", "none", "0", "none"])
         return upgraded_17
 
@@ -635,6 +642,7 @@ def save_candidates_csv_row(
     clean_src = str(hlsp_source).strip()
     if len(clean_src) == 0:
         clean_src = "none"
+    clean_rstar = vetting.sanitize_stellar_radius(rstar_rsun)
 
     new_row = [
         clean_target,
@@ -649,7 +657,7 @@ def save_candidates_csv_row(
         str(round(float(box_sharpness), 3)),
         str(round(float(mono_snr), 2)),
         str(round(float(teff_k), 1)),
-        str(round(float(rstar_rsun), 3)),
+        str(round(clean_rstar, 3)),
         clean_mode,
         clean_decision,
         str(image_path).strip(),
@@ -1036,4 +1044,104 @@ def save_fits_table(fits_path, t, f, err, target):
         zeros_ph,
         target,
         header_cards={"TICID": target, "DISPOS": "legacy"}
+    )
+
+
+# ---------------------------------------------------------------------
+# NAME: Candidate UI Bucket Classifier Wrapper
+# FORMULA: bucket = vetting.classify_candidate_bucket(record)
+# WHAT IT DOES: Exposes shared UI bucket classification via export_tools
+# HOW IT HELPS: Keeps UI tabs and offline reports consistent across modules
+# QUANTITIES:
+#   record : Normalized candidate dictionary (dict)
+#   bucket : UI classification bucket string (string)
+# ---------------------------------------------------------------------
+def classify_candidate_bucket(record):
+    return vetting.classify_candidate_bucket(record)
+
+
+# ---------------------------------------------------------------------
+# NAME: Offline HTML Discovery Report Wrapper
+# FORMULA: html_bytes = build_offline_report_html_from_records(...)
+# WHAT IT DOES: Generates standalone HTML discovery report with filter tabs
+# HOW IT HELPS: Supports report generation directly from CSV or custom records
+# QUANTITIES:
+#   csv_path       : Optional candidates CSV path override (string or None)
+#   log_path       : Optional telemetry log path override (string or None)
+#   exports_dir    : Optional exports directory override (string or None)
+#   relative_paths : True for ZIP relative exports/ paths (bool)
+#   records        : Optional pre-parsed candidate record list (list or None)
+#   gen_time       : Generation timestamp label (string)
+#   html_bytes     : UTF-8 encoded HTML report document bytes (bytes)
+# ---------------------------------------------------------------------
+def build_offline_report_html(
+    csv_path=None,
+    log_path=None,
+    exports_dir=None,
+    relative_paths=False,
+    records=None,
+    gen_time="offline"
+):
+    # Step 1: Resolve catalog records from CSV when pre-parsed rows are absent
+    if records is None:
+        use_csv = csv_path
+        if use_csv is None:
+            use_csv = config.CANDIDATES_CSV
+        parsed_records = []
+        seen_targets = []
+        if use_csv and os.path.exists(use_csv):
+            f_in = open(use_csv, "r", newline="", encoding="utf-8")
+            reader = csv.reader(f_in)
+            is_hdr = True
+            for row in reader:
+                if is_hdr and len(row) > 0 and row[0] == "target":
+                    is_hdr = False
+                    continue
+                is_hdr = False
+                if len(row) == 0:
+                    continue
+                norm_row = normalize_catalog_row(row)
+                if norm_row is None:
+                    continue
+                rec = {}
+                idx = 0
+                while idx < len(CATALOG_HEADER) and idx < len(norm_row):
+                    rec[CATALOG_HEADER[idx]] = norm_row[idx]
+                    idx = (idx + 1)
+                t_key = str(rec.get("target", "")).strip()
+                if t_key in seen_targets:
+                    kept = []
+                    for old_rec in parsed_records:
+                        if str(old_rec.get("target", "")).strip() != t_key:
+                            kept.append(old_rec)
+                    parsed_records = kept
+                else:
+                    seen_targets.append(t_key)
+                parsed_records.append(rec)
+            f_in.close()
+    else:
+        parsed_records = records
+
+    # Step 2: Load worker telemetry text and delegate static HTML rendering
+    use_log = log_path
+    if use_log is None:
+        use_log = config.LOG_FILE
+    log_text = "No worker telemetry recorded yet.\n"
+    if use_log and os.path.exists(use_log):
+        f_log = open(use_log, "r", encoding="utf-8", errors="replace")
+        raw_log = f_log.read()
+        f_log.close()
+        if len(raw_log.strip()) > 0:
+            log_text = raw_log
+
+    use_exp = exports_dir
+    if use_exp is None:
+        use_exp = config.EXPORTS_DIR
+
+    return vetting.build_offline_report_html_from_records(
+        parsed_records,
+        log_text,
+        gen_time,
+        use_exp,
+        relative_paths=relative_paths
     )
