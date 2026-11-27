@@ -153,7 +153,9 @@ def fit_pspl_emcee(
     nburn=25,
     nsteps=45,
     time_limit_s=15.0,
-    seed=42
+    seed=42,
+    seeing=None,
+    sky=None
 ):
     # Step 1: Validate and sort time series chronologically
     t_raw = np.asarray(t_arr, dtype=np.float64)
@@ -163,6 +165,13 @@ def fit_pspl_emcee(
     t_c = t_raw[good]
     f_c = f_raw[good]
     e_c = e_raw[good]
+
+    see_raw = None
+    sky_raw = None
+    if seeing is not None and len(seeing) == len(t_raw):
+        see_raw = np.asarray(seeing, dtype=np.float64)
+    if sky is not None and len(sky) == len(t_raw):
+        sky_raw = np.asarray(sky, dtype=np.float64)
 
     if len(t_c) < 12:
         ones = np.ones_like(t_raw, dtype=np.float64)
@@ -174,8 +183,11 @@ def fit_pspl_emcee(
             "fs": 1.0,
             "fb": 0.0,
             "pspl_model": ones,
+            "t_sorted": t_raw,
             "flux_norm": f_raw,
             "err_norm": e_raw,
+            "seeing_sorted": see_raw,
+            "sky_sorted": sky_raw,
             "resid_sigma": np.zeros_like(t_raw, dtype=np.float64),
             "chi2_pspl": 0.0,
             "chi2_flat": 0.0,
@@ -187,6 +199,13 @@ def fit_pspl_emcee(
     t_s = t_c[order]
     f_s = f_c[order]
     e_s = e_c[order]
+
+    see_sorted = None
+    sky_sorted = None
+    if see_raw is not None:
+        see_sorted = see_raw[good][order]
+    if sky_raw is not None:
+        sky_sorted = sky_raw[good][order]
 
     # Step 2: Estimate coarse peak geometry and normalize outer wing baseline to 1.0
     t_min = float(t_s[0])
@@ -333,6 +352,8 @@ def fit_pspl_emcee(
         "t_sorted": t_s,
         "flux_norm": flux_norm,
         "err_norm": err_norm,
+        "seeing_sorted": see_sorted,
+        "sky_sorted": sky_sorted,
         "pspl_model": pspl_model,
         "resid_sigma": resid_sigma,
         "chi2_pspl": round(chi2_pspl, 2),
@@ -342,81 +363,289 @@ def fit_pspl_emcee(
     }
 
 
+def _scan_consecutive_threshold_clusters(t_sub, sig_sub, sigma_thresh, min_len, max_gap_days, min_chi2, min_peak):
+    best_qual = False
+    best_len = 0
+    best_chi2 = 0.0
+    best_peak = 0.0
+
+    cur_len = 0
+    cur_chi2 = 0.0
+    cur_peak = 0.0
+    prev_t = 0.0
+
+    n_sub = len(t_sub)
+    idx = 0
+    while idx < n_sub:
+        t_val = float(t_sub[idx])
+        abs_s = abs(float(sig_sub[idx]))
+        if abs_s >= float(sigma_thresh):
+            if cur_len == 0 or (t_val - prev_t) <= float(max_gap_days):
+                cur_len = (cur_len + 1)
+                cur_chi2 = (cur_chi2 + (abs_s * abs_s))
+                if abs_s > cur_peak:
+                    cur_peak = abs_s
+            else:
+                if cur_len >= int(min_len) and cur_chi2 >= float(min_chi2) and cur_peak >= float(min_peak):
+                    if (not best_qual) or cur_chi2 > best_chi2:
+                        best_qual = True
+                        best_len = cur_len
+                        best_chi2 = cur_chi2
+                        best_peak = cur_peak
+                cur_len = 1
+                cur_chi2 = (abs_s * abs_s)
+                cur_peak = abs_s
+            prev_t = t_val
+        else:
+            if cur_len >= int(min_len) and cur_chi2 >= float(min_chi2) and cur_peak >= float(min_peak):
+                if (not best_qual) or cur_chi2 > best_chi2:
+                    best_qual = True
+                    best_len = cur_len
+                    best_chi2 = cur_chi2
+                    best_peak = cur_peak
+            cur_len = 0
+            cur_chi2 = 0.0
+            cur_peak = 0.0
+        idx = (idx + 1)
+
+    if cur_len >= int(min_len) and cur_chi2 >= float(min_chi2) and cur_peak >= float(min_peak):
+        if (not best_qual) or cur_chi2 > best_chi2:
+            best_qual = True
+            best_len = cur_len
+            best_chi2 = cur_chi2
+            best_peak = cur_peak
+
+    return best_qual, best_len, best_chi2, best_peak
+
+
+def _find_qualified_anomaly_cluster(t_sub, sig_sub, min_peak_sigma):
+    q3, len3, chi3, pk3 = _scan_consecutive_threshold_clusters(
+        t_sub,
+        sig_sub,
+        3.0,
+        3,
+        10.0,
+        50.0,
+        min_peak_sigma
+    )
+    q2, len2, chi2, pk2 = _scan_consecutive_threshold_clusters(
+        t_sub,
+        sig_sub,
+        4.5,
+        2,
+        5.0,
+        50.0,
+        min_peak_sigma
+    )
+    if q3 and q2:
+        if chi3 >= chi2:
+            return True, len3, chi3, pk3
+        return True, len2, chi2, pk2
+    if q3:
+        return True, len3, chi3, pk3
+    if q2:
+        return True, len2, chi2, pk2
+    return False, 0, 0.0, 0.0
+
+
 # ---------------------------------------------------------------------
 # NAME: Microlensing Planetary, Wing, and FFP Classifier
-# FORMULA: wing_mask = abs(t - t0) > 1.5 * tE; ffp = (tE < 3.0 d)
-# WHAT IT DOES: Evaluates PSPL residuals to classify wing, FFP, and caustic events
-# HOW IT HELPS: Distinguishes wide planetary anomalies and FFPs from normal PSPLs
+# FORMULA: base_mad = 1.4826 * median(|z_base - median(z_base)|); rescaled_sigma = z / max(1.0, base_mad)
+# WHAT IT DOES: Rescales errors on baseline, masks bad seeing/sky frames, and clusters active-window residuals
+# HOW IT HELPS: Eliminates OGLE multi-year baseline false positives while detecting genuine caustics and FFPs
 # QUANTITIES:
 #   t_arr       : Time stamps array in days (NumPy 1D array of float64, d)
 #   flux_norm   : Baseline-normalized flux array (NumPy 1D array of float64)
 #   err_norm    : Baseline-normalized uncertainty array (NumPy 1D array of float64)
 #   pspl_params : Parameter dict returned by fit_pspl_emcee (dict)
 #   pspl_model  : Fitted blended PSPL flux model array (NumPy 1D array of float64)
-#   report      : Classification dict containing decision and residual statistics
+#   seeing      : Optional OGLE seeing FWHM array in pixels (NumPy 1D array or None)
+#   sky         : Optional OGLE sky background array (NumPy 1D array or None)
+#   report      : Classification dict containing decision, BaseMAD, SeeR, chi2, and residual sigma
 # ---------------------------------------------------------------------
-def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_model):
-    # Step 1: Extract fitted parameters and build residual significance vector
+def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_model, seeing=None, sky=None):
+    # Step 1: Convert inputs and enforce chronological time sorting before windowing and clustering
     t_s = np.asarray(t_arr, dtype=np.float64)
     f_n = np.asarray(flux_norm, dtype=np.float64)
     e_n = np.maximum(np.asarray(err_norm, dtype=np.float64), 1e-6)
     m_arr = np.asarray(pspl_model, dtype=np.float64)
 
+    see_arr = None
+    sky_arr = None
+    if seeing is not None and len(seeing) == len(t_s):
+        see_arr = np.asarray(seeing, dtype=np.float64)
+    elif isinstance(pspl_params, dict) and pspl_params.get("seeing_sorted") is not None:
+        cand_see = pspl_params.get("seeing_sorted")
+        if len(cand_see) == len(t_s):
+            see_arr = np.asarray(cand_see, dtype=np.float64)
+
+    if sky is not None and len(sky) == len(t_s):
+        sky_arr = np.asarray(sky, dtype=np.float64)
+    elif isinstance(pspl_params, dict) and pspl_params.get("sky_sorted") is not None:
+        cand_sky = pspl_params.get("sky_sorted")
+        if len(cand_sky) == len(t_s):
+            sky_arr = np.asarray(cand_sky, dtype=np.float64)
+
+    if len(t_s) > 1:
+        sort_idx = np.argsort(t_s)
+        is_sorted = bool(np.all(sort_idx == np.arange(len(t_s))))
+        if not is_sorted:
+            t_s = t_s[sort_idx]
+            f_n = f_n[sort_idx]
+            e_n = e_n[sort_idx]
+            m_arr = m_arr[sort_idx]
+            if see_arr is not None:
+                see_arr = see_arr[sort_idx]
+            if sky_arr is not None:
+                sky_arr = sky_arr[sort_idx]
+
     t0_val = float(pspl_params.get("t0_days", 0.0))
     tE_val = max(float(pspl_params.get("tE_days", 10.0)), 0.05)
     delta_chi2_flat = float(pspl_params.get("delta_chi2_vs_flat", 0.0))
-    max_mag = float(pspl_params.get("max_mag", float(np.max(f_n))))
-
-    resid_sigma = (f_n - m_arr) / e_n
-    if len(resid_sigma) > 0:
-        max_sig_full = float(np.max(np.abs(resid_sigma)))
+    if len(f_n) > 0:
+        fallback_max = float(np.max(f_n))
     else:
-        max_sig_full = 0.0
-    all_sig_mask = (np.abs(resid_sigma) >= 2.5)
-    run_pts, delta_chi2, run_max_sig = _contiguous_sigma_runs(
-        all_sig_mask, resid_sigma, e_n, f_n, m_arr
+        fallback_max = 1.0
+    max_mag = float(pspl_params.get("max_mag", fallback_max))
+
+    # Step 2: Compute robust baseline error rescaling (BaseMAD) and baseline seeing correlation (SeeR)
+    dt_abs = np.abs(t_s - t0_val)
+    base_half = max(4.0 * tE_val, 200.0)
+    base_mask = (dt_abs > base_half)
+    n_base = int(np.sum(base_mask))
+
+    sigma_raw = (f_n - m_arr) / e_n
+    if n_base >= 20:
+        base_z = sigma_raw[base_mask]
+        base_med = float(np.median(base_z))
+        base_mad = 1.4826 * float(np.median(np.abs(base_z - base_med)))
+    else:
+        base_mad = 1.0
+
+    k_scale = max(1.0, float(base_mad))
+    rescaled_sigma = (f_n - m_arr) / (e_n * k_scale)
+
+    bad_frame_mask = np.zeros(len(t_s), dtype=bool)
+    see_r = 0.0
+    has_seeing_data = (see_arr is not None)
+    if see_arr is not None:
+        fin_see = np.isfinite(see_arr) & (see_arr > 0.0)
+        if int(np.sum(fin_see)) > 0:
+            med_seeing = float(np.median(see_arr[fin_see]))
+            if med_seeing > 0.0:
+                bad_see = fin_see & ((see_arr > (1.5 * med_seeing)) | (see_arr > 8.0))
+            else:
+                bad_see = fin_see & (see_arr > 8.0)
+            bad_frame_mask = (bad_frame_mask | bad_see)
+
+            corr_mask = base_mask & fin_see & np.isfinite(f_n)
+            if int(np.sum(corr_mask)) >= 30:
+                see_vals = see_arr[corr_mask]
+                flx_vals = f_n[corr_mask]
+                if float(np.std(see_vals)) > 1e-12 and float(np.std(flx_vals)) > 1e-12:
+                    c_mat = np.corrcoef(see_vals, flx_vals)
+                    cand_r = float(c_mat[0, 1])
+                    if math.isfinite(cand_r):
+                        see_r = cand_r
+
+    if sky_arr is not None:
+        fin_sky = np.isfinite(sky_arr) & (sky_arr > 0.0)
+        if int(np.sum(fin_sky)) > 0:
+            med_sky = float(np.median(sky_arr[fin_sky]))
+            if med_sky > 0.0:
+                bad_sky = fin_sky & (sky_arr > (2.5 * med_sky))
+                bad_frame_mask = (bad_frame_mask | bad_sky)
+
+    good_frame = ~bad_frame_mask
+
+    # Step 3: Restrict PeakSig, WingSig, and consecutive-point clustering to active event window
+    core_half = max(1.5 * tE_val, 10.0)
+    active_half = max(3.0 * tE_val, 30.0)
+
+    active_mask = (dt_abs <= active_half) & good_frame
+    core_mask = (dt_abs <= core_half) & good_frame
+    wing_mask = (dt_abs > core_half) & (dt_abs <= active_half) & good_frame
+
+    if int(np.sum(active_mask)) > 0:
+        max_sig_active = float(np.max(np.abs(rescaled_sigma[active_mask])))
+    else:
+        max_sig_active = 0.0
+
+    if int(np.sum(wing_mask)) > 0:
+        wing_max_sig = float(np.max(np.abs(rescaled_sigma[wing_mask])))
+    else:
+        wing_max_sig = 0.0
+
+    core_qual, core_len, core_chi2, _ = _find_qualified_anomaly_cluster(
+        t_s[core_mask],
+        rescaled_sigma[core_mask],
+        5.0
+    )
+    wing_qual, wing_len, wing_chi2, _ = _find_qualified_anomaly_cluster(
+        t_s[wing_mask],
+        rescaled_sigma[wing_mask],
+        4.5
     )
 
-    # Step 2: Check for coherent anomalies specifically in outer wings |t - t0| > 1.5 * tE
-    in_wings = (np.abs(t_s - t0_val) > (1.5 * tE_val))
-    wing_flag_mask = in_wings & (np.abs(resid_sigma) >= 2.5)
-    wing_run_pts, wing_delta_chi2, wing_max_sig = _contiguous_sigma_runs(
-        wing_flag_mask, resid_sigma, e_n, f_n, m_arr
-    )
+    is_var_baseline = (n_base >= 30) and (base_mad > 2.2)
+    is_seeing_corr = (n_base >= 30) and has_seeing_data and (abs(see_r) > 0.30)
 
-    # Step 3: Assign exact scientific microlensing verdict cleanly
-    is_wing_anom = (wing_run_pts >= 3) and (wing_max_sig >= 3.5) and (wing_delta_chi2 >= 36.0)
-    is_ffp = (tE_val < 3.0) and (delta_chi2_flat >= 36.0) and (max_mag >= 1.05)
-    is_core_anom = (run_pts >= 4) and (run_max_sig >= 4.0) and (delta_chi2 >= 50.0)
+    scaled_dchi2_flat = (delta_chi2_flat / (k_scale * k_scale))
+    is_ffp = (tE_val < 3.0) and (scaled_dchi2_flat >= 36.0) and (max_mag >= 1.05)
 
-    if is_wing_anom:
+    # Step 4: Assign exact vetted verdict preserving Roman benchmarks and FFP alerts
+    if is_var_baseline or is_seeing_corr:
+        decision = "pspl_normal"
+        is_wing_anom = False
+        is_core_anom = False
+        is_ffp = False
+    elif wing_qual and ((not core_qual) or (wing_chi2 >= core_chi2)):
         decision = "microlensing_wing_anomaly"
+        is_wing_anom = True
+        is_core_anom = False
     elif is_ffp:
         decision = "ffp_candidate"
-    elif is_core_anom:
+        is_core_anom = False
+        is_wing_anom = False
+    elif core_qual:
         decision = "microlensing_anomaly"
+        is_core_anom = True
+        is_wing_anom = False
+    elif wing_qual:
+        decision = "microlensing_wing_anomaly"
+        is_wing_anom = True
+        is_core_anom = False
     else:
         decision = "pspl_normal"
+        is_core_anom = False
+        is_wing_anom = False
 
+    best_cluster_chi2 = max(core_chi2, wing_chi2)
     if len(t_s) > 1:
         dt_days = float(np.median(np.diff(t_s)))
     else:
         dt_days = (30.0 / 1440.0)
-    active_pts = max(run_pts, wing_run_pts)
+    active_pts = max(core_len, wing_len)
     anom_days = float(active_pts) * dt_days
     anom_hours = anom_days * 24.0
 
     return {
         "decision": decision,
-        "run_points": int(run_pts),
-        "wing_run_points": int(wing_run_pts),
-        "delta_chi2": round(float(delta_chi2), 2),
-        "wing_delta_chi2": round(float(wing_delta_chi2), 2),
-        "max_sigma": round(float(max_sig_full), 2),
+        "run_points": int(core_len),
+        "wing_run_points": int(wing_len),
+        "delta_chi2": round(float(best_cluster_chi2), 2),
+        "anom_chi2": round(float(best_cluster_chi2), 2),
+        "wing_delta_chi2": round(float(wing_chi2), 2),
+        "max_sigma": round(float(max_sig_active), 2),
         "wing_max_sigma": round(float(wing_max_sig), 2),
+        "base_mad": round(float(k_scale), 4),
+        "raw_base_mad": round(float(base_mad), 4),
+        "see_r": round(float(see_r), 4),
+        "has_seeing_data": bool(has_seeing_data),
         "is_ffp": bool(is_ffp),
+        "is_core_anomaly": bool(is_core_anom),
         "is_wing_anomaly": bool(is_wing_anom),
         "anom_duration_days": round(float(anom_days), 4),
         "anom_hours": round(float(anom_hours), 2),
-        "resid_sigma": resid_sigma
+        "resid_sigma": rescaled_sigma
     }

@@ -1739,6 +1739,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             os.path.join(BASE_DIR, "xworlds", "microlensing_math.py"),
             os.path.join(BASE_DIR, "xworlds", "data_fetch.py"),
             os.path.join(BASE_DIR, "xworlds", "export_tools.py"),
+            os.path.join(BASE_DIR, "xworlds", "plotting.py"),
             os.path.join(BASE_DIR, "xworlds", "vetting.py"),
             os.path.join(BASE_DIR, "server", "exo_worker.py"),
             os.path.join(BASE_DIR, "server", "exo_daemon.py"),
@@ -3147,6 +3148,177 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertIn("/api/sync-catalog", ui_html)
         self.assertIn("/api/catalog", ui_html)
         self.assertIn("applySavedOffsetForSelection", ui_html)
+
+    def test_ogle_false_positive_vetting_and_plot_sync(self):
+        """Verify OGLE seeing/sky parsing, BaseMAD rescaling, active windowing, clustering, and plot sync."""
+        import tempfile
+        from unittest.mock import patch
+        from astropy.io import fits
+        from xworlds import microlensing_math
+
+        # 1. Parse phot.dat column 4 (seeing_px) and column 5 (sky) while keeping 3-tuple API intact
+        phot_rows = []
+        for idx_p in range(60):
+            h_v = 2461000.0 + float(idx_p)
+            m_v = 18.0
+            see_v = 1.4
+            sky_v = 120.0
+            if idx_p == 15:
+                see_v = 9.5
+            if idx_p == 30:
+                sky_v = 450.0
+            phot_rows.append(f"{h_v} {m_v} 0.020 {see_v} {sky_v}")
+        h3, f3, e3 = data_fetch.parse_ogle_photometry("\n".join(phot_rows))
+        self.assertEqual(len(h3), 60)
+        h5, f5, e5, see5, sky5 = data_fetch.parse_ogle_photometry_with_quality("\n".join(phot_rows))
+        self.assertEqual(len(see5), 60)
+        self.assertAlmostEqual(float(see5[15]), 9.5, places=2)
+        self.assertAlmostEqual(float(sky5[30]), 450.0, places=2)
+
+        # 2. 10-year PSPL with noisy baseline (base_mad ~ 1.5) and 50 baseline spikes > 5 sigma -> pspl_normal
+        rng = np.random.RandomState(101)
+        t_10y = np.linspace(-3000.0, 650.0, 2000)
+        a_10y = microlensing_math.vb_pspl_magnification(t_10y, 0.0, 0.25, 15.0)
+        mod_10y = (0.8 * a_10y) + 0.2
+        e_10y = np.full_like(t_10y, 0.010, dtype=np.float64)
+        # Inject sigma=0.015 Gaussian scatter (1.5 * e_10y) on 0.010 error -> base_mad ~ 1.5
+        f_10y = mod_10y + rng.normal(0.0, 0.015, len(t_10y))
+        base_idx = np.where(np.abs(t_10y) > 250.0)[0]
+        spike_picks = base_idx[:: max(1, len(base_idx) // 50)][:50]
+        f_10y[spike_picks] += 0.10
+        cls_base = microlensing_math.classify_microlensing_event(
+            t_10y,
+            f_10y,
+            e_10y,
+            {"t0_days": 0.0, "tE_days": 15.0, "max_mag": float(np.max(f_10y)), "delta_chi2_vs_flat": 8000.0},
+            mod_10y
+        )
+        self.assertEqual(cls_base["decision"], "pspl_normal")
+        self.assertAlmostEqual(cls_base["base_mad"], 1.5, delta=0.25)
+
+        # 3. Points separated by a 150-day seasonal gap do NOT merge into a 3-point cluster
+        t_gap = np.sort(np.concatenate([
+            np.linspace(-400.0, -250.0, 40),
+            np.array([-5.0, -4.0, 146.0]),
+            np.linspace(150.0, 180.0, 25)
+        ]))
+        e_gap = np.full_like(t_gap, 0.01, dtype=np.float64)
+        mod_gap = np.ones_like(t_gap, dtype=np.float64)
+        f_gap = np.ones_like(t_gap, dtype=np.float64)
+        f_gap[(t_gap == -5.0) | (t_gap == -4.0) | (t_gap == 146.0)] = 1.0 + 0.042
+        cls_gap = microlensing_math.classify_microlensing_event(
+            t_gap,
+            f_gap,
+            e_gap,
+            {"t0_days": 0.0, "tE_days": 60.0, "max_mag": 1.042, "delta_chi2_vs_flat": 10.0},
+            mod_gap
+        )
+        self.assertEqual(cls_gap["decision"], "pspl_normal")
+
+        # 4. Extreme seeing spikes (seeing > 8.0 px) are masked before anomaly clustering
+        t_see = np.linspace(-300.0, 40.0, 160)
+        e_see = np.full_like(t_see, 0.01, dtype=np.float64)
+        mod_see = np.ones_like(t_see, dtype=np.float64)
+        f_see = np.ones_like(t_see, dtype=np.float64)
+        see_arr = np.full_like(t_see, 1.3, dtype=np.float64)
+        sky_arr = np.full_like(t_see, 110.0, dtype=np.float64)
+        bad_idx = np.where((t_see >= -2.0) & (t_see <= 4.0))[0][:5]
+        f_see[bad_idx] = 1.08
+        see_arr[bad_idx] = 9.2
+        cls_see = microlensing_math.classify_microlensing_event(
+            t_see,
+            f_see,
+            e_see,
+            {"t0_days": 0.0, "tE_days": 15.0, "max_mag": 1.08, "delta_chi2_vs_flat": 300.0},
+            mod_see,
+            seeing=see_arr,
+            sky=sky_arr
+        )
+        self.assertEqual(cls_see["decision"], "pspl_normal")
+
+        # 5. Real peak caustic with 2 consecutive points (sigma=8.0, -8.5, gap=1.0d, chi2=136.25) -> microlensing_anomaly
+        t_pk = np.linspace(-30.0, 30.0, 61)
+        e_pk = np.full_like(t_pk, 0.01, dtype=np.float64)
+        mod_pk = np.ones_like(t_pk, dtype=np.float64)
+        f_pk = np.ones_like(t_pk, dtype=np.float64)
+        idx_c1 = int(np.argmin(np.abs(t_pk - 0.0)))
+        idx_c2 = idx_c1 + 1  # step = 1.0 day
+        f_pk[idx_c1] = 1.0 + (8.0 * 0.01)
+        f_pk[idx_c2] = 1.0 - (8.5 * 0.01)
+        cls_pk = microlensing_math.classify_microlensing_event(
+            t_pk,
+            f_pk,
+            e_pk,
+            {"t0_days": 0.0, "tE_days": 10.0, "max_mag": 1.5, "delta_chi2_vs_flat": 500.0},
+            mod_pk
+        )
+        self.assertEqual(cls_pk["decision"], "microlensing_anomaly")
+        self.assertGreaterEqual(cls_pk["anom_chi2"], 136.0)
+
+        # 6. OGLE plot title displays "OGLE-IV Microlensing", BaseMAD legend, zoomed X-axis, and FITS headers
+        import matplotlib.pyplot as plt
+        captured_figs = []
+        orig_subplots = plt.subplots
+
+        def capture_subplots(*args, **kwargs):
+            fig, axes = orig_subplots(*args, **kwargs)
+            captured_figs.append((fig, axes))
+            return fig, axes
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            live_alerts = [{
+                "event_id": "OGLE-2026-BLG-0007",
+                "ra": 268.5,
+                "dec": -28.5,
+                "t0_guess": 2461000.0,
+                "tE_guess": 15.0,
+                "u0_guess": 0.25,
+                "phot_url": "https://ogle.example.test/phot.dat",
+                "alt_phot_url": ""
+            }]
+            p_lines = []
+            rng_w = np.random.RandomState(55)
+            for idx_w, tw in enumerate(np.linspace(-600.0, 120.0, 220)):
+                hjd_w = 2461000.0 + tw
+                amp_w = float(microlensing_math.vb_pspl_magnification([tw], 0.0, 0.25, 15.0)[0])
+                fl_w = (0.8 * amp_w) + 0.2 + float(rng_w.normal(0.0, 0.015))
+                mag_w = 18.0 - (2.5 * np.log10(max(fl_w, 0.1)))
+                p_lines.append(f"{hjd_w:.5f} {mag_w:.4f} 0.011 1.4 120.0")
+            raw_phot_txt = "\n".join(p_lines)
+
+            class FakeProc:
+                def __init__(self, rc, out_b, err_b=b""):
+                    self.returncode = rc
+                    self.stdout = out_b
+                    self.stderr = err_b
+
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=live_alerts), \
+                 patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, raw_phot_txt.encode("latin1"), b"HTTP/2 200\r\n")), \
+                 patch.object(export_tools.plt, "subplots", side_effect=capture_subplots):
+                exo_worker.scan_ogle_microlensing_targets(1, "", False, out_paths)
+
+            self.assertEqual(len(captured_figs), 1)
+            _, axes = captured_figs[0]
+            title_txt = axes[0].get_title()
+            self.assertIn("OGLE-IV Microlensing", title_txt)
+            self.assertNotIn("Roman Microlensing", title_txt)
+            x_lo, x_hi = axes[0].get_xlim()
+            self.assertGreaterEqual(x_lo, -370.0)
+            self.assertLessEqual(x_hi, 125.0)
+            leg3_texts = [t.get_text() for t in axes[2].get_legend().get_texts()]
+            self.assertTrue(any("|Residual| / (Error x " in s for s in leg3_texts), leg3_texts)
+
+            with open(out_paths["log_file"], "r", encoding="utf-8") as fl:
+                log_txt = fl.read()
+            self.assertIn("BaseMAD=", log_txt)
+            self.assertIn("SeeR=", log_txt)
+
+            fits_p = os.path.join(out_paths["exports_dir"], "hlsp_exo_ogle-2026-blg-0007.fits")
+            with fits.open(fits_p) as hdul:
+                self.assertIn("BASE_MAD", hdul[1].header)
+                self.assertIn("ANOM_CHI2", hdul[1].header)
+                self.assertIn("RESIDUAL_SIGMA", hdul[1].columns.names)
 
 
 if __name__ == "__main__":

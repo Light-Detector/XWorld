@@ -1734,7 +1734,7 @@ def scan_microlensing_targets(targets_count, output_paths):
             + str(round(anom_hours, 2))
             + "h ("
             + str(run_points)
-            + " pts) | PeakSig="
+            + " pts) | BaseMAD=1.00 | PeakSig="
             + str(round(max_sigma, 2))
             + " | RAM="
             + str(ram_mb)
@@ -1771,6 +1771,8 @@ def scan_microlensing_targets(targets_count, output_paths):
             "MAX_SIG": round(max_sigma, 2),
             "ANOM_PTS": int(run_points),
             "ANOM_HR": round(anom_hours, 3),
+            "BASE_MAD": 1.0,
+            "ANOM_CHI2": round(float(delta_chi2), 2),
             "DISPOS": decision
         }
         export_tools.save_microlensing_fits_table(
@@ -1956,6 +1958,8 @@ def scan_ogle_microlensing_targets(
         )
 
         t_start = time.time()
+        see_in = None
+        sky_in = None
         if ev_source == "roman_fallback":
             raw_t, raw_f, raw_e, quality, _ = simulate_light_curve(
                 kind="planet",
@@ -1968,6 +1972,7 @@ def scan_ogle_microlensing_targets(
             e_in = raw_e[valid]
             fit_telescop = "ROMAN"
         else:
+            data_fetch.clear_last_ogle_quality()
             rel_p = item.get("rel_phot_url", "")
             if len(str(rel_p)) > 0:
                 t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
@@ -1989,6 +1994,9 @@ def scan_ogle_microlensing_targets(
                     "OGLE phot.dat fetch failed (" + err_det + ") for " + event_id + " | URL=" + active_url + "; skipping."
                 )
                 continue
+            q_info = data_fetch.get_last_ogle_quality()
+            see_in = q_info.get("seeing")
+            sky_in = q_info.get("sky")
             fit_telescop = "OGLE"
 
         fit_res = microlensing_math.fit_pspl_emcee(
@@ -1998,14 +2006,18 @@ def scan_ogle_microlensing_targets(
             t0_init=item.get("t0_guess", None),
             u0_init=item.get("u0_guess", None),
             tE_init=item.get("tE_guess", None),
-            seed=(42 + idx)
+            seed=(42 + idx),
+            seeing=see_in,
+            sky=sky_in
         )
         cls_res = microlensing_math.classify_microlensing_event(
             fit_res["t_sorted"],
             fit_res["flux_norm"],
             fit_res["err_norm"],
             fit_res,
-            fit_res["pspl_model"]
+            fit_res["pspl_model"],
+            seeing=fit_res.get("seeing_sorted"),
+            sky=fit_res.get("sky_sorted")
         )
 
         decision = cls_res["decision"]
@@ -2020,6 +2032,12 @@ def scan_ogle_microlensing_targets(
         run_pts = int(max(cls_res["run_points"], cls_res["wing_run_points"]))
         anom_days = float(cls_res["anom_duration_days"])
         anom_hours = float(cls_res["anom_hours"])
+        k_mad = float(cls_res.get("base_mad", 1.0))
+        see_r_val = float(cls_res.get("see_r", 0.0))
+
+        see_log_part = ""
+        if cls_res.get("has_seeing_data", False):
+            see_log_part = " | SeeR=" + format(see_r_val, "+.3f")
 
         log_worker_event(
             log_path,
@@ -2034,6 +2052,9 @@ def scan_ogle_microlensing_targets(
             + str(round(fit_res["tE_err"], 2))
             + "d | u0="
             + str(round(fit_res["u0"], 4))
+            + " | BaseMAD="
+            + format(k_mad, ".2f")
+            + see_log_part
             + " | WingSig="
             + str(round(cls_res["wing_max_sigma"], 2))
             + " | PeakSig="
@@ -2054,7 +2075,9 @@ def scan_ogle_microlensing_targets(
             "t0_days": 0.0,
             "u0": fit_res["u0"],
             "tE_days": fit_res["tE_days"],
-            "delta_chi2": cls_res["delta_chi2"]
+            "delta_chi2": cls_res["delta_chi2"],
+            "base_mad": k_mad,
+            "source": fit_telescop
         }
         export_tools.save_microlensing_three_panel_plot(
             t_rel_d,
@@ -2065,7 +2088,9 @@ def scan_ogle_microlensing_targets(
             event_id,
             decision,
             png_path,
-            params=plot_params
+            params=plot_params,
+            source=fit_telescop,
+            base_mad=k_mad
         )
 
         fits_name = "hlsp_exo_" + safe_tag.lower() + ".fits"
@@ -2081,6 +2106,8 @@ def scan_ogle_microlensing_targets(
             "U0": round(float(fit_res["u0"]), 5),
             "MAX_MAG": round(max_mag, 4),
             "MAX_SIG": round(max_sigma, 2),
+            "BASE_MAD": round(k_mad, 3),
+            "ANOM_CHI2": round(float(cls_res.get("anom_chi2", cls_res["delta_chi2"])), 2),
             "ANOM_PTS": run_pts,
             "ANOM_HR": round(anom_hours, 3),
             "HLSPSRC": fit_telescop,

@@ -304,9 +304,48 @@ def save_microlensing_three_panel_plot(
     target_id,
     decision,
     output_png_path,
-    params=None
+    params=None,
+    source="",
+    base_mad=None
 ):
     # Step 1: Create dark 3-panel stacked figure
+    t_arr = np.asarray(t, dtype=np.float64)
+    f_arr = np.asarray(f, dtype=np.float64)
+    err_arr = np.asarray(err, dtype=np.float64)
+    pspl_arr = np.asarray(pspl_flux, dtype=np.float64)
+    res_arr = np.asarray(residuals, dtype=np.float64)
+
+    src_str = str(source).strip().upper()
+    if len(src_str) == 0 and params is not None and "source" in params:
+        src_str = str(params.get("source", "")).strip().upper()
+
+    is_ogle_target = (src_str == "OGLE") or str(target_id).strip().upper().startswith("OGLE-")
+    if base_mad is not None:
+        k_val = max(1.0, float(base_mad))
+    elif params is not None and "base_mad" in params:
+        k_val = max(1.0, float(params.get("base_mad", 1.0)))
+    else:
+        k_val = 1.0
+
+    te_val = 10.0
+    t0_ref = 0.0
+    if params is not None:
+        if "tE_days" in params:
+            te_val = max(float(params["tE_days"]), 0.05)
+        if "t0_days" in params:
+            t0_ref = float(params["t0_days"])
+
+    zoom_xlim = None
+    if len(t_arr) > 1:
+        min_t = float(np.min(t_arr))
+        max_t = float(np.max(t_arr))
+        if (max_t - min_t) > 400.0 and is_ogle_target:
+            half_w = min(max(3.5 * te_val, 60.0), 365.0)
+            x_lo = max(min_t, t0_ref - half_w)
+            x_hi = min(max_t, t0_ref + half_w)
+            if x_hi > x_lo:
+                zoom_xlim = (x_lo, x_hi)
+
     fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
     fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
 
@@ -318,16 +357,23 @@ def save_microlensing_three_panel_plot(
     # Step 2: Panel 1 — Observed magnification vs PSPL Paczynski curve
     ax1 = axes[0]
     style_dark_axis(ax1)
-    ax1.errorbar(t, f, yerr=err, fmt=".", color="#c9d1d9", ecolor="#484f58", markersize=2.0, alpha=0.55, label="Observed Mag")
-    ax1.plot(t, pspl_flux, "--", color="#39c5cf", linewidth=1.3, label="Single-Lens PSPL Fit")
+    ax1.errorbar(t_arr, f_arr, yerr=err_arr, fmt=".", color="#c9d1d9", ecolor="#484f58", markersize=2.0, alpha=0.55, label="Observed Mag")
+    ax1.plot(t_arr, pspl_arr, "--", color="#39c5cf", linewidth=1.3, label="Single-Lens PSPL Fit")
     ax1.axhline(1.0, color="#8b949e", linestyle=":", linewidth=0.9, alpha=0.6)
 
     title_extra = ""
     if params is not None and "tE_days" in params and "u0" in params:
-        title_extra = " | u0=" + str(round(params["u0"], 3)) + ", tE=" + str(round(params["tE_days"], 1)) + "d"
+        u0_str = format(float(params["u0"]), ".3f")
+        te_str = format(float(params["tE_days"]), ".1f")
+        title_extra = " | u0=" + u0_str + ", tE=" + te_str + "d"
+
+    if is_ogle_target:
+        inst_title = "OGLE-IV Microlensing"
+    else:
+        inst_title = "Roman Microlensing"
 
     ax1.set_title(
-        target_id + ": Roman Microlensing (" + decision + ")" + title_extra,
+        target_id + ": " + inst_title + " (" + decision + ")" + title_extra,
         color=accent_color,
         fontsize=10
     )
@@ -340,13 +386,13 @@ def save_microlensing_three_panel_plot(
     # Step 3: Panel 2 — Planetary deviation residuals
     ax2 = axes[1]
     style_dark_axis(ax2)
-    delta_mag = (f - pspl_flux)
-    ax2.plot(t, delta_mag, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - PSPL")
+    delta_mag = (f_arr - pspl_arr)
+    ax2.plot(t_arr, delta_mag, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - PSPL")
     ax2.axhline(0.0, color="#39c5cf", linestyle="--", linewidth=1.0)
 
-    anom_mask = (np.abs(residuals) >= 3.0)
+    anom_mask = (np.abs(res_arr) >= 3.0)
     if int(np.sum(anom_mask)) > 0:
-        ax2.plot(t[anom_mask], delta_mag[anom_mask], ".", color="#f85149", markersize=3.5, label="Caustic (>3 sigma)")
+        ax2.plot(t_arr[anom_mask], delta_mag[anom_mask], ".", color="#f85149", markersize=3.5, label="Caustic (>3 sigma)")
 
     ax2.set_title("Planetary Deviation Residuals (Observed - PSPL)", color=accent_color, fontsize=10)
     ax2.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
@@ -355,11 +401,13 @@ def save_microlensing_three_panel_plot(
     for text_obj in leg2.get_texts():
         text_obj.set_color("#c9d1d9")
 
-    # Step 4: Panel 3 — Residual SNR timeline
+    # Step 4: Panel 3 — Rescaled Residual SNR timeline
     ax3 = axes[2]
     style_dark_axis(ax3)
-    abs_sigma = np.abs(residuals)
-    ax3.plot(t, abs_sigma, "-", color="#f0883e", linewidth=1.1, label="|Residual| / Error")
+    abs_sigma = np.abs(res_arr)
+    k_str = format(k_val, ".2f")
+    sig_lbl = "|Residual| / (Error x " + k_str + ")"
+    ax3.plot(t_arr, abs_sigma, "-", color="#f0883e", linewidth=1.1, label=sig_lbl)
     ax3.axhline(3.0, color="#f85149", linestyle="--", linewidth=1.1, label="3-Sigma Alert Threshold")
     ax3.set_title("Caustic Spike Significance Timeline", color=accent_color, fontsize=10)
     ax3.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
@@ -367,6 +415,25 @@ def save_microlensing_three_panel_plot(
     leg3 = ax3.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
     for text_obj in leg3.get_texts():
         text_obj.set_color("#c9d1d9")
+
+    if zoom_xlim is not None:
+        in_z = (t_arr >= zoom_xlim[0]) & (t_arr <= zoom_xlim[1])
+        ax1.set_xlim(zoom_xlim[0], zoom_xlim[1])
+        ax2.set_xlim(zoom_xlim[0], zoom_xlim[1])
+        ax3.set_xlim(zoom_xlim[0], zoom_xlim[1])
+        if int(np.sum(in_z)) >= 5:
+            y1_lo = float(np.min(np.minimum(f_arr[in_z], pspl_arr[in_z])))
+            y1_hi = float(np.max(np.maximum(f_arr[in_z], pspl_arr[in_z])))
+            pad1 = max(0.05, 0.12 * (y1_hi - y1_lo))
+            ax1.set_ylim(y1_lo - pad1, y1_hi + pad1)
+
+            y2_lo = float(np.min(delta_mag[in_z]))
+            y2_hi = float(np.max(delta_mag[in_z]))
+            pad2 = max(0.02, 0.15 * (y2_hi - y2_lo))
+            ax2.set_ylim(y2_lo - pad2, y2_hi + pad2)
+
+            y3_hi = max(4.0, float(np.max(abs_sigma[in_z])) * 1.15)
+            ax3.set_ylim(0.0, y3_hi)
 
     # Step 5: Save figure and release memory cleanly
     fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
@@ -994,6 +1061,8 @@ def save_microlensing_fits_table(
         "U0",
         "MAX_MAG",
         "MAX_SIG",
+        "BASE_MAD",
+        "ANOM_CHI2",
         "ANOM_PTS",
         "ANOM_HR",
         "HLSPSRC",
@@ -1006,6 +1075,8 @@ def save_microlensing_fits_table(
             default_v = tel_str
         elif key == "DISPOS":
             default_v = "UNKNOWN"
+        elif key == "BASE_MAD":
+            default_v = 1.0
         else:
             default_v = 0.0
         val = cards.get(key, default_v)

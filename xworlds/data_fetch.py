@@ -28,6 +28,7 @@ except ImportError:
 
 LAST_OGLE_ERROR = ""
 LAST_MAST_ERROR = ""
+LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
 
 EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=id&output=csv"
 _DEFAULT_DATA_DIR = config.DATA_DIR
@@ -244,6 +245,17 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
 
 def get_last_ogle_error():
     return str(LAST_OGLE_ERROR)
+
+
+def clear_last_ogle_quality():
+    # Clear cached OGLE seeing and sky arrays before a new target fetch.
+    global LAST_OGLE_QUALITY
+    LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
+
+
+def get_last_ogle_quality():
+    # Return a shallow copy of the last fetched OGLE quality arrays.
+    return dict(LAST_OGLE_QUALITY)
 
 
 def get_last_mast_error():
@@ -3524,17 +3536,21 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
 #   flux     : Relative linear flux array normalized near median baseline (float64)
 #   flux_err : Linear flux uncertainty array (float64)
 # ---------------------------------------------------------------------
-def parse_ogle_photometry(raw_text):
-    # Step 1: Reject HTML error bodies and extract clean numeric phot.dat rows
+def parse_ogle_photometry_with_quality(raw_text):
+    # Step 1: Reject HTML error bodies and extract phot.dat mag, err, seeing, and sky columns
     if not raw_text:
-        return None, None, None
+        return None, None, None, None, None
     low_head = raw_text[:400].lower()
     if "<html" in low_head or "not found" in low_head:
-        return None, None, None
+        return None, None, None, None, None
 
     hjd_list = []
     mag_list = []
     merr_list = []
+    see_list = []
+    sky_list = []
+    has_quality_cols = False
+
     for raw_line in raw_text.splitlines():
         line_s = raw_line.strip()
         if len(line_s) == 0 or line_s.startswith("#"):
@@ -3552,12 +3568,36 @@ def parse_ogle_photometry(raw_text):
             continue
         if merr_val <= 0.0 or merr_val > 0.50 or mag_val < 9.0 or mag_val > 23.5:
             continue
+
+        see_val = float("nan")
+        sky_val = float("nan")
+        if len(cols) >= 5:
+            try:
+                cand_see = float(cols[3])
+                cand_sky = float(cols[4])
+                if math.isfinite(cand_see) and math.isfinite(cand_sky):
+                    see_val = cand_see
+                    sky_val = cand_sky
+                    has_quality_cols = True
+            except Exception:
+                pass
+        elif len(cols) >= 4:
+            try:
+                cand_see = float(cols[3])
+                if math.isfinite(cand_see):
+                    see_val = cand_see
+                    has_quality_cols = True
+            except Exception:
+                pass
+
         hjd_list.append(hjd_val)
         mag_list.append(mag_val)
         merr_list.append(merr_val)
+        see_list.append(see_val)
+        sky_list.append(sky_val)
 
     if len(hjd_list) < 20:
-        return None, None, None
+        return None, None, None, None, None
 
     # Step 2: Sort chronologically and convert I-band magnitudes into relative flux
     hjd_arr = np.array(hjd_list, dtype=np.float64)
@@ -3571,6 +3611,19 @@ def parse_ogle_photometry(raw_text):
     mag_ref = float(np.median(mag_arr))
     flux_arr = np.power(10.0, (-0.4 * (mag_arr - mag_ref)))
     flux_err = flux_arr * 0.921034 * merr_arr
+
+    if has_quality_cols:
+        see_arr = np.array(see_list, dtype=np.float64)[order]
+        sky_arr = np.array(sky_list, dtype=np.float64)[order]
+    else:
+        see_arr = None
+        sky_arr = None
+
+    return hjd_arr, flux_arr, flux_err, see_arr, sky_arr
+
+
+def parse_ogle_photometry(raw_text):
+    hjd_arr, flux_arr, flux_err, _, _ = parse_ogle_photometry_with_quality(raw_text)
     return hjd_arr, flux_arr, flux_err
 
 
@@ -3587,10 +3640,12 @@ def parse_ogle_photometry(raw_text):
 #   flux         : Linear flux array or None
 #   flux_err     : Linear flux uncertainty array or None
 # ---------------------------------------------------------------------
-def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=None):
+def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False, extra_urls=None):
     global LAST_OGLE_ERROR
+    global LAST_OGLE_QUALITY
+    LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
     if offline:
-        return None, None, None
+        return None, None, None, None, None
     urls_to_try = []
     if phot_url and len(str(phot_url).strip()) > 0:
         urls_to_try.append(str(phot_url).strip())
@@ -3629,10 +3684,11 @@ def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=N
             else:
                 out_txt = ""
             if proc.returncode == 0 and len(out_txt.strip()) > 0:
-                hjd, flx, ferr = parse_ogle_photometry(out_txt)
+                hjd, flx, ferr, see_arr, sky_arr = parse_ogle_photometry_with_quality(out_txt)
                 if hjd is not None:
                     LAST_OGLE_ERROR = ""
-                    return hjd, flx, ferr
+                    LAST_OGLE_QUALITY = {"seeing": see_arr, "sky": sky_arr}
+                    return hjd, flx, ferr, see_arr, sky_arr
             err_msg = url + " -> rc=" + str(proc.returncode)
             if http_code > 0:
                 err_msg = err_msg + ", HTTP " + str(http_code)
@@ -3642,4 +3698,14 @@ def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=N
 
     if len(err_list) > 0:
         LAST_OGLE_ERROR = "; ".join(err_list)
-    return None, None, None
+    return None, None, None, None, None
+
+
+def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=None):
+    hjd, flx, ferr, _, _ = fetch_ogle_photometry_with_quality(
+        phot_url,
+        alt_phot_url=alt_phot_url,
+        offline=offline,
+        extra_urls=extra_urls
+    )
+    return hjd, flx, ferr
