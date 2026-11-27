@@ -38,6 +38,8 @@ INDEX_HTML = config.INDEX_HTML
 LOG_FILE = config.LOG_FILE
 WORKER_TELEMETRY_LOG = os.path.join(config.DATA_DIR, "worker_telemetry.log")
 CATALOG_CACHE_FILE = os.path.join(config.DATA_DIR, "catalog_index.json")
+SCAN_PROGRESS_JSON = config.SCAN_PROGRESS_JSON
+TOI_CACHE_CSV = config.TOI_CACHE_CSV
 
 # Process management PID and token paths
 PID_DAEMON = config.PID_DAEMON
@@ -444,6 +446,10 @@ def load_synchronized_state():
         st["dataset_source"] = ""
     if "dataset_label" not in st:
         st["dataset_label"] = ""
+    if "order" not in st:
+        st["order"] = "reverse"
+    if "skip_scanned" not in st:
+        st["skip_scanned"] = True
 
     iso_ist = get_ist_iso_timestamp()
     if "last_update" not in st or str(st["last_update"]).endswith("Z"):
@@ -746,6 +752,16 @@ class ExoHandler(SimpleHTTPRequestHandler):
         dataset_label = str(params.get("dataset_label", [""])[0]).strip()
         custom_url = str(params.get("custom_url", [""])[0]).strip()
         use_offline = str(params.get("offline", ["0"])[0]).strip().lower() in ("1", "true")
+        raw_order = str(params.get("order", ["reverse"])[0]).strip().lower()
+        if raw_order not in ("reverse", "forward"):
+            raw_order = "reverse"
+
+        raw_skip_val = params.get("skip_scanned", ["1"])[0]
+        if isinstance(raw_skip_val, bool):
+            skip_scanned = raw_skip_val
+        else:
+            low_skip = str(raw_skip_val).strip().lower()
+            skip_scanned = low_skip not in ("0", "false", "no", "off")
 
         try:
             scan_offset = max(0, int(params.get("offset", ["0"])[0]))
@@ -829,6 +845,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     scan_sector = 108
 
+        dataset_id = catalog_index.resolve_dataset_id(
+            raw_mode,
+            sector=scan_sector,
+            dataset_url=dataset_url,
+            dataset_source=dataset_source
+        )
         resolved = {
             "mode": raw_mode,
             "sector": scan_sector,
@@ -836,11 +858,28 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "targets": scan_targets,
             "custom_url": custom_url,
             "offline": use_offline,
+            "order": raw_order,
+            "skip_scanned": skip_scanned,
+            "dataset_id": dataset_id,
             "dataset_url": dataset_url,
             "dataset_source": dataset_source,
             "dataset_label": dataset_label
         }
         return resolved, ""
+
+    def _resolve_progress_file(self):
+        if SCAN_PROGRESS_JSON != config.SCAN_PROGRESS_JSON:
+            return SCAN_PROGRESS_JSON
+        if STATE_JSON != config.STATE_JSON:
+            return os.path.join(os.path.dirname(os.path.abspath(STATE_JSON)), "scan_progress.json")
+        return SCAN_PROGRESS_JSON
+
+    def _resolve_toi_cache_file(self):
+        if TOI_CACHE_CSV != config.TOI_CACHE_CSV:
+            return TOI_CACHE_CSV
+        if STATE_JSON != config.STATE_JSON:
+            return os.path.join(os.path.dirname(os.path.abspath(STATE_JSON)), "toi_cache.csv")
+        return TOI_CACHE_CSV
 
     def _execute_scan_request(self, params):
         if is_worker_scan_active():
@@ -862,6 +901,8 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 "sector": resolved["sector"],
                 "offset": resolved["offset"],
                 "targets": resolved["targets"],
+                "order": resolved["order"],
+                "skip_scanned": resolved["skip_scanned"],
                 "custom_url": resolved["custom_url"],
                 "offline": resolved["offline"],
                 "dataset_url": resolved["dataset_url"],
@@ -882,8 +923,16 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "--offset",
             str(resolved["offset"]),
             "--targets",
-            str(resolved["targets"])
+            str(resolved["targets"]),
+            "--order",
+            resolved["order"]
         ]
+        if resolved["skip_scanned"]:
+            cmd.append("--skip-scanned")
+        else:
+            cmd.append("--no-skip-scanned")
+        if len(resolved["dataset_id"]) > 0:
+            cmd.extend(["--dataset-id", resolved["dataset_id"]])
         if resolved["custom_url"].startswith("https://"):
             cmd.extend(["--custom-url", resolved["custom_url"]])
         if len(resolved["dataset_url"]) > 0:
@@ -910,6 +959,16 @@ class ExoHandler(SimpleHTTPRequestHandler):
         if p == "/api/scan":
             params = self._parse_post_params(u.query)
             self._execute_scan_request(params)
+        elif p == "/api/sync-catalog":
+            sync_data = catalog_index.sync_catalog_and_progress(
+                cache_path=CATALOG_CACHE_FILE,
+                progress_path=self._resolve_progress_file(),
+                toi_cache_path=self._resolve_toi_cache_file(),
+                force_refresh=True,
+                ttl_hours=6
+            )
+            cat_bytes = json.dumps(sync_data, indent=2).encode("utf-8")
+            send_bytes_response(self, "application/json", cat_bytes)
         elif p == "/api/clear-log":
             clear_msg = clear_telemetry_log()
             payload = json.dumps({"ok": True, "message": clear_msg}).encode("utf-8")
@@ -969,11 +1028,13 @@ class ExoHandler(SimpleHTTPRequestHandler):
             send_bytes_response(self, "application/json", state_bytes)
 
         # Route 2b: Auto-Updating Live Catalog Releases Index
-        elif p == "/api/catalog_options":
+        elif p in ("/api/catalog", "/api/catalog_options"):
             params = parse_qs(u.query)
             force_ref = params.get("refresh", ["0"])[0] in ("1", "true")
-            catalog_data = catalog_index.discover_live_catalog_options(
-                CATALOG_CACHE_FILE,
+            catalog_data = catalog_index.sync_catalog_and_progress(
+                cache_path=CATALOG_CACHE_FILE,
+                progress_path=self._resolve_progress_file(),
+                toi_cache_path=self._resolve_toi_cache_file(),
                 force_refresh=force_ref,
                 ttl_hours=6
             )

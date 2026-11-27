@@ -890,6 +890,112 @@ def _resolve_toi_cache_path(cache_path=None):
     return TOI_CACHE_FILE
 
 
+# ---------------------------------------------------------------------
+# NAME: Scanned Target ECSV Set Loader
+# FORMULA: scanned = {row["target"] for row in candidates_scientific.ecsv}
+# WHAT IT DOES: Reads existing target identifiers from ECSV into a fast set
+# HOW IT HELPS: Skips already-analyzed stars and alerts before FITS downloads
+# QUANTITIES:
+#   ecsv_path : Path to candidates_scientific.ecsv catalog file (string)
+#   scanned   : Set of scanned target ID strings (set)
+# ---------------------------------------------------------------------
+def load_scanned_targets_from_ecsv(ecsv_path):
+    scanned = set()
+    if not ecsv_path or (not os.path.isfile(ecsv_path)):
+        return scanned
+
+    try:
+        f_in = open(ecsv_path, "r", encoding="utf-8", errors="replace")
+        raw_lines = f_in.readlines()
+        f_in.close()
+    except Exception:
+        return scanned
+
+    data_lines = []
+    for line in raw_lines:
+        stripped = line.strip()
+        if len(stripped) == 0 or stripped.startswith("#"):
+            continue
+        data_lines.append(stripped)
+
+    if len(data_lines) < 2:
+        return scanned
+
+    hdr_reader = csv.reader([data_lines[0]], delimiter=" ")
+    hdr_cols = next(hdr_reader, [])
+    target_idx = 0
+    col_i = 0
+    while col_i < len(hdr_cols):
+        if hdr_cols[col_i].strip().lower() == "target":
+            target_idx = col_i
+            break
+        col_i = (col_i + 1)
+
+    row_reader = csv.reader(data_lines[1:], delimiter=" ")
+    for cols in row_reader:
+        if target_idx < len(cols):
+            t_val = cols[target_idx].strip()
+            if len(t_val) > 0:
+                scanned.add(t_val)
+
+    return scanned
+
+
+def _is_target_in_scanned(item_dict, skip_targets):
+    if not skip_targets or (not isinstance(item_dict, dict)):
+        return False
+
+    for key_name in ("target", "event_id", "tic_id"):
+        val_s = str(item_dict.get(key_name, "")).strip()
+        if len(val_s) > 0 and val_s in skip_targets:
+            return True
+
+    tic_val = str(item_dict.get("tic_id", "")).strip()
+    toi_val = str(item_dict.get("toi", "")).strip()
+    if len(tic_val) > 0 and len(toi_val) > 0:
+        combo = tic_val + "_TOI_" + toi_val
+        if combo in skip_targets:
+            return True
+
+    return False
+
+
+def _head_content_length(url_str, timeout_sec=8):
+    clean_u = str(url_str).strip()
+    if (not clean_u.startswith("https://")) and (not clean_u.startswith("http://")):
+        return 0
+
+    t_str = str(max(2, int(timeout_sec)))
+    cmd = [
+        "curl",
+        "-sI",
+        "-L",
+        "--connect-timeout",
+        t_str,
+        "--max-time",
+        t_str,
+        clean_u
+    ]
+    try:
+        proc = run_curl_with_dns_fallback(cmd, int(timeout_sec), text_mode=True)
+        if proc.returncode != 0:
+            return 0
+        hdr_txt = _decode_proc_text(proc.stdout)
+        if len(hdr_txt.strip()) == 0:
+            hdr_txt = _decode_proc_text(proc.stderr)
+        cl_val = 0
+        for h_line in hdr_txt.splitlines():
+            if ":" in h_line:
+                h_k, h_v = h_line.split(":", 1)
+                if h_k.strip().lower() == "content-length":
+                    raw_num = h_v.strip()
+                    if raw_num.isdigit():
+                        cl_val = int(raw_num)
+        return cl_val
+    except Exception:
+        return 0
+
+
 def _save_toi_cache_atomic(cache_file, csv_text):
     try:
         abs_path = os.path.abspath(cache_file)
@@ -925,15 +1031,97 @@ def _load_fresh_toi_cache(cache_file, limit, ttl_hours=TOI_CACHE_TTL_HOURS):
         return []
 
 
-def _fetch_exofop_toi_catalog(limit=20, source_url="", cache_path=None, ttl_hours=TOI_CACHE_TTL_HOURS):
+def _select_toi_rows_with_order(all_rows, safe_limit, offset=0, order="forward", skip_targets=None, scan_meta=None):
+    total_cnt = len(all_rows)
+    best_num = -1.0
+    best_str = ""
+    for row in all_rows:
+        toi_s = str(row.get("toi", "")).strip()
+        try:
+            toi_f = float(toi_s)
+        except Exception:
+            toi_f = -1.0
+        if toi_f > best_num:
+            best_num = toi_f
+            best_str = toi_s
+        elif len(best_str) == 0 and len(toi_s) > 0:
+            best_str = toi_s
+
+    clean_order = str(order).strip().lower()
+    if clean_order == "reverse":
+        indexed = []
+        r_idx = 0
+        while r_idx < len(all_rows):
+            r_obj = all_rows[r_idx]
+            try:
+                t_key = float(str(r_obj.get("toi", "")).strip())
+            except Exception:
+                t_key = -1.0
+            indexed.append((t_key, r_idx, r_obj))
+            r_idx = (r_idx + 1)
+        indexed.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+        ordered_rows = []
+        for pair in indexed:
+            ordered_rows.append(pair[2])
+    else:
+        ordered_rows = list(all_rows)
+
+    cur_idx = max(0, int(offset))
+    selected = []
+    skipped_n = 0
+    while cur_idx < len(ordered_rows) and len(selected) < safe_limit:
+        cand = ordered_rows[cur_idx]
+        cur_idx = (cur_idx + 1)
+        if _is_target_in_scanned(cand, skip_targets):
+            skipped_n = (skipped_n + 1)
+            continue
+        selected.append(cand)
+
+    if isinstance(scan_meta, dict):
+        scan_meta["skipped_count"] = skipped_n
+        scan_meta["next_offset"] = cur_idx
+        scan_meta["total_count"] = total_cnt
+        scan_meta["latest_release_id"] = best_str
+
+    return selected
+
+
+def _fetch_exofop_toi_catalog(
+    limit=20,
+    source_url="",
+    cache_path=None,
+    ttl_hours=TOI_CACHE_TTL_HOURS,
+    offset=0,
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
     safe_limit = max(1, int(limit))
     cache_file = _resolve_toi_cache_path(cache_path)
+    need_full = (
+        int(offset) > 0
+        or str(order).strip().lower() == "reverse"
+        or (skip_targets is not None and len(skip_targets) > 0)
+        or (scan_meta is not None)
+    )
+    if need_full:
+        cache_read_limit = None
+    else:
+        cache_read_limit = safe_limit
 
     # Step 1: Return cached TOIs immediately when cache exists within 24-hour TTL
-    cached_rows = _load_fresh_toi_cache(cache_file, safe_limit, ttl_hours=ttl_hours)
+    cached_rows = _load_fresh_toi_cache(cache_file, cache_read_limit, ttl_hours=ttl_hours)
     if len(cached_rows) > 0:
-        _log_telemetry("TOI catalog loaded: " + str(len(cached_rows)) + " targets (source=cache)")
-        return cached_rows[:safe_limit]
+        selected = _select_toi_rows_with_order(
+            cached_rows,
+            safe_limit,
+            offset=offset,
+            order=order,
+            skip_targets=skip_targets,
+            scan_meta=scan_meta
+        )
+        _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=cache)")
+        return selected
 
     # Step 2: Download ExoFOP-TESS TOI CSV via centralized DoH curl runner
     target_url = str(source_url).strip()
@@ -958,11 +1146,19 @@ def _fetch_exofop_toi_catalog(limit=20, source_url="", cache_path=None, ttl_hour
         http_code = _extract_http_status_from_headers(proc.stderr)
         csv_text = _decode_proc_text(proc.stdout)
         if rc == 0 and (http_code == 0 or http_code < 400) and len(csv_text.strip()) > 0:
-            live_rows = _parse_exofop_toi_csv_rows(csv_text, limit=safe_limit)
+            live_rows = _parse_exofop_toi_csv_rows(csv_text, limit=cache_read_limit)
             if len(live_rows) > 0:
                 _save_toi_cache_atomic(cache_file, csv_text)
-                _log_telemetry("TOI catalog loaded: " + str(len(live_rows)) + " targets (source=live)")
-                return live_rows[:safe_limit]
+                selected = _select_toi_rows_with_order(
+                    live_rows,
+                    safe_limit,
+                    offset=offset,
+                    order=order,
+                    skip_targets=skip_targets,
+                    scan_meta=scan_meta
+                )
+                _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=live)")
+                return selected
             _log_telemetry(
                 "ExoFOP TOI fetch failed (curl exit "
                 + str(rc)
@@ -982,9 +1178,17 @@ def _fetch_exofop_toi_catalog(limit=20, source_url="", cache_path=None, ttl_hour
         _log_telemetry("ExoFOP TOI fetch failed (exception: " + str(err) + ")")
 
     # Step 3: Fall back to verified offline catalog when live fetch fails
-    fallback_rows = get_verified_toi_fallback()[:safe_limit]
-    _log_telemetry("TOI catalog loaded: " + str(len(fallback_rows)) + " targets (source=fallback)")
-    return fallback_rows
+    fallback_all = get_verified_toi_fallback()
+    selected_fb = _select_toi_rows_with_order(
+        fallback_all,
+        safe_limit,
+        offset=offset,
+        order=order,
+        skip_targets=skip_targets,
+        scan_meta=scan_meta
+    )
+    _log_telemetry("TOI catalog loaded: " + str(len(selected_fb)) + " targets (source=fallback)")
+    return selected_fb
 
 
 # ---------------------------------------------------------------------
@@ -998,7 +1202,15 @@ def _fetch_exofop_toi_catalog(limit=20, source_url="", cache_path=None, ttl_hour
 #   cache_path : Optional override path for TOI CSV cache (string or None)
 #   targets    : List of TOI dictionaries with consistent TIC and orbit values
 # ---------------------------------------------------------------------
-def fetch_toi_target_catalog(limit=20, offline=False, cache_path=None):
+def fetch_toi_target_catalog(
+    limit=20,
+    offline=False,
+    cache_path=None,
+    offset=0,
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
     # Step 1: Validate target limit count
     safe_limit = int(limit)
     if safe_limit <= 0:
@@ -1007,12 +1219,71 @@ def fetch_toi_target_catalog(limit=20, offline=False, cache_path=None):
     # Step 2: Return verified fallback catalog immediately when offline
     if offline:
         fallback_catalog = get_verified_toi_fallback()
-        targets = fallback_catalog[:safe_limit]
+        targets = _select_toi_rows_with_order(
+            fallback_catalog,
+            safe_limit,
+            offset=offset,
+            order=order,
+            skip_targets=skip_targets,
+            scan_meta=scan_meta
+        )
         _log_telemetry("TOI catalog loaded: " + str(len(targets)) + " targets (source=fallback)")
         return targets
 
     # Step 3: Load from fresh 24-hour CSV cache or live ExoFOP download
-    return _fetch_exofop_toi_catalog(limit=safe_limit, source_url=EXOFOP_TOI_CSV_URL, cache_path=cache_path)
+    return _fetch_exofop_toi_catalog(
+        limit=safe_limit,
+        source_url=EXOFOP_TOI_CSV_URL,
+        cache_path=cache_path,
+        offset=offset,
+        order=order,
+        skip_targets=skip_targets,
+        scan_meta=scan_meta
+    )
+
+
+def _parse_spoc_manifest_chunk(raw_slice, safe_sector, skip_first_partial, skip_last_partial=False):
+    parsed_rows = []
+    if len(raw_slice) == 0:
+        return parsed_rows
+
+    lines = raw_slice.splitlines()
+    if skip_first_partial and len(lines) > 1:
+        lines = lines[1:]
+    if skip_last_partial and len(lines) > 1 and (not raw_slice.endswith("\n")):
+        lines = lines[:-1]
+
+    for line in lines:
+        if "_lc.fits" in line and "https://" in line:
+            tokens = line.split()
+            fits_url = ""
+            filename = ""
+            for raw_tok in tokens:
+                tok = raw_tok.strip("'\"")
+                if tok.startswith("https://"):
+                    fits_url = tok
+                elif tok.endswith("_lc.fits"):
+                    filename = tok
+
+            if len(fits_url) > 0:
+                tic_id = "TIC_UNKNOWN"
+                if len(filename) > 0:
+                    parts = filename.split("-")
+                    if len(parts) >= 3:
+                        raw_tid = parts[2].lstrip("0")
+                        if len(raw_tid) == 0:
+                            raw_tid = "0"
+                        tic_id = "TIC_" + raw_tid
+                parsed_rows.append(
+                    {
+                        "tic_id": tic_id,
+                        "filename": filename,
+                        "url": fits_url,
+                        "sector": safe_sector,
+                        "source": "mast_manifest"
+                    }
+                )
+    return parsed_rows
 
 
 # ---------------------------------------------------------------------
@@ -1027,11 +1298,21 @@ def fetch_toi_target_catalog(limit=20, offline=False, cache_path=None):
 #   offline : Return deterministic fallback item when True (boolean)
 #   items   : List of dictionaries containing tic_id and MAST URL (list)
 # ---------------------------------------------------------------------
-def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False, dataset_url=""):
-    # Step 1: Compute byte-range bounds to cover requested lines
+def fetch_sector_manifest_slice(
+    sector,
+    offset=0,
+    count=15,
+    offline=False,
+    dataset_url="",
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
+    # Step 1: Compute byte-range bounds and resolve manifest URL
     safe_sector = int(sector)
     safe_offset = max(0, int(offset))
     safe_count = max(1, int(count))
+    clean_order = str(order).strip().lower()
 
     clean_ds = str(dataset_url).strip()
     if clean_ds.startswith("https://") or clean_ds.startswith("http://"):
@@ -1044,72 +1325,117 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False, datas
             + "_lc.sh"
         )
 
-    if safe_offset < 250:
-        start_byte = 0
-        span_bytes = 63000
-        slice_start_index = safe_offset
-        skip_first_partial = False
-    else:
-        approx_bytes = (safe_offset * 185)
-        start_byte = max(0, approx_bytes - 512)
-        span_bytes = max(16384, (safe_count * 350))
-        slice_start_index = 0
-        skip_first_partial = True
-
-    end_byte = (start_byte + span_bytes)
-
-    # Step 2: Retrieve byte slice via curl range request when online
-    if not offline:
-        raw_slice = slice_manifest_range(manifest_url, start_byte, end_byte)
-    else:
-        raw_slice = ""
-
     items = []
-    if len(raw_slice) > 0:
-        lines = raw_slice.splitlines()
-        if skip_first_partial and len(lines) > 1:
-            lines = lines[1:]
+    skipped_n = 0
+    consumed_n = 0
+    est_total = 0
 
-        parsed_rows = []
-        for line in lines:
-            if "_lc.fits" in line and "https://" in line:
-                tokens = line.split()
-                fits_url = ""
-                filename = ""
-                for tok in tokens:
-                    if tok.startswith("https://"):
-                        fits_url = tok
-                    elif tok.endswith("_lc.fits"):
-                        filename = tok
-
-                if len(fits_url) > 0:
-                    tic_id = "TIC_UNKNOWN"
-                    if len(filename) > 0:
-                        parts = filename.split("-")
-                        if len(parts) >= 3:
-                            raw_tid = parts[2].lstrip("0")
-                            if len(raw_tid) == 0:
-                                raw_tid = "0"
-                            tic_id = "TIC_" + raw_tid
-                    parsed_rows.append(
-                        {
-                            "tic_id": tic_id,
-                            "filename": filename,
-                            "url": fits_url,
-                            "sector": safe_sector,
-                            "source": "mast_manifest"
-                        }
+    # Step 2: Slice manifest in reverse or forward order with skip-scanned advance
+    if not offline:
+        seen_urls = set()
+        if clean_order == "reverse":
+            total_bytes = _head_content_length(manifest_url, timeout_sec=8)
+            if total_bytes > 0:
+                est_total = max(1, int(total_bytes // 185))
+                chunk_span = max(63000, (safe_count * 500))
+                cur_end = ((total_bytes - 1) - (safe_offset * 185))
+                chunk_iter = 0
+                while cur_end >= 0 and len(items) < safe_count and chunk_iter < 6:
+                    cur_start = max(0, (cur_end - chunk_span) + 1)
+                    raw_slice = slice_manifest_range(manifest_url, cur_start, cur_end)
+                    if len(raw_slice) == 0:
+                        break
+                    raw_rows = _parse_spoc_manifest_chunk(
+                        raw_slice,
+                        safe_sector,
+                        (cur_start > 0),
+                        skip_last_partial=(cur_end < (total_bytes - 1))
                     )
+                    raw_rows.reverse()
+                    for cand in raw_rows:
+                        u_key = str(cand.get("url", ""))
+                        if u_key in seen_urls:
+                            continue
+                        seen_urls.add(u_key)
+                        consumed_n = (consumed_n + 1)
+                        if _is_target_in_scanned(cand, skip_targets):
+                            skipped_n = (skipped_n + 1)
+                            continue
+                        items.append(cand)
+                        if len(items) >= safe_count:
+                            break
+                    cur_end = (cur_start - 1)
+                    chunk_iter = (chunk_iter + 1)
+            else:
+                raw_slice = slice_manifest_range(manifest_url, 0, 63000)
+                if len(raw_slice) > 0:
+                    raw_rows = _parse_spoc_manifest_chunk(raw_slice, safe_sector, False, False)
+                    raw_rows.reverse()
+                    est_total = len(raw_rows)
+                    if safe_offset < len(raw_rows):
+                        for cand in raw_rows[safe_offset:]:
+                            consumed_n = (consumed_n + 1)
+                            if _is_target_in_scanned(cand, skip_targets):
+                                skipped_n = (skipped_n + 1)
+                                continue
+                            items.append(cand)
+                            if len(items) >= safe_count:
+                                break
+        else:
+            cur_byte = 0
+            span_bytes = 63000
+            chunk_iter = 0
+            while len(items) < safe_count and chunk_iter < 6:
+                if chunk_iter == 0:
+                    if safe_offset < 250:
+                        cur_byte = 0
+                        span_bytes = 63000
+                        slice_start_index = safe_offset
+                        skip_first = False
+                    else:
+                        cur_byte = max(0, (safe_offset * 185) - 512)
+                        span_bytes = max(32768, (safe_count * 400))
+                        slice_start_index = 0
+                        skip_first = True
+                else:
+                    slice_start_index = 0
+                    skip_first = True
+                    span_bytes = max(32768, (safe_count * 400))
 
-        end_idx = (slice_start_index + safe_count)
-        items = parsed_rows[slice_start_index:end_idx]
+                end_byte = (cur_byte + span_bytes)
+                raw_slice = slice_manifest_range(manifest_url, cur_byte, end_byte)
+                if len(raw_slice) == 0:
+                    break
+                raw_rows = _parse_spoc_manifest_chunk(raw_slice, safe_sector, skip_first, False)
+                if slice_start_index > 0:
+                    cand_rows = raw_rows[slice_start_index:]
+                else:
+                    cand_rows = raw_rows
 
-    # Step 3: Fall back to MAST CAOM API if live .sh sector manifest fails or is empty
-    if (not offline) and len(items) == 0:
+                for cand in cand_rows:
+                    u_key = str(cand.get("url", ""))
+                    if u_key in seen_urls:
+                        continue
+                    seen_urls.add(u_key)
+                    consumed_n = (consumed_n + 1)
+                    if _is_target_in_scanned(cand, skip_targets):
+                        skipped_n = (skipped_n + 1)
+                        continue
+                    items.append(cand)
+                    if len(items) >= safe_count:
+                        break
+
+                if len(raw_slice.encode("utf-8", errors="replace")) < (span_bytes - 512) or len(cand_rows) == 0:
+                    break
+                cur_byte = (end_byte + 1)
+                chunk_iter = (chunk_iter + 1)
+
+    # Step 3: Fall back to MAST CAOM API if live .sh sector manifest fails or yields nothing without skips
+    if (not offline) and len(items) == 0 and skipped_n == 0:
         req_obj = {
             "service": "Mast.Caom.Filtered",
             "format": "json",
-            "pagesize": max(5, (safe_offset + safe_count) * 2),
+            "pagesize": max(10, (safe_offset + safe_count) * 4),
             "page": 1,
             "params": {
                 "columns": "obs_id,target_name,sequence_number,dataURL,dataproduct_type",
@@ -1167,10 +1493,21 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False, datas
                             "source": "mast_caom_api"
                         }
                     )
+                if clean_order == "reverse":
+                    caom_parsed.reverse()
+                est_total = max(est_total, len(caom_parsed))
                 if len(caom_parsed) > safe_offset:
-                    items = caom_parsed[safe_offset:(safe_offset + safe_count)]
+                    caom_window = caom_parsed[safe_offset:]
                 else:
-                    items = caom_parsed[:safe_count]
+                    caom_window = caom_parsed
+                for c_row in caom_window:
+                    consumed_n = (consumed_n + 1)
+                    if _is_target_in_scanned(c_row, skip_targets):
+                        skipped_n = (skipped_n + 1)
+                        continue
+                    items.append(c_row)
+                    if len(items) >= safe_count:
+                        break
                 if len(items) > 0:
                     print("Sector", safe_sector, "target list acquired via MAST CAOM API:", len(items))
         except Exception as err_caom:
@@ -1191,6 +1528,13 @@ def fetch_sector_manifest_slice(sector, offset=0, count=15, offline=False, datas
             }
         ]
         items = fallback_items[:safe_count]
+        consumed_n = len(items)
+
+    if isinstance(scan_meta, dict):
+        scan_meta["skipped_count"] = skipped_n
+        scan_meta["next_offset"] = (safe_offset + consumed_n)
+        scan_meta["latest_release_id"] = safe_sector
+        scan_meta["total_count"] = est_total
 
     return items
 
@@ -1453,7 +1797,7 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
                 "source": "exofop_csv"
             }
         )
-        if len(targets) >= int(limit):
+        if (limit is not None) and (len(targets) >= int(limit)):
             break
 
     return targets
@@ -1471,21 +1815,43 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
 #   offline     : Use vetted offline fallback catalog when True (boolean)
 #   targets     : List of TOI target dictionaries (list)
 # ---------------------------------------------------------------------
-def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=False, cache_path=None):
+def fetch_toi_targets_for_dataset(
+    limit=20,
+    sector=0,
+    dataset_url="",
+    offline=False,
+    cache_path=None,
+    offset=0,
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
     safe_limit = max(1, int(limit))
     if offline:
-        return fetch_toi_target_catalog(limit=safe_limit, offline=True, cache_path=cache_path)
+        return fetch_toi_target_catalog(
+            limit=safe_limit,
+            offline=True,
+            cache_path=cache_path,
+            offset=offset,
+            order=order,
+            skip_targets=skip_targets,
+            scan_meta=scan_meta
+        )
 
     clean_ds = str(dataset_url).strip()
 
     # Step 1: Resolve TOI hosts present in an attached SPOC sector manifest
     if clean_ds.endswith("_lc.sh") and int(sector) > 0:
+        sec_meta = {}
         sec_items = fetch_sector_manifest_slice(
             sector=int(sector),
-            offset=0,
+            offset=offset,
             count=80,
             offline=False,
-            dataset_url=clean_ds
+            dataset_url=clean_ds,
+            order=order,
+            skip_targets=None,
+            scan_meta=sec_meta
         )
         url_by_tid = {}
         tid_strs = []
@@ -1497,18 +1863,27 @@ def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=Fa
 
         if len(tid_strs) > 0:
             cache_file = _resolve_toi_cache_path(cache_path)
-            cached_all = _load_fresh_toi_cache(cache_file, limit=20000)
+            cached_all = _load_fresh_toi_cache(cache_file, limit=None)
             matched = []
+            skipped_n = 0
             if len(cached_all) > 0:
                 for c_item in cached_all:
                     tid_int = int(c_item.get("tid", 0))
                     if tid_int in url_by_tid:
+                        if _is_target_in_scanned(c_item, skip_targets):
+                            skipped_n = (skipped_n + 1)
+                            continue
                         c_copy = dict(c_item)
                         c_copy["fits_url"] = url_by_tid[tid_int]
                         matched.append(c_copy)
                         if len(matched) >= safe_limit:
                             break
-                if len(matched) > 0:
+                if len(matched) > 0 or skipped_n > 0:
+                    if isinstance(scan_meta, dict):
+                        scan_meta["skipped_count"] = skipped_n
+                        scan_meta["next_offset"] = sec_meta.get("next_offset", max(0, int(offset)))
+                        scan_meta["total_count"] = sec_meta.get("total_count", len(tid_strs))
+                        scan_meta["latest_release_id"] = int(sector)
                     _log_telemetry("TOI catalog loaded: " + str(len(matched)) + " targets (source=cache)")
                     return matched
             else:
@@ -1519,22 +1894,46 @@ def fetch_toi_targets_for_dataset(limit=20, sector=0, dataset_url="", offline=Fa
                     for row in tab:
                         parsed = parse_toi_archive_row(row)
                         if parsed is not None:
+                            if _is_target_in_scanned(parsed, skip_targets):
+                                skipped_n = (skipped_n + 1)
+                                continue
                             tid_int = int(parsed.get("tid", 0))
                             if tid_int in url_by_tid:
                                 parsed["fits_url"] = url_by_tid[tid_int]
                             matched.append(parsed)
                             if len(matched) >= safe_limit:
                                 break
-                if len(matched) > 0:
+                if len(matched) > 0 or skipped_n > 0:
+                    if isinstance(scan_meta, dict):
+                        scan_meta["skipped_count"] = skipped_n
+                        scan_meta["next_offset"] = sec_meta.get("next_offset", max(0, int(offset)))
+                        scan_meta["total_count"] = sec_meta.get("total_count", len(tid_strs))
+                        scan_meta["latest_release_id"] = int(sector)
                     _log_telemetry("TOI catalog loaded: " + str(len(matched)) + " targets (source=live)")
                     return matched
 
     # Step 2: Query attached ExoFOP-TESS live TOI CSV URL with 24h local cache
     if "exofop.ipac.caltech.edu" in clean_ds and "download_toi.php" in clean_ds:
-        return _fetch_exofop_toi_catalog(limit=safe_limit, source_url=clean_ds, cache_path=cache_path)
+        return _fetch_exofop_toi_catalog(
+            limit=safe_limit,
+            source_url=clean_ds,
+            cache_path=cache_path,
+            offset=offset,
+            order=order,
+            skip_targets=skip_targets,
+            scan_meta=scan_meta
+        )
 
     # Step 3: Fall back to cached or live ExoFOP-TESS TOI catalog
-    return fetch_toi_target_catalog(limit=safe_limit, offline=False, cache_path=cache_path)
+    return fetch_toi_target_catalog(
+        limit=safe_limit,
+        offline=False,
+        cache_path=cache_path,
+        offset=offset,
+        order=order,
+        skip_targets=skip_targets,
+        scan_meta=scan_meta
+    )
 
 
 # ---------------------------------------------------------------------
@@ -2307,27 +2706,152 @@ def _query_hlsp_sector_urls(sec_num, off_num, cnt_num):
 #   offline : Return synthetic offline benchmark targets ONLY when True (boolean)
 #   items   : List of target dictionaries containing url and hlsp_source
 # ---------------------------------------------------------------------
-def _slice_single_hlsp_script(script_url, source_tag, safe_sector, safe_offset, safe_count):
-    if safe_offset < 150:
-        start_byte = 0
-        span_bytes = 65536
-        slice_start = safe_offset
-        skip_first = False
+def _slice_caom_rows_with_skip(caom_rows, safe_offset, safe_count, order="forward", skip_targets=None):
+    rows = list(caom_rows)
+    if str(order).strip().lower() == "reverse":
+        rows.reverse()
+    total_cnt = len(rows)
+    cur_idx = max(0, int(safe_offset))
+    selected = []
+    skipped_n = 0
+    while cur_idx < len(rows) and len(selected) < safe_count:
+        cand = rows[cur_idx]
+        cur_idx = (cur_idx + 1)
+        if _is_target_in_scanned(cand, skip_targets):
+            skipped_n = (skipped_n + 1)
+            continue
+        selected.append(cand)
+    return selected, skipped_n, cur_idx, total_cnt
+
+
+def _slice_single_hlsp_script(
+    script_url,
+    source_tag,
+    safe_sector,
+    safe_offset,
+    safe_count,
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
+    clean_order = str(order).strip().lower()
+    selected = []
+    skipped_n = 0
+    consumed_n = 0
+    est_total = 0
+    seen_urls = set()
+
+    if clean_order == "reverse":
+        total_bytes = _head_content_length(script_url, timeout_sec=8)
+        if total_bytes > 0:
+            est_total = max(1, int(total_bytes // 280))
+            chunk_span = max(65536, (safe_count * 700))
+            cur_end = ((total_bytes - 1) - (safe_offset * 280))
+            chunk_iter = 0
+            while cur_end >= 0 and len(selected) < safe_count and chunk_iter < 6:
+                cur_start = max(0, (cur_end - chunk_span) + 1)
+                raw_slice = slice_manifest_range(script_url, cur_start, cur_end)
+                if len(raw_slice) == 0:
+                    break
+                parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, (cur_start > 0))
+                parsed_rows.reverse()
+                for cand in parsed_rows:
+                    u_key = str(cand.get("url", ""))
+                    if u_key in seen_urls:
+                        continue
+                    seen_urls.add(u_key)
+                    consumed_n = (consumed_n + 1)
+                    if _is_target_in_scanned(cand, skip_targets):
+                        skipped_n = (skipped_n + 1)
+                        continue
+                    selected.append(cand)
+                    if len(selected) >= safe_count:
+                        break
+                cur_end = (cur_start - 1)
+                chunk_iter = (chunk_iter + 1)
+        else:
+            raw_slice = slice_manifest_range(script_url, 0, 65536)
+            if len(raw_slice) > 0:
+                parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, False)
+                parsed_rows.reverse()
+                est_total = len(parsed_rows)
+                if safe_offset < len(parsed_rows):
+                    for cand in parsed_rows[safe_offset:]:
+                        consumed_n = (consumed_n + 1)
+                        if _is_target_in_scanned(cand, skip_targets):
+                            skipped_n = (skipped_n + 1)
+                            continue
+                        selected.append(cand)
+                        if len(selected) >= safe_count:
+                            break
     else:
-        start_byte = max(0, (safe_offset * 280) - 512)
-        span_bytes = max(32768, (safe_count * 700))
-        slice_start = 0
-        skip_first = True
+        cur_byte = 0
+        span_bytes = 65536
+        chunk_iter = 0
+        while len(selected) < safe_count and chunk_iter < 6:
+            if chunk_iter == 0:
+                if safe_offset < 150:
+                    cur_byte = 0
+                    span_bytes = 65536
+                    slice_start = safe_offset
+                    skip_first = False
+                else:
+                    cur_byte = max(0, (safe_offset * 280) - 512)
+                    span_bytes = max(32768, (safe_count * 700))
+                    slice_start = 0
+                    skip_first = True
+            else:
+                slice_start = 0
+                skip_first = True
+                span_bytes = max(32768, (safe_count * 700))
 
-    end_byte = (start_byte + span_bytes)
-    raw_slice = slice_manifest_range(script_url, start_byte, end_byte)
-    parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first)
-    if slice_start > 0:
-        parsed_rows = parsed_rows[slice_start:]
-    return parsed_rows[:safe_count]
+            end_byte = (cur_byte + span_bytes)
+            raw_slice = slice_manifest_range(script_url, cur_byte, end_byte)
+            if len(raw_slice) == 0:
+                break
+            parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first)
+            if slice_start > 0:
+                cand_rows = parsed_rows[slice_start:]
+            else:
+                cand_rows = parsed_rows
+
+            for cand in cand_rows:
+                u_key = str(cand.get("url", ""))
+                if u_key in seen_urls:
+                    continue
+                seen_urls.add(u_key)
+                consumed_n = (consumed_n + 1)
+                if _is_target_in_scanned(cand, skip_targets):
+                    skipped_n = (skipped_n + 1)
+                    continue
+                selected.append(cand)
+                if len(selected) >= safe_count:
+                    break
+
+            if len(raw_slice.encode("utf-8", errors="replace")) < (span_bytes - 512) or len(cand_rows) == 0:
+                break
+            cur_byte = (end_byte + 1)
+            chunk_iter = (chunk_iter + 1)
+
+    if isinstance(scan_meta, dict):
+        scan_meta["skipped_count"] = skipped_n
+        scan_meta["next_offset"] = (safe_offset + consumed_n)
+        scan_meta["latest_release_id"] = safe_sector
+        scan_meta["total_count"] = est_total
+
+    return selected
 
 
-def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False, dataset_url=""):
+def fetch_faint_hlsp_targets(
+    sector,
+    offset=0,
+    count=15,
+    offline=False,
+    dataset_url="",
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
     # Step 1: Normalize bounds and return offline synthetic targets only if offline=True
     safe_sector = int(sector)
     safe_offset = max(0, int(offset))
@@ -2365,7 +2889,13 @@ def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False, dataset_
                 "source": "offline_fallback"
             }
         ]
-        return fallback_items[:safe_count]
+        items_off = fallback_items[:safe_count]
+        if isinstance(scan_meta, dict):
+            scan_meta["skipped_count"] = 0
+            scan_meta["next_offset"] = (safe_offset + len(items_off))
+            scan_meta["latest_release_id"] = safe_sector
+            scan_meta["total_count"] = len(fallback_items)
+        return items_off
 
     # Step 2: Use attached dataset_url directly when provided (.sh script or mast_caom://)
     clean_ds = str(dataset_url).strip()
@@ -2387,40 +2917,84 @@ def fetch_faint_hlsp_targets(sector, offset=0, count=15, offline=False, dataset_
                 safe_count,
                 provenance_list=[prov_tag]
             )
-            if safe_offset > 0 and len(caom_rows) > safe_offset:
-                return caom_rows[safe_offset:(safe_offset + safe_count)]
-            return caom_rows[:safe_count]
+            items, sk_n, nx_off, tot_n = _slice_caom_rows_with_skip(
+                caom_rows,
+                safe_offset,
+                safe_count,
+                order=order,
+                skip_targets=skip_targets
+            )
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = sk_n
+                scan_meta["next_offset"] = nx_off
+                scan_meta["latest_release_id"] = caom_sec
+                scan_meta["total_count"] = tot_n
+            return items
 
         if low_ds.endswith(".sh") and (low_ds.startswith("https://") or low_ds.startswith("http://")):
             if "tglc" in low_ds:
                 src_tag = "TGLC"
             else:
                 src_tag = "QLP"
-            items = _slice_single_hlsp_script(clean_ds, src_tag, safe_sector, safe_offset, safe_count)
-            if len(items) == 0:
+            sh_meta = {}
+            items = _slice_single_hlsp_script(
+                clean_ds,
+                src_tag,
+                safe_sector,
+                safe_offset,
+                safe_count,
+                order=order,
+                skip_targets=skip_targets,
+                scan_meta=sh_meta
+            )
+            if len(items) == 0 and int(sh_meta.get("skipped_count", 0)) == 0:
                 caom_rows = _query_hlsp_caom_api(
                     safe_sector,
                     safe_offset,
                     safe_count,
                     provenance_list=[src_tag]
                 )
-                if safe_offset > 0 and len(caom_rows) > safe_offset:
-                    items = caom_rows[safe_offset:(safe_offset + safe_count)]
-                else:
-                    items = caom_rows[:safe_count]
+                items, sk_n, nx_off, tot_n = _slice_caom_rows_with_skip(
+                    caom_rows,
+                    safe_offset,
+                    safe_count,
+                    order=order,
+                    skip_targets=skip_targets
+                )
+                if isinstance(scan_meta, dict):
+                    scan_meta["skipped_count"] = sk_n
+                    scan_meta["next_offset"] = nx_off
+                    scan_meta["latest_release_id"] = safe_sector
+                    scan_meta["total_count"] = tot_n
+            else:
+                if isinstance(scan_meta, dict):
+                    scan_meta.update(sh_meta)
             return items
 
     # Step 3: Legacy sector lookup when no explicit dataset_url is passed
-    items = _query_hlsp_sector_urls(safe_sector, safe_offset, safe_count)
-    if len(items) == 0 and safe_sector != 55:
+    legacy_rows = _query_hlsp_sector_urls(safe_sector, 0, max(safe_count * 4, safe_offset + safe_count))
+    if len(legacy_rows) == 0 and safe_sector != 55:
         print(
             "No QLP/TGLC HLSP files released for Sector "
             + str(safe_sector)
             + "; auto-querying latest released HLSP sector (Sector 55)"
         )
-        items = _query_hlsp_sector_urls(55, safe_offset, safe_count)
-        for it in items:
+        legacy_rows = _query_hlsp_sector_urls(55, 0, max(safe_count * 4, safe_offset + safe_count))
+        for it in legacy_rows:
             it["fallback_from_sector"] = safe_sector
+
+    items, sk_n, nx_off, tot_n = _slice_caom_rows_with_skip(
+        legacy_rows,
+        safe_offset,
+        safe_count,
+        order=order,
+        skip_targets=skip_targets
+    )
+    if isinstance(scan_meta, dict):
+        scan_meta["skipped_count"] = sk_n
+        scan_meta["next_offset"] = nx_off
+        scan_meta["latest_release_id"] = safe_sector
+        scan_meta["total_count"] = tot_n
 
     return items
 
@@ -2688,7 +3262,7 @@ def _extract_attr_href(raw_chunk):
 #   count  : Maximum number of OGLE alert dicts to return (integer)
 #   alerts : List of alert metadata dicts containing phot_url and PSPL priors
 # ---------------------------------------------------------------------
-def fetch_ogle_ews_alerts(year=None, count=3, dataset_url=""):
+def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=None, skip_targets=None, scan_meta=None):
     global LAST_OGLE_ERROR
     LAST_OGLE_ERROR = ""
 
@@ -2876,12 +3450,67 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url=""):
                 "source": "ogle_ews"
             }
         )
-        if len(alerts) >= lim:
-            break
 
     if len(alerts) == 0:
         LAST_OGLE_ERROR = "No BLG event links found in OGLE EWS table"
-    return alerts
+        if isinstance(scan_meta, dict):
+            scan_meta["skipped_count"] = 0
+            scan_meta["next_offset"] = max(0, int(offset))
+            scan_meta["total_count"] = 0
+            scan_meta["latest_release_id"] = ""
+        return []
+
+    best_key = (0, 0)
+    best_id_str = ""
+    indexed_alerts = []
+    idx_pos = 0
+    while idx_pos < len(alerts):
+        al_obj = alerts[idx_pos]
+        try:
+            al_yr = int(al_obj.get("year", 0))
+        except Exception:
+            al_yr = 0
+        m_num = re.search(r"blg-(\d+)", str(al_obj.get("slug", "")), re.IGNORECASE)
+        if m_num:
+            al_num = int(m_num.group(1))
+        else:
+            al_num = 0
+        pair_key = (al_yr, al_num)
+        if pair_key > best_key:
+            best_key = pair_key
+            best_id_str = str(al_obj.get("event_id", ""))
+        indexed_alerts.append((pair_key, idx_pos, al_obj))
+        idx_pos = (idx_pos + 1)
+
+    if order is not None:
+        clean_ord = str(order).strip().lower()
+        if clean_ord == "reverse":
+            indexed_alerts.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+        elif clean_ord == "forward":
+            indexed_alerts.sort(key=lambda pair: (pair[0], pair[1]), reverse=False)
+
+    ordered_alerts = []
+    for pair in indexed_alerts:
+        ordered_alerts.append(pair[2])
+
+    cur_idx = max(0, int(offset))
+    selected = []
+    skipped_n = 0
+    while cur_idx < len(ordered_alerts) and len(selected) < lim:
+        cand = ordered_alerts[cur_idx]
+        cur_idx = (cur_idx + 1)
+        if _is_target_in_scanned(cand, skip_targets):
+            skipped_n = (skipped_n + 1)
+            continue
+        selected.append(cand)
+
+    if isinstance(scan_meta, dict):
+        scan_meta["skipped_count"] = skipped_n
+        scan_meta["next_offset"] = cur_idx
+        scan_meta["total_count"] = len(ordered_alerts)
+        scan_meta["latest_release_id"] = best_id_str
+
+    return selected
 
 
 # ---------------------------------------------------------------------

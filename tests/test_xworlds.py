@@ -2724,6 +2724,430 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertNotEqual(v_syn, "rejected_variable")
             self.assertEqual(v_syn, "planet_candidate")
 
+    def test_sync_catalog_new_sector_resets_and_unchanged_keeps_offset(self):
+        """Verify POST /api/sync-catalog resets next_offset on new SPOC/QLP sectors and preserves unchanged offsets."""
+        import http.server
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        def make_spoc_html(max_sec):
+            links = []
+            for s in range(106, max_sec + 1):
+                links.append('<a href="tesscurl_sector_' + str(s) + '_lc.sh">S' + str(s) + '</a>')
+            return "<html><body>" + "\n".join(links) + "</body></html>"
+
+        def make_qlp_html(max_sec):
+            links = []
+            for s in range(102, max_sec + 1):
+                s4 = str(s).zfill(4)
+                links.append('<a href="hlsp_qlp_tess_ffi_s' + s4 + '_tess_v01_llc-fits.sh">Q' + str(s) + '</a>')
+            return "<html><body>" + "\n".join(links) + "</body></html>"
+
+        def make_tglc_html():
+            return '<html><body><a href="hlsp_tglc_tess_ffi_s0055_tess_v1_llc.sh">T55</a></body></html>'
+
+        def make_ogle_html(max_ev=5):
+            rows = []
+            for idx in range(1, max_ev + 1):
+                n4 = str(idx).zfill(4)
+                rows.append(
+                    '<TR><TD><A HREF="blg-' + n4 + '.html">2026-BLG-' + n4 + '</A>'
+                    + '<TD>17:50:00<TD>-29:00:00<TD>2461000.0<TD>2026-03-01<TD>12.0<TD>0.2<TD>3.0</TR>'
+                )
+            return "<HTML><BODY><H1>OGLE-IV EWS 2026 SEASON</H1><TABLE>" + "".join(rows) + "</TABLE></BODY></HTML>"
+
+        toi_csv = (
+            "TIC ID,TOI,TFOPWG Disposition,RA,Dec,Epoch (BJD),Period (days),Duration (hours),Depth (ppm),Stellar Eff Temp (K),Stellar Radius (R_Sun)\n"
+            "100001,501.01,PC,120.0,-45.0,2459000.5,4.2,2.4,1200,5600,1.0\n"
+            "100002,502.01,PC,121.0,-44.0,2459001.5,5.2,2.8,1400,5700,1.1\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_state = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            orig_prog = getattr(exo_daemon, "SCAN_PROGRESS_JSON", "")
+            orig_toi = getattr(exo_daemon, "TOI_CACHE_CSV", "")
+
+            cache_p = os.path.join(tmp_d, "catalog_index.json")
+            state_p = os.path.join(tmp_d, "state.json")
+            prog_p = os.path.join(tmp_d, "scan_progress.json")
+            toi_p = os.path.join(tmp_d, "toi_cache.csv")
+
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = cache_p
+                exo_daemon.STATE_JSON = state_p
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates_scientific.ecsv")
+                exo_daemon.SCAN_PROGRESS_JSON = prog_p
+                exo_daemon.TOI_CACHE_CSV = toi_p
+
+                phase = {"spoc_max": 108, "qlp_max": 104}
+
+                def fake_fetch(url, timeout_sec=12):
+                    if "bulk_downloads" in url:
+                        return make_spoc_html(phase["spoc_max"])
+                    if "/hlsp/qlp" in url:
+                        return make_qlp_html(phase["qlp_max"])
+                    if "/hlsp/tglc" in url:
+                        return make_tglc_html()
+                    if "ogle" in url:
+                        return make_ogle_html(5)
+                    if "download_toi.php" in url:
+                        return toi_csv
+                    return ""
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+
+                try:
+                    with patch.object(catalog_index, "fetch_text_with_doh", side_effect=fake_fetch):
+                        # Initial baseline sync (SPOC 108, QLP 104)
+                        req1 = urllib.request.Request(base + "/api/sync-catalog", data=b"", method="POST")
+                        res1 = json.loads(urllib.request.urlopen(req1, timeout=5).read().decode("utf-8"))
+                        self.assertIn("scan_progress", res1)
+                        self.assertIn("new_releases_summary", res1)
+                        self.assertEqual(res1["sector"][0]["sector"], 108)
+
+                        # Simulate user scanning offset 0->20 on SPOC 108 and 0->15 on QLP 104
+                        catalog_index.update_scan_progress_record(
+                            "sector", "spoc_108", "reverse", 0, 20, latest_release_id=108, total_count=5000, progress_path=prog_p
+                        )
+                        catalog_index.update_scan_progress_record(
+                            "faint", "qlp_104", "reverse", 0, 15, latest_release_id=104, total_count=4000, progress_path=prog_p
+                        )
+
+                        # Second sync with unchanged sectors must preserve next_offset=20 and 15
+                        req2 = urllib.request.Request(base + "/api/sync-catalog", data=b"", method="POST")
+                        res2 = json.loads(urllib.request.urlopen(req2, timeout=5).read().decode("utf-8"))
+                        self.assertEqual(res2["scan_progress"]["sector|spoc_108|reverse"]["next_offset"], 20)
+                        self.assertEqual(res2["scan_progress"]["faint|qlp_104|reverse"]["next_offset"], 15)
+                        self.assertFalse(res2["new_releases_summary"]["modes"]["sector"]["changed"])
+                        self.assertFalse(res2["new_releases_summary"]["modes"]["faint"]["changed"])
+
+                        # Third sync with SPOC 109 & QLP 105 resets newest sector defaults to next_offset=0
+                        phase["spoc_max"] = 109
+                        phase["qlp_max"] = 105
+                        req3 = urllib.request.Request(base + "/api/sync-catalog", data=b"", method="POST")
+                        res3 = json.loads(urllib.request.urlopen(req3, timeout=5).read().decode("utf-8"))
+                        self.assertEqual(res3["sector"][0]["sector"], 109)
+                        self.assertEqual(res3["default_datasets"]["sector"], "spoc_109")
+                        self.assertEqual(res3["default_datasets"]["faint"], "qlp_105")
+                        self.assertEqual(res3["scan_progress"]["sector|spoc_109|reverse"]["next_offset"], 0)
+                        self.assertEqual(res3["scan_progress"]["faint|qlp_105|reverse"]["next_offset"], 0)
+                        self.assertTrue(res3["new_releases_summary"]["modes"]["sector"]["changed"])
+                        self.assertTrue(res3["new_releases_summary"]["modes"]["faint"]["changed"])
+
+                        # GET /api/catalog also includes scan_progress and new_releases_summary
+                        res_cat = json.loads(urllib.request.urlopen(base + "/api/catalog", timeout=5).read().decode("utf-8"))
+                        self.assertIn("scan_progress", res_cat)
+                        self.assertIn("new_releases_summary", res_cat)
+                        self.assertEqual(res_cat["scan_progress"]["sector|spoc_109|reverse"]["next_offset"], 0)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+                if orig_prog:
+                    exo_daemon.SCAN_PROGRESS_JSON = orig_prog
+                if orig_toi:
+                    exo_daemon.TOI_CACHE_CSV = orig_toi
+
+    def test_sync_catalog_ogle_and_toi_new_alerts_reset_reverse_offset(self):
+        """Verify new OGLE alerts and TOIs reset reverse next_offset to 0 and report delta > 0."""
+        import http.server
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        def make_toi_csv(max_idx):
+            lines = [
+                "TIC ID,TOI,TFOPWG Disposition,RA,Dec,Epoch (BJD),Period (days),Duration (hours),Depth (ppm),Stellar Eff Temp (K),Stellar Radius (R_Sun)"
+            ]
+            for i in range(1, max_idx + 1):
+                lines.append(
+                    str(200000 + i) + "," + str(500 + i) + ".01,PC,120.0,-45.0,2459000.5,4.2,2.4,1200,5600,1.0"
+                )
+            return "\n".join(lines) + "\n"
+
+        def make_ogle_html(max_ev):
+            rows = []
+            for idx in range(1, max_ev + 1):
+                n4 = str(idx).zfill(4)
+                rows.append(
+                    '<TR><TD><A HREF="blg-' + n4 + '.html">2026-BLG-' + n4 + '</A>'
+                    + '<TD>17:50:00<TD>-29:00:00<TD>2461000.0<TD>2026-03-01<TD>12.0<TD>0.2<TD>3.0</TR>'
+                )
+            return "<HTML><BODY><H1>OGLE-IV EWS 2026 SEASON</H1><TABLE>" + "".join(rows) + "</TABLE></BODY></HTML>"
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_state = exo_daemon.STATE_JSON
+            orig_prog = getattr(exo_daemon, "SCAN_PROGRESS_JSON", "")
+            orig_toi = getattr(exo_daemon, "TOI_CACHE_CSV", "")
+
+            cache_p = os.path.join(tmp_d, "catalog_index.json")
+            state_p = os.path.join(tmp_d, "state.json")
+            prog_p = os.path.join(tmp_d, "scan_progress.json")
+            toi_p = os.path.join(tmp_d, "toi_cache.csv")
+
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = cache_p
+                exo_daemon.STATE_JSON = state_p
+                exo_daemon.SCAN_PROGRESS_JSON = prog_p
+                exo_daemon.TOI_CACHE_CSV = toi_p
+
+                state = {"toi_n": 10, "ogle_n": 10}
+
+                def fake_fetch(url, timeout_sec=12):
+                    if "bulk_downloads" in url:
+                        return '<a href="tesscurl_sector_108_lc.sh">S108</a>'
+                    if "/hlsp/qlp" in url:
+                        return '<a href="hlsp_qlp_tess_ffi_s0104_tess_v01_llc-fits.sh">Q104</a>'
+                    if "/hlsp/tglc" in url:
+                        return '<a href="hlsp_tglc_tess_ffi_s0055_tess_v1_llc.sh">T55</a>'
+                    if "ogle" in url:
+                        return make_ogle_html(state["ogle_n"])
+                    if "download_toi.php" in url:
+                        return make_toi_csv(state["toi_n"])
+                    return ""
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+
+                try:
+                    with patch.object(catalog_index, "fetch_text_with_doh", side_effect=fake_fetch):
+                        # Sync 1: Establish 10 TOIs and 10 OGLE alerts
+                        req1 = urllib.request.Request(base + "/api/sync-catalog", data=b"", method="POST")
+                        urllib.request.urlopen(req1, timeout=5).read()
+
+                        # Simulate progress at non-zero reverse and forward offsets
+                        catalog_index.update_scan_progress_record(
+                            "sibling", "exofop_all_tois", "reverse", 0, 25,
+                            latest_release_id="510.01", total_count=10, progress_path=prog_p
+                        )
+                        catalog_index.update_scan_progress_record(
+                            "sibling", "exofop_all_tois", "forward", 0, 30,
+                            latest_release_id="510.01", total_count=10, progress_path=prog_p
+                        )
+                        catalog_index.update_scan_progress_record(
+                            "ogle", "ogle_live_2026", "reverse", 0, 14,
+                            latest_release_id="OGLE-2026-BLG-0010", total_count=10, progress_path=prog_p
+                        )
+                        catalog_index.update_scan_progress_record(
+                            "ogle", "ogle_live_2026", "forward", 0, 8,
+                            latest_release_id="OGLE-2026-BLG-0010", total_count=10, progress_path=prog_p
+                        )
+
+                        # Sync 2: +5 new TOIs and +4 new OGLE alerts arrive
+                        state["toi_n"] = 15
+                        state["ogle_n"] = 14
+                        req2 = urllib.request.Request(base + "/api/sync-catalog", data=b"", method="POST")
+                        res2 = json.loads(urllib.request.urlopen(req2, timeout=5).read().decode("utf-8"))
+
+                        self.assertEqual(res2["scan_progress"]["sibling|exofop_all_tois|reverse"]["next_offset"], 0)
+                        self.assertEqual(res2["scan_progress"]["sibling|exofop_all_tois|reverse"]["new_items_detected"], 5)
+                        self.assertEqual(res2["scan_progress"]["sibling|exofop_all_tois|forward"]["next_offset"], 30)
+                        self.assertEqual(res2["new_releases_summary"]["modes"]["sibling"]["new_items_detected"], 5)
+
+                        self.assertEqual(res2["scan_progress"]["ogle|ogle_live_2026|reverse"]["next_offset"], 0)
+                        self.assertEqual(res2["scan_progress"]["ogle|ogle_live_2026|reverse"]["new_items_detected"], 4)
+                        self.assertEqual(res2["scan_progress"]["ogle|ogle_live_2026|forward"]["next_offset"], 8)
+                        self.assertEqual(res2["new_releases_summary"]["modes"]["ogle"]["new_items_detected"], 4)
+                        self.assertTrue(os.path.exists(toi_p))
+                        with open(toi_p, "r", encoding="utf-8") as ft:
+                            self.assertIn("515.01", ft.read())
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.STATE_JSON = orig_state
+                if orig_prog:
+                    exo_daemon.SCAN_PROGRESS_JSON = orig_prog
+                if orig_toi:
+                    exo_daemon.TOI_CACHE_CSV = orig_toi
+
+    def test_worker_skips_scanned_ecsv_targets_and_updates_progress(self):
+        """Verify worker skips ECSV targets until count fresh targets are collected and saves next_offset."""
+        import json
+        import sys
+        import tempfile
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            ecsv_p = out_paths["candidates_ecsv"]
+            with open(ecsv_p, "w", encoding="utf-8") as fe:
+                fe.write("# %ECSV 1.0\n# ---\n# datatype:\n# - {name: target, datatype: string}\n")
+                fe.write("target\n")
+                fe.write("TIC_202\nTIC_203\nOGLE-2026-BLG-0003\nOGLE-2026-BLG-0004\n")
+
+            scanned_set = data_fetch.load_scanned_targets_from_ecsv(ecsv_p)
+            self.assertEqual(scanned_set, {"TIC_202", "TIC_203", "OGLE-2026-BLG-0003", "OGLE-2026-BLG-0004"})
+
+            # 1. Sector slicing skips TIC_202 and TIC_203 and collects 2 fresh targets (TIC_204, TIC_205)
+            manifest_txt = "\n".join([
+                "curl -f -o 'tess-s0108-0000000000000201-0100-s_lc.fits' 'https://mast.stsci.edu/201_lc.fits'",
+                "curl -f -o 'tess-s0108-0000000000000202-0100-s_lc.fits' 'https://mast.stsci.edu/202_lc.fits'",
+                "curl -f -o 'tess-s0108-0000000000000203-0100-s_lc.fits' 'https://mast.stsci.edu/203_lc.fits'",
+                "curl -f -o 'tess-s0108-0000000000000204-0100-s_lc.fits' 'https://mast.stsci.edu/204_lc.fits'",
+                "curl -f -o 'tess-s0108-0000000000000205-0100-s_lc.fits' 'https://mast.stsci.edu/205_lc.fits'",
+            ])
+            sec_meta = {}
+            with patch.object(data_fetch, "slice_manifest_range", return_value=manifest_txt):
+                items_sec = data_fetch.fetch_sector_manifest_slice(
+                    sector=108, offset=1, count=2, offline=False, order="forward",
+                    skip_targets=scanned_set, scan_meta=sec_meta
+                )
+            self.assertEqual([it["tic_id"] for it in items_sec], ["TIC_204", "TIC_205"])
+            self.assertEqual(sec_meta["skipped_count"], 2)
+            self.assertEqual(sec_meta["next_offset"], 5)
+
+            # 2. OGLE reverse slicing with skip_scanned=True skips 0004, 0003 and returns 0005, 0002
+            class FakeProc:
+                def __init__(self, rc, out_b, err_b=b""):
+                    self.returncode = rc
+                    self.stdout = out_b
+                    self.stderr = err_b
+
+            rows_ogle = []
+            for idx in range(5, 0, -1):
+                n4 = str(idx).zfill(4)
+                rows_ogle.append(
+                    '<TR><TD><A HREF="blg-' + n4 + '.html">2026-BLG-' + n4 + '</A>'
+                    + '<TD>17:50:00<TD>-29:00:00<TD>2461000.0<TD>2026-03-01<TD>12.0<TD>0.2<TD>3.0</TR>'
+                )
+            ogle_html = ("<HTML><BODY><H1>OGLE-IV EWS 2026 SEASON</H1><TABLE>" + "".join(rows_ogle) + "</TABLE></BODY></HTML>").encode("latin1")
+            og_meta_skip = {}
+            with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ogle_html, b"HTTP/2 200\r\n")):
+                alerts_skip = data_fetch.fetch_ogle_ews_alerts(
+                    year=2026, count=2, offset=0, order="reverse",
+                    skip_targets=scanned_set, scan_meta=og_meta_skip
+                )
+            self.assertEqual([a["event_id"] for a in alerts_skip], ["OGLE-2026-BLG-0005", "OGLE-2026-BLG-0002"])
+            self.assertEqual(og_meta_skip["skipped_count"], 2)
+            self.assertEqual(og_meta_skip["next_offset"], 4)
+
+            # With skip_targets=None (skip_scanned unchecked), OGLE ongoing events 0005, 0004 are NOT skipped
+            og_meta_noskip = {}
+            with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ogle_html, b"HTTP/2 200\r\n")):
+                alerts_all = data_fetch.fetch_ogle_ews_alerts(
+                    year=2026, count=2, offset=0, order="reverse",
+                    skip_targets=None, scan_meta=og_meta_noskip
+                )
+            self.assertEqual([a["event_id"] for a in alerts_all], ["OGLE-2026-BLG-0005", "OGLE-2026-BLG-0004"])
+            self.assertEqual(og_meta_noskip["skipped_count"], 0)
+            self.assertEqual(og_meta_noskip["next_offset"], 2)
+
+            # 3. Worker scan logs exact skipped/queued line and updates scan_progress.json
+            with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ogle_html, b"HTTP/2 200\r\n")), \
+                 patch.object(data_fetch, "fetch_ogle_photometry", return_value=(None, None, None)):
+                cli_argv = [
+                    "exo_worker.py", "--mode", "ogle", "--sector", "2026", "--offset", "0",
+                    "--targets", "2", "--order", "reverse", "--skip-scanned", "--output-dir", tmp_d
+                ]
+                with patch.object(sys, "argv", cli_argv):
+                    exo_worker.run_worker_pipeline()
+
+            with open(out_paths["log_file"], "r", encoding="utf-8") as fl:
+                w_log = fl.read()
+            self.assertIn("Skipped 2 already-scanned targets; queued 2 fresh targets.", w_log)
+
+            prog_p = os.path.join(tmp_d, "scan_progress.json")
+            self.assertTrue(os.path.exists(prog_p))
+            prog_entries = catalog_index.load_scan_progress(prog_p)
+            self.assertIn("ogle|ogle_live_2026|reverse", prog_entries)
+            self.assertEqual(prog_entries["ogle|ogle_live_2026|reverse"]["next_offset"], 4)
+
+    def test_daemon_and_ui_sync_progress_and_skip_scanned_controls(self):
+        """Verify /api/scan forwards order and skip_scanned flags and UI restores saved offsets."""
+        import http.server
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_state = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            orig_prog = getattr(exo_daemon, "SCAN_PROGRESS_JSON", "")
+            cache_p = os.path.join(tmp_d, "catalog_index.json")
+
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = cache_p
+                exo_daemon.STATE_JSON = os.path.join(tmp_d, "state.json")
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates.ecsv")
+                exo_daemon.SCAN_PROGRESS_JSON = os.path.join(tmp_d, "scan_progress.json")
+
+                with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                    catalog_index.discover_live_catalog_options(cache_p, force_refresh=True, ttl_hours=6)
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+                try:
+                    req = urllib.request.Request(
+                        base + "/api/scan",
+                        data=json.dumps({
+                            "mode": "ogle", "sector": 2026, "offset": 5, "targets": 10,
+                            "order": "forward", "skip_scanned": False, "offline": True
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                        resp = urllib.request.urlopen(req, timeout=5)
+                        self.assertEqual(resp.status, 200)
+                        launched = m_popen.call_args[0][0]
+                        self.assertIn("--order", launched)
+                        self.assertIn("forward", launched)
+                        self.assertIn("--no-skip-scanned", launched)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+                if orig_prog:
+                    exo_daemon.SCAN_PROGRESS_JSON = orig_prog
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn('id="scan-order"', ui_html)
+        self.assertIn('id="scan-skip-scanned"', ui_html)
+        self.assertIn("Skip Already Scanned", ui_html)
+        self.assertIn("/api/sync-catalog", ui_html)
+        self.assertIn("/api/catalog", ui_html)
+        self.assertIn("applySavedOffsetForSelection", ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -367,6 +367,14 @@
       </div>
 
       <div class="field">
+        <label for="scan-order">Scan Order</label>
+        <select id="scan-order">
+          <option value="reverse" selected>Newest First (Reverse)</option>
+          <option value="forward">Oldest First (Forward)</option>
+        </select>
+      </div>
+
+      <div class="field">
         <label for="custom-url">Optional Custom MAST FITS URL (HTTPS)</label>
         <input id="custom-url" type="text" placeholder="https://mast.stsci.edu/...">
       </div>
@@ -374,6 +382,11 @@
       <label class="check-row">
         <input id="scan-offline" type="checkbox">
         <span>Use offline synthetic benchmark instead of live telescope data</span>
+      </label>
+
+      <label class="check-row">
+        <input id="scan-skip-scanned" type="checkbox" checked>
+        <span>Skip Already Scanned</span>
       </label>
 
       <div id="active-mast-url" class="active-url-bar">Active Dynamic MAST URL: Ready</div>
@@ -425,7 +438,65 @@
     var userChangedDataset = false;
     var serverAlive = true;
     var catalogOptions = {};
+    var scanProgressMap = {};
+    var latestReleasesSummary = null;
     var initialServerState = null;
+    var lastKnownWorkerStatus = "idle";
+
+    function resolveCurrentDatasetId() {
+      var entry = getSelectedDatasetEntry();
+      if (entry && entry.id) {
+        return String(entry.id);
+      }
+      var modeEl = document.getElementById("scan-mode");
+      var mVal = modeEl ? modeEl.value : "sibling";
+      if (mVal === "sibling") { return "exofop_all_tois"; }
+      if (mVal === "microlensing") { return "roman_vbbl_bench"; }
+      if (mVal === "ogle") { return "ogle_live_2026"; }
+      if (mVal === "faint") { return "qlp_104"; }
+      return "spoc_108";
+    }
+
+    function getSavedOffsetForSelection(modeVal, datasetId, orderVal) {
+      var key = String(modeVal || "sibling") + "|" + String(datasetId || "") + "|" + String(orderVal || "reverse");
+      var entry = scanProgressMap[key];
+      if (entry && entry.next_offset !== undefined && entry.next_offset !== null) {
+        return Math.max(0, parseInt(entry.next_offset, 10) || 0);
+      }
+      return 0;
+    }
+
+    function applySavedOffsetForSelection() {
+      var modeEl = document.getElementById("scan-mode");
+      var ordEl = document.getElementById("scan-order");
+      var offEl = document.getElementById("scan-offset");
+      if (!modeEl || !ordEl || !offEl) { return; }
+      var dsId = resolveCurrentDatasetId();
+      var savedOff = getSavedOffsetForSelection(modeEl.value, dsId, ordEl.value);
+      offEl.value = savedOff;
+    }
+
+    function renderSyncStatusBanner(data) {
+      var syncEl = document.getElementById("sync-status");
+      if (!syncEl) { return; }
+      var modeEl = document.getElementById("scan-mode");
+      var curMode = modeEl ? modeEl.value : "sibling";
+      var summary = (data && data.new_releases_summary) ? data.new_releases_summary : latestReleasesSummary;
+      if (summary && summary.modes && summary.modes[curMode] && summary.modes[curMode].changed) {
+        syncEl.textContent = "Synced: " + summary.modes[curMode].message;
+        return;
+      }
+      if (summary && summary.has_updates && summary.banner) {
+        syncEl.textContent = summary.banner;
+        return;
+      }
+      if (summary && summary.modes && summary.modes[curMode] && summary.modes[curMode].message) {
+        syncEl.textContent = "Synced: " + summary.modes[curMode].message;
+        return;
+      }
+      var tsText = (data && data.updated_at_ist) ? data.updated_at_ist : "Ready";
+      syncEl.textContent = "Synced: " + tsText;
+    }
 
     function getSelectedDatasetEntry() {
       var modeEl = document.getElementById("scan-mode");
@@ -520,33 +591,80 @@
       }
       if (st.offset !== undefined) { document.getElementById("scan-offset").value = st.offset; }
       if (st.targets !== undefined) { document.getElementById("scan-targets").value = st.targets; }
+      if (st.order !== undefined && document.getElementById("scan-order")) {
+        document.getElementById("scan-order").value = (st.order === "forward") ? "forward" : "reverse";
+      }
+      if (st.skip_scanned !== undefined && document.getElementById("scan-skip-scanned")) {
+        document.getElementById("scan-skip-scanned").checked = Boolean(st.skip_scanned);
+      }
       if (st.custom_url !== undefined) { document.getElementById("custom-url").value = st.custom_url; }
       if (st.offline !== undefined) { document.getElementById("scan-offline").checked = Boolean(st.offline); }
       if (catalogOptions[modeSel.value]) {
         populateDatasetDropdown(false, st.dataset_url || "", st.sector);
+        var dsIdInit = resolveCurrentDatasetId();
+        var ordInit = document.getElementById("scan-order") ? document.getElementById("scan-order").value : "reverse";
+        var keyInit = modeSel.value + "|" + dsIdInit + "|" + ordInit;
+        if (scanProgressMap[keyInit]) {
+          applySavedOffsetForSelection();
+        }
+        renderSyncStatusBanner(catalogOptions);
         formSyncedOnce = true;
       }
     }
 
     function loadCatalogOptions(forceRefresh) {
-      var endpoint = forceRefresh ? "/api/catalog_options?refresh=1" : "/api/catalog_options";
       var btn = document.getElementById("sync-releases-btn");
       if (btn && forceRefresh) {
         btn.textContent = "Syncing...";
       }
-      fetch(endpoint)
+      var reqPromise;
+      if (forceRefresh) {
+        reqPromise = fetch("/api/sync-catalog", { method: "POST" }).then(function(r) {
+          if (!r.ok && r.status === 404) {
+            return fetch("/api/catalog_options?refresh=1");
+          }
+          return r;
+        });
+      } else {
+        reqPromise = fetch("/api/catalog").then(function(r) {
+          if (!r.ok && r.status === 404) {
+            return fetch("/api/catalog_options");
+          }
+          return r;
+        });
+      }
+      reqPromise
         .then(function(r) { return r.json(); })
         .then(function(data) {
           catalogOptions = data || {};
-          var syncEl = document.getElementById("sync-status");
-          if (syncEl) {
-            var tsText = data.updated_at_ist ? data.updated_at_ist : "Ready";
-            syncEl.textContent = "Synced: " + tsText;
+          scanProgressMap = catalogOptions.scan_progress || {};
+          latestReleasesSummary = catalogOptions.new_releases_summary || null;
+
+          var modeEl = document.getElementById("scan-mode");
+          var curMode = modeEl ? modeEl.value : "sibling";
+          var prefUrl = "";
+          var prefSec = null;
+          var preserveSel = true;
+
+          if (forceRefresh && latestReleasesSummary && latestReleasesSummary.modes && latestReleasesSummary.modes[curMode] && latestReleasesSummary.modes[curMode].changed) {
+            var defId = latestReleasesSummary.modes[curMode].default_dataset_id;
+            var optsMode = catalogOptions[curMode] || [];
+            for (var oi = 0; oi < optsMode.length; oi++) {
+              if (String(optsMode[oi].id) === String(defId)) {
+                prefUrl = optsMode[oi].url || "";
+                prefSec = optsMode[oi].sector;
+                preserveSel = false;
+                break;
+              }
+            }
           }
+
           if (!forceRefresh && initialServerState && !formSyncedOnce && !userChangedMode && !userChangedDataset) {
             applyInitialServerStateOnce(initialServerState);
           } else {
-            populateDatasetDropdown(true, "", null);
+            populateDatasetDropdown(preserveSel, prefUrl, prefSec);
+            applySavedOffsetForSelection();
+            renderSyncStatusBanner(catalogOptions);
           }
           if (btn) {
             btn.textContent = "Sync Releases";
@@ -571,6 +689,8 @@
           userChangedDataset = false;
           formSyncedOnce = true;
           populateDatasetDropdown(false, "", null);
+          applySavedOffsetForSelection();
+          renderSyncStatusBanner(catalogOptions);
         });
       }
       var dsEl = document.getElementById("datasetSelect");
@@ -579,6 +699,16 @@
           userChangedDataset = true;
           formSyncedOnce = true;
           updateAttachedUrlBox();
+          applySavedOffsetForSelection();
+          renderSyncStatusBanner(catalogOptions);
+        });
+      }
+      var ordEl = document.getElementById("scan-order");
+      if (ordEl) {
+        ordEl.addEventListener("change", function() {
+          formSyncedOnce = true;
+          applySavedOffsetForSelection();
+          renderSyncStatusBanner(catalogOptions);
         });
       }
     })();
@@ -605,6 +735,8 @@
       var datasetLabel = entry ? (entry.label || "") : "";
       var offset = document.getElementById("scan-offset").value || "0";
       var targets = document.getElementById("scan-targets").value || "15";
+      var orderVal = document.getElementById("scan-order") ? document.getElementById("scan-order").value : "reverse";
+      var skipScanned = document.getElementById("scan-skip-scanned") ? document.getElementById("scan-skip-scanned").checked : true;
       var customUrl = document.getElementById("custom-url").value.trim();
       var offline = document.getElementById("scan-offline").checked;
 
@@ -616,6 +748,8 @@
         dataset_label: datasetLabel,
         offset: parseInt(offset, 10) || 0,
         targets: parseInt(targets, 10) || 15,
+        order: orderVal,
+        skip_scanned: skipScanned,
         custom_url: customUrl,
         offline: offline
       };
@@ -732,6 +866,21 @@
             initialServerState = st;
             applyInitialServerStateOnce(st);
           }
+          var newStatusStr = String(st.status || "idle").toLowerCase();
+          if (lastKnownWorkerStatus === "running" && newStatusStr === "idle") {
+            fetch("/api/catalog")
+              .then(function(rc) { return rc.json(); })
+              .then(function(catObj) {
+                if (catObj && catObj.scan_progress) {
+                  scanProgressMap = catObj.scan_progress;
+                  latestReleasesSummary = catObj.new_releases_summary || latestReleasesSummary;
+                  applySavedOffsetForSelection();
+                  renderSyncStatusBanner(catObj);
+                }
+              })
+              .catch(function() {});
+          }
+          lastKnownWorkerStatus = newStatusStr;
         })
         .catch(function() {});
     }

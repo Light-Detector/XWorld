@@ -24,6 +24,8 @@ PROJECT_NAME = "XWorlds"
 CANDIDATES_CSV = os.path.join(DATA_DIR, "candidates.csv")
 CANDIDATES_ECSV = os.path.join(DATA_DIR, "candidates_scientific.ecsv")
 STATE_JSON = os.path.join(DATA_DIR, "state.json")
+SCAN_PROGRESS_JSON = os.path.join(DATA_DIR, "scan_progress.json")
+TOI_CACHE_CSV = os.path.join(DATA_DIR, "toi_cache.csv")
 INDEX_HTML = os.path.join(WEB_DIR, "index.html")
 LOG_FILE = os.path.join(DATA_DIR, "pipeline.log")
 
