@@ -209,14 +209,8 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
     if first_rc == 0:
         return first_proc
 
-    # Step 3: Trigger fallback on system DNS failure (rc=6) or active DoH failure
-    should_fallback = False
-    if len(current_active) == 0:
-        if first_rc == 6:
-            should_fallback = True
-    else:
-        if first_rc in (6, 7, 28):
-            should_fallback = True
+    # Step 3: Trigger fallback on DNS, connect, timeout, or connection-reset errors
+    should_fallback = (first_rc in (6, 7, 28, 56))
 
     if not should_fallback:
         return first_proc
@@ -234,7 +228,7 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
             _log_dns_switch(alt_doh)
             return alt_proc
 
-        if alt_rc not in (6, 7, 28):
+        if alt_rc not in (6, 7, 28, 56):
             return alt_proc
 
     if len(current_active) > 0:
@@ -3292,16 +3286,40 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
         year_str = now_year
 
     clean_ds = str(dataset_url).strip()
+    candidate_urls = []
+    yr_match = None
     if clean_ds.startswith("https://") or clean_ds.startswith("http://"):
         yr_match = re.search(r"/(\d{4})/ews\.html", clean_ds)
         if yr_match:
             year_str = yr_match.group(1)
-        candidate_urls = [clean_ds]
-    else:
-        candidate_urls = [
+        candidate_urls.append(clean_ds)
+        if "ogle.astrouw.edu.pl/ogle4/" in clean_ds:
+            mirror_ds = clean_ds.replace("://ogle.astrouw.edu.pl/ogle4/", "://www.astrouw.edu.pl/~ogle/ogle4/")
+            if mirror_ds not in candidate_urls:
+                candidate_urls.append(mirror_ds)
+        elif "www.astrouw.edu.pl/~ogle/ogle4/" in clean_ds:
+            mirror_ds = clean_ds.replace("://www.astrouw.edu.pl/~ogle/ogle4/", "://ogle.astrouw.edu.pl/ogle4/")
+            if mirror_ds not in candidate_urls:
+                candidate_urls.append(mirror_ds)
+
+    if yr_match:
+        fallback_urls = [
+            "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html",
+            "https://www.astrouw.edu.pl/~ogle/ogle4/ews/" + year_str + "/ews.html",
             "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
-            "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html"
+            "https://www.astrouw.edu.pl/~ogle/ogle4/ews/ews.html"
         ]
+    else:
+        fallback_urls = [
+            "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+            "https://www.astrouw.edu.pl/~ogle/ogle4/ews/ews.html",
+            "https://ogle.astrouw.edu.pl/ogle4/ews/" + year_str + "/ews.html",
+            "https://www.astrouw.edu.pl/~ogle/ogle4/ews/" + year_str + "/ews.html"
+        ]
+
+    for fb_url in fallback_urls:
+        if fb_url not in candidate_urls:
+            candidate_urls.append(fb_url)
 
     raw_html = ""
     used_ews_url = candidate_urls[0]
@@ -3316,11 +3334,11 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
             "--connect-timeout",
             "10",
             "--max-time",
-            "12",
+            "15",
             cand_url
         ]
         try:
-            proc = run_curl_with_dns_fallback(cmd, 12, text_mode=False)
+            proc = run_curl_with_dns_fallback(cmd, 15, text_mode=False)
             http_code = _extract_http_status_from_headers(proc.stderr)
             raw_out = proc.stdout
             if isinstance(raw_out, bytes):
@@ -3442,7 +3460,7 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
 
         phot_rel_url = urllib.parse.urljoin(ev_page_url, slug + "/phot.dat")
         phot_data_url = "https://ogle.astrouw.edu.pl/ogle4/ews/data/" + ev_year + "/" + slug + "/phot.dat"
-        alt_phot_url = "https://www.astrouw.edu.pl/ogle/ogle4/ews/" + ev_year + "/" + slug + "/phot.dat"
+        alt_phot_url = "https://www.astrouw.edu.pl/~ogle/ogle4/ews/data/" + ev_year + "/" + slug + "/phot.dat"
 
         alerts.append(
             {
@@ -3670,11 +3688,11 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
             "--connect-timeout",
             "10",
             "--max-time",
-            "12",
+            "15",
             url
         ]
         try:
-            proc = run_curl_with_dns_fallback(cmd, 12, text_mode=False)
+            proc = run_curl_with_dns_fallback(cmd, 15, text_mode=False)
             http_code = _extract_http_status_from_headers(proc.stderr)
             raw_out = proc.stdout
             if isinstance(raw_out, bytes):

@@ -1644,7 +1644,15 @@ def scan_faint_hlsp_targets(
 #   output_paths  : Resolved output directory paths (dict)
 #   found_count   : Number of anomalous planetary events flagged (integer)
 # ---------------------------------------------------------------------
-def scan_microlensing_targets(targets_count, output_paths):
+def scan_microlensing_targets(targets_count, output_paths, offline=False):
+    # Require explicit offline flag before generating synthetic Roman events.
+    if not offline:
+        log_worker_event(
+            output_paths["log_file"],
+            "Error: Roman synthetic benchmark requires offline=True; live microlensing scan stopped without ROMAN_SIM injection."
+        )
+        return 0
+
     # Step 1: Import shared Roman lab binary-lens simulator
     from lab.demonstration.simulate import simulate_light_curve
 
@@ -1906,28 +1914,29 @@ def scan_ogle_microlensing_targets(
     if use_fallback:
         if offline:
             log_worker_event(log_path, "OGLE mode running offline Roman synthetic benchmark fallback (1 event)...")
+            alerts.append(
+                {
+                    "event_id": "ROMAN_SIM_001",
+                    "ra": 268.9102,
+                    "dec": -28.1122,
+                    "t0_guess": 0.0,
+                    "tE_guess": 12.0,
+                    "u0_guess": 0.15,
+                    "phot_url": "",
+                    "alt_phot_url": "",
+                    "source": "roman_fallback",
+                    "seed": 42
+                }
+            )
         else:
             ogle_err = data_fetch.get_last_ogle_error()
-            if len(ogle_err) == 0:
-                ogle_err = "no BLG alerts returned"
             log_worker_event(
                 log_path,
-                "Warning: OGLE EWS unreachable (" + ogle_err + "); falling back to 1 Roman synthetic benchmark event."
+                "Error: OGLE EWS unreachable; live scan stopped without synthetic fallback."
             )
-        alerts.append(
-            {
-                "event_id": "ROMAN_SIM_001",
-                "ra": 268.9102,
-                "dec": -28.1122,
-                "t0_guess": 0.0,
-                "tE_guess": 12.0,
-                "u0_guess": 0.15,
-                "phot_url": "",
-                "alt_phot_url": "",
-                "source": "roman_fallback",
-                "seed": 42
-            }
-        )
+            if len(ogle_err) > 0:
+                log_worker_event(log_path, "OGLE EWS unreachable details: " + ogle_err)
+            return 0
 
     log_worker_event(
         log_path,
@@ -1935,6 +1944,7 @@ def scan_ogle_microlensing_targets(
     )
 
     # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
+    live_phot_requests = 0
     for idx, item in enumerate(alerts):
         if not config.check_ram_limit():
             gc.collect()
@@ -1945,7 +1955,7 @@ def scan_ogle_microlensing_targets(
         event_id = str(item.get("event_id", "OGLE_EVENT"))
         ev_source = str(item.get("source", "ogle_ews"))
         active_url = str(item.get("phot_url", ""))
-        if len(active_url) == 0:
+        if len(active_url) == 0 and offline and ev_source == "roman_fallback":
             active_url = "local://MulensModel/VBBL_Roman_Fallback"
 
         update_pipeline_state(
@@ -1960,7 +1970,7 @@ def scan_ogle_microlensing_targets(
         t_start = time.time()
         see_in = None
         sky_in = None
-        if ev_source == "roman_fallback":
+        if offline and ev_source == "roman_fallback":
             raw_t, raw_f, raw_e, quality, _ = simulate_light_curve(
                 kind="planet",
                 seed=int(item.get("seed", 42 + idx)),
@@ -1972,6 +1982,10 @@ def scan_ogle_microlensing_targets(
             e_in = raw_e[valid]
             fit_telescop = "ROMAN"
         else:
+            if (not offline) and (live_phot_requests > 0):
+                # Pace live OGLE phot.dat downloads to prevent peer connection drops.
+                time.sleep(0.6)
+            live_phot_requests = (live_phot_requests + 1)
             data_fetch.clear_last_ogle_quality()
             rel_p = item.get("rel_phot_url", "")
             if len(str(rel_p)) > 0:
@@ -2268,13 +2282,22 @@ def run_worker_pipeline():
             "Dataset selected: " + ds_label_txt + " | URL=" + str(args.dataset_url).strip()
         )
 
+    init_meta = dict(ui_meta)
+    if args.mode == "ogle" and (not args.offline):
+        init_src_url = str(args.custom_url).strip()
+        if len(init_src_url) == 0:
+            init_src_url = str(args.dataset_url).strip()
+        if len(init_src_url) == 0:
+            init_src_url = "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
+        init_meta["active_url"] = init_src_url
+
     update_pipeline_state(
         "running",
         "initializing",
         output_paths["candidates_csv"],
         output_paths["state_json"],
         args.mode,
-        extra_fields=ui_meta
+        extra_fields=init_meta
     )
 
     if args.skip_scanned:
@@ -2334,7 +2357,7 @@ def run_worker_pipeline():
             scan_meta=batch_meta
         )
     elif args.mode == "microlensing":
-        new_found = scan_microlensing_targets(args.targets, output_paths)
+        new_found = scan_microlensing_targets(args.targets, output_paths, offline=args.offline)
         batch_meta["next_offset"] = (max(0, int(args.offset)) + max(1, int(args.targets)))
     elif args.mode == "ogle":
         new_found = scan_ogle_microlensing_targets(

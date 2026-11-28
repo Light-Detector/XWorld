@@ -1712,11 +1712,16 @@ class TestXWorldsPipeline(unittest.TestCase):
                  patch.object(data_fetch.subprocess, "run", side_effect=OSError("net down")):
                 self.assertEqual(data_fetch.fetch_sector_manifest_urls(108, 0, 3, offline=False), [])
 
-            # Step 6: Verify OGLE unreachable creates ONLY 1 synthetic benchmark event even with targets=15
+            # Step 6: Verify live OGLE unreachable never creates synthetic fallback, while offline creates 1 benchmark
             with tempfile.TemporaryDirectory() as tmp_ogle:
                 out_og = exo_worker.build_output_paths(tmp_ogle)
                 with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=[]):
-                    n_fb = exo_worker.scan_ogle_microlensing_targets(15, "", False, out_og)
+                    n_live = exo_worker.scan_ogle_microlensing_targets(15, "", False, out_og)
+                self.assertEqual(n_live, 0)
+                self.assertEqual(export_tools.count_unique_candidates(out_og["candidates_csv"]), 0)
+
+                with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=[]):
+                    n_fb = exo_worker.scan_ogle_microlensing_targets(15, "", True, out_og)
                 self.assertEqual(n_fb, 1)
                 recs_fb = export_tools.count_unique_candidates(out_og["candidates_csv"])
                 self.assertEqual(recs_fb, 1)
@@ -3319,6 +3324,150 @@ class TestXWorldsPipeline(unittest.TestCase):
                 self.assertIn("BASE_MAD", hdul[1].header)
                 self.assertIn("ANOM_CHI2", hdul[1].header)
                 self.assertIn("RESIDUAL_SIGMA", hdul[1].columns.names)
+
+    def test_ogle_no_live_fallback_host_retries_and_ui_clean(self):
+        """Verify live OGLE blocks synthetic fallback, retries hosts/DoH, paces phot.dat, and cleans UI."""
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        class FakeProc:
+            def __init__(self, rc, out_txt, err_txt=b""):
+                self.returncode = rc
+                self.stdout = out_txt
+                self.stderr = err_txt
+
+        # 1. Verify offline=False live OGLE scan blocks ROMAN_SIM fallback and preserves catalog rows
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"],
+                "OGLE-2026-BLG-0920",
+                268.1,
+                -29.5,
+                2461250.0,
+                139.7,
+                4.2,
+                2.5,
+                8.86,
+                "microlensing_anomaly",
+                "OGLE-2026-BLG-0920.png",
+                "hlsp_exo_ogle-2026-blg-0920.fits",
+                scan_mode="ogle",
+                hlsp_source="OGLE"
+            )
+            export_tools.export_ecsv_catalog(out_paths["candidates_csv"], out_paths["candidates_ecsv"])
+
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=[]):
+                cnt = exo_worker.scan_ogle_microlensing_targets(10, "", False, out_paths)
+
+            self.assertEqual(cnt, 0)
+            self.assertEqual(export_tools.count_unique_candidates(out_paths["candidates_csv"]), 1)
+            with open(out_paths["candidates_csv"], "r", encoding="utf-8") as fc:
+                csv_txt = fc.read()
+            self.assertNotIn("ROMAN_SIM_", csv_txt)
+            self.assertIn("OGLE-2026-BLG-0920", csv_txt)
+            with open(out_paths["log_file"], "r", encoding="utf-8") as fl:
+                log_txt = fl.read()
+            self.assertIn("Error: OGLE EWS unreachable; live scan stopped without synthetic fallback.", log_txt)
+            self.assertNotIn("ROMAN_SIM_001", log_txt)
+
+            # Live microlensing mode without offline=True must also refuse synthetic ROMAN_SIM injection
+            n_mic_live = exo_worker.scan_microlensing_targets(2, out_paths, offline=False)
+            self.assertEqual(n_mic_live, 0)
+
+        # 2. Verify live phot.dat fetches pace requests with a 0.6s delay and skip safely on failure
+        two_alerts = [
+            {
+                "event_id": "OGLE-2026-BLG-0010",
+                "ra": 268.0,
+                "dec": -29.0,
+                "t0_guess": 2461000.0,
+                "tE_guess": 20.0,
+                "u0_guess": 0.2,
+                "phot_url": "https://ogle.astrouw.edu.pl/ogle4/ews/data/2026/blg-0010/phot.dat",
+                "alt_phot_url": "",
+                "source": "ogle_ews"
+            },
+            {
+                "event_id": "OGLE-2026-BLG-0011",
+                "ra": 268.1,
+                "dec": -29.1,
+                "t0_guess": 2461001.0,
+                "tE_guess": 25.0,
+                "u0_guess": 0.3,
+                "phot_url": "https://ogle.astrouw.edu.pl/ogle4/ews/data/2026/blg-0011/phot.dat",
+                "alt_phot_url": "",
+                "source": "ogle_ews"
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp_d2:
+            out_paths2 = exo_worker.build_output_paths(tmp_d2)
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=two_alerts), \
+                 patch.object(data_fetch, "fetch_ogle_photometry", return_value=(None, None, None)), \
+                 patch.object(exo_worker.time, "sleep") as m_sleep:
+                n_none = exo_worker.scan_ogle_microlensing_targets(2, "", False, out_paths2)
+            self.assertEqual(n_none, 0)
+            self.assertEqual(export_tools.count_unique_candidates(out_paths2["candidates_csv"]), 0)
+            sleep_args = [c[0][0] for c in m_sleep.call_args_list]
+            self.assertIn(0.6, sleep_args)
+
+        # 3. Verify ews.html retries across ogle.astrouw.edu.pl and www.astrouw.edu.pl with DoH on rc=28/rc=56
+        ews_html = (
+            "<HTML><BODY><TABLE>"
+            + '<TR><TD><TD><A HREF="blg-0001.html">2026-BLG-0001</A>'
+            + "<TD>BLG499<TD>100<TD>17:19:55.45<TD>-30:16:43.4"
+            + "<TD>2461065.105<TD>2026-01-24.61<TD>42.900<TD>0.182<TD>5.551</TR>"
+            + "</TABLE></BODY></HTML>"
+        ).encode("latin1")
+        seen_cmds = []
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        try:
+            data_fetch._ACTIVE_DOH_URL = ""
+
+            def fake_host_retry(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                url_str = cmd[-1]
+                if "ogle.astrouw.edu.pl" in url_str:
+                    return FakeProc(28, b"", b"curl: (28) timeout")
+                if "www.astrouw.edu.pl" in url_str:
+                    if "--doh-url" in cmd and "1.1.1.1" in cmd[cmd.index("--doh-url") + 1]:
+                        return FakeProc(0, ews_html, b"HTTP/1.1 200 OK\r\n")
+                    return FakeProc(56, b"", b"curl: (56) reset")
+                return FakeProc(28, b"")
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_host_retry):
+                alerts = data_fetch.fetch_ogle_ews_alerts(
+                    count=2,
+                    dataset_url="https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
+                )
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["event_id"], "OGLE-2026-BLG-0001")
+            tried_urls = [c[-1] for c in seen_cmds]
+            self.assertTrue(any("ogle.astrouw.edu.pl" in u for u in tried_urls))
+            self.assertTrue(any("www.astrouw.edu.pl" in u for u in tried_urls))
+            self.assertTrue(any("--doh-url" in c for c in seen_cmds))
+        finally:
+            data_fetch._ACTIVE_DOH_URL = orig_active
+
+        # 4. Verify web UI removes "Roman-Prep Engine", updates title, and uses "Active Source URL:"
+        web_files = [
+            os.path.join(BASE_DIR, "web", "index.html"),
+            os.path.join(BASE_DIR, "web", "app.js")
+        ]
+        checked_ui = False
+        for wf in web_files:
+            if os.path.exists(wf):
+                checked_ui = True
+                with open(wf, "r", encoding="utf-8") as fw:
+                    wtxt = fw.read()
+                self.assertNotIn("Roman-Prep Engine", wtxt, wf)
+                self.assertNotIn("Active Dynamic MAST URL:", wtxt, wf)
+                self.assertIn("Active Source URL:", wtxt, wf)
+                if os.path.basename(wf) == "index.html":
+                    self.assertIn("<title>XWorlds Discovery Center</title>", wtxt)
+                    self.assertNotIn("Roman-Prep Transit", wtxt)
+        self.assertTrue(checked_ui)
 
 
 if __name__ == "__main__":

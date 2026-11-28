@@ -7,7 +7,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <title>XWorlds — Roman &amp; TESS Discovery Center</title>
+  <title>XWorlds Discovery Center</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -325,7 +325,7 @@
     <h1>XWorlds Discovery Center</h1>
     <p class="subtitle">
       <span id="status-badge" class="badge">STATUS: IDLE</span>
-      <span id="status-detail">Roman-Prep Transit &amp; Microlensing Pipeline</span>
+      <span id="status-detail">Transit &amp; Microlensing Pipeline</span>
     </p>
 
     <div class="panel" id="control-panel">
@@ -389,7 +389,7 @@
         <span>Skip Already Scanned</span>
       </label>
 
-      <div id="active-mast-url" class="active-url-bar">Active Dynamic MAST URL: Ready</div>
+      <div id="active-mast-url" class="active-url-bar">Active Source URL: Ready</div>
 
       <div class="btn-row">
         <button id="run-scan-btn" class="btn btn-launch" type="button" onclick="launchScan()">Run Discovery Scan</button>
@@ -853,14 +853,21 @@
             }
           }
 
-          var modeLabel = st.mode ? (" | Mode: " + st.mode) : "";
-          var targetLabel = (st.current_target && st.current_target !== "none") ? (" | Target: " + st.current_target) : "";
-          var timeLabel = st.last_update ? (" | " + st.last_update) : "";
-          detail.textContent = "Roman-Prep Engine" + modeLabel + targetLabel + timeLabel;
+          var detailParts = [];
+          if (st.mode) {
+            detailParts.push("Mode: " + st.mode);
+          }
+          if (st.current_target && st.current_target !== "none") {
+            detailParts.push("Target: " + st.current_target);
+          }
+          if (st.last_update) {
+            detailParts.push(st.last_update);
+          }
+          detail.textContent = detailParts.length > 0 ? detailParts.join(" | ") : "Ready";
 
           var urlBar = document.getElementById("active-mast-url");
           var activeStr = st.active_url ? st.active_url : "Ready";
-          urlBar.textContent = "Active Dynamic MAST URL: " + activeStr;
+          urlBar.textContent = "Active Source URL: " + activeStr;
 
           if (!formSyncedOnce && !userChangedMode && !userChangedDataset) {
             initialServerState = st;
