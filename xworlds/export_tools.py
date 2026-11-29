@@ -194,7 +194,16 @@ def save_three_panel_diagnostic_plot(
     style_dark_axis(ax1)
     ax1.plot(t, f, ".", color="#c9d1d9", markersize=1.8, alpha=0.45, label="Normalized Flux")
     if trend_f is not None and len(trend_f) == len(t):
-        ax1.plot(t, trend_f, "-", color="#f0883e", linewidth=1.3, label="Median Trend")
+        t_plot_tr = np.asarray(t, dtype=np.float64)
+        y_plot_tr = np.asarray(trend_f, dtype=np.float64)
+        if len(t_plot_tr) > 1:
+            dt_plot = np.diff(t_plot_tr)
+            gap_pos = np.where(dt_plot > 0.3)[0]
+            if len(gap_pos) > 0:
+                ins_idx = gap_pos + 1
+                t_plot_tr = np.insert(t_plot_tr, ins_idx, np.nan)
+                y_plot_tr = np.insert(y_plot_tr, ins_idx, np.nan)
+        ax1.plot(t_plot_tr, y_plot_tr, "-", color="#f0883e", linewidth=1.3, label="Median Trend")
 
     if best_p > config.TOLERANCE_ZERO and len(t) > 1:
         n_start = int(np.floor((float(t[0]) - best_t0) / best_p))
@@ -469,6 +478,9 @@ def normalize_catalog_row(row):
                 out_26[idx] = "none"
             else:
                 out_26[idx] = clean_s
+        clean_teff_26 = vetting.sanitize_teff_k(out_26[11])
+        if clean_teff_26 <= 0.0:
+            out_26[11] = "0.0"
         clean_rstar_26 = vetting.sanitize_stellar_radius(out_26[12])
         if clean_rstar_26 <= 0.0:
             out_26[12] = "0.0"
@@ -481,6 +493,9 @@ def normalize_catalog_row(row):
     # Step 2: Upgrade 17-column rows by backfilling v4, Stage D, E, and B columns
     if n_cols >= 17:
         upgraded_17 = list(row[:17])
+        clean_teff_17 = vetting.sanitize_teff_k(upgraded_17[11])
+        if clean_teff_17 <= 0.0:
+            upgraded_17[11] = "0.0"
         clean_rstar_17 = vetting.sanitize_stellar_radius(upgraded_17[12])
         if clean_rstar_17 <= 0.0:
             upgraded_17[12] = "0.0"
@@ -709,6 +724,7 @@ def save_candidates_csv_row(
     clean_src = str(hlsp_source).strip()
     if len(clean_src) == 0:
         clean_src = "none"
+    clean_teff = vetting.sanitize_teff_k(teff_k)
     clean_rstar = vetting.sanitize_stellar_radius(rstar_rsun)
 
     new_row = [
@@ -723,7 +739,7 @@ def save_candidates_csv_row(
         str(round(float(oe_ratio), 3)),
         str(round(float(box_sharpness), 3)),
         str(round(float(mono_snr), 2)),
-        str(round(float(teff_k), 1)),
+        str(round(clean_teff, 1)),
         str(round(clean_rstar, 3)),
         clean_mode,
         clean_decision,

@@ -674,6 +674,245 @@ def detrend_by_orbit_segments(t, flux_raw, flux_err_raw, gap_days=0.20, kernel_s
 
 
 # ---------------------------------------------------------------------
+# NAME: Orbit Boundary Timestamp Extractor
+# FORMULA: gap_edges = [t[0], t[i], t[i+1], ..., t[-1]] for diff(t) > gap_days
+# WHAT IT DOES: Collects start, end, and gap boundary timestamps from sorted light curves
+# HOW IT HELPS: Supplies downlink boundary locations before orbit-ramp trimming
+# QUANTITIES:
+#   t        : Time array in days (NumPy 1D array of float64, d)
+#   gap_days : Gap threshold separating continuous orbits (float64, d)
+#   edges    : Sorted 1D array of boundary timestamps (NumPy 1D array of float64, d)
+# ---------------------------------------------------------------------
+def extract_orbit_gap_edges(t, gap_days=0.3):
+    t_arr = np.asarray(t, dtype=np.float64)
+    finite_mask = np.isfinite(t_arr)
+    t_fin = t_arr[finite_mask]
+    if len(t_fin) == 0:
+        return np.array([], dtype=np.float64)
+
+    t_s = np.sort(t_fin)
+    edge_list = [float(t_s[0])]
+    if len(t_s) > 1:
+        dt = np.diff(t_s)
+        gap_indices = np.where(dt > float(gap_days))[0]
+        for g_idx in gap_indices:
+            edge_list.append(float(t_s[int(g_idx)]))
+            edge_list.append(float(t_s[int(g_idx) + 1]))
+    edge_list.append(float(t_s[-1]))
+    return np.array(edge_list, dtype=np.float64)
+
+
+# ---------------------------------------------------------------------
+# NAME: QLP and TESS Orbit-Gap Detrender With Ramp Trimming
+# FORMULA: trim [t0+0.35, t1-0.35] when duration >= 1.2 d; medfilt per segment
+# WHAT IT DOES: Splits at >0.3 d gaps, trims 0.35 d edge ramps, and detrends segments
+# HOW IT HELPS: Eliminates scattered-light edge ramps and cross-gap median artifacts
+# QUANTITIES:
+#   t            : Observation timestamps array (NumPy 1D array of float64, d)
+#   flux_raw     : Raw photometric flux array (NumPy 1D array of float64)
+#   flux_err_raw : Raw photometric flux uncertainty array (NumPy 1D array of float64)
+#   gap_days     : Downlink gap split threshold in days (float64, d)
+#   trim_days    : Edge trim margin on segments >= min_trim_dur (float64, d)
+#   min_trim_dur : Minimum segment duration requiring edge trim (float64, d)
+#   kernel_size  : Target median filter kernel length (integer)
+#   t_out        : Concatenated trimmed segment time array (NumPy 1D array, d)
+#   f_norm_out   : Per-segment normalized flux array (NumPy 1D array)
+#   e_norm_out   : Per-segment normalized error array (NumPy 1D array)
+#   trend_out    : Per-segment median trend array (NumPy 1D array)
+#   f_det_out    : Per-segment detrended flux array (NumPy 1D array)
+# ---------------------------------------------------------------------
+def detrend_tess_orbit_segments(
+    t,
+    flux_raw,
+    flux_err_raw,
+    gap_days=0.3,
+    trim_days=0.35,
+    min_trim_dur=1.2,
+    kernel_size=101
+):
+    t_arr = np.asarray(t, dtype=np.float64)
+    f_arr = np.asarray(flux_raw, dtype=np.float64)
+    e_arr = np.asarray(flux_err_raw, dtype=np.float64)
+    n = len(t_arr)
+    if n < 4:
+        return (
+            np.copy(t_arr),
+            np.copy(f_arr),
+            np.copy(e_arr),
+            np.ones_like(f_arr, dtype=np.float64),
+            np.copy(f_arr)
+        )
+
+    order = np.argsort(t_arr)
+    t_s = t_arr[order]
+    f_s = f_arr[order]
+    e_s = e_arr[order]
+
+    dt = np.diff(t_s)
+    gap_indices = np.where(dt > float(gap_days))[0]
+    boundaries = [0]
+    for g_idx in gap_indices:
+        boundaries.append(int(g_idx) + 1)
+    boundaries.append(n)
+
+    t_parts = []
+    fn_parts = []
+    en_parts = []
+    tr_parts = []
+    fd_parts = []
+
+    for seg_i in range(len(boundaries) - 1):
+        idx_a = boundaries[seg_i]
+        idx_b = boundaries[seg_i + 1]
+        if (idx_b - idx_a) < 4:
+            continue
+
+        t_seg = t_s[idx_a:idx_b]
+        f_seg = f_s[idx_a:idx_b]
+        e_seg = e_s[idx_a:idx_b]
+
+        seg_dur = float(t_seg[-1] - t_seg[0])
+        if seg_dur >= float(min_trim_dur):
+            trim_start = float(t_seg[0]) + float(trim_days)
+            trim_end = float(t_seg[-1]) - float(trim_days)
+            trim_mask = (t_seg >= trim_start) & (t_seg <= trim_end)
+            if int(np.sum(trim_mask)) < 4:
+                continue
+            t_seg = t_seg[trim_mask]
+            f_seg = f_seg[trim_mask]
+            e_seg = e_seg[trim_mask]
+
+        med_flux = float(np.median(f_seg))
+        if abs(med_flux) > config.TOLERANCE_ZERO:
+            fn_seg = (f_seg / med_flux)
+            en_seg = (e_seg / med_flux)
+        else:
+            fn_seg = np.copy(f_seg)
+            en_seg = np.copy(e_seg)
+
+        # Clip 5-sigma upward flares without touching transit dips or re-trimming edges
+        med_n = float(np.median(fn_seg))
+        mad_seg = 1.4826 * float(np.median(np.abs(fn_seg - med_n)))
+        if mad_seg <= config.TOLERANCE_ZERO:
+            mad_seg = float(np.std(fn_seg))
+        if mad_seg > config.TOLERANCE_ZERO:
+            up_mask = (fn_seg <= (med_n + (5.0 * mad_seg)))
+            if int(np.sum(up_mask)) >= 4:
+                t_seg = t_seg[up_mask]
+                fn_seg = fn_seg[up_mask]
+                en_seg = en_seg[up_mask]
+
+        seg_len = len(t_seg)
+        if seg_len < 4:
+            continue
+
+        if (seg_len % 2) == 0:
+            max_odd = (seg_len - 1)
+        else:
+            max_odd = (seg_len - 2)
+        req_k = int(kernel_size)
+        if (req_k % 2) == 0:
+            req_k = (req_k - 1)
+        k_seg = min(req_k, max_odd)
+        if (k_seg % 2) == 0:
+            k_seg = (k_seg - 1)
+        if k_seg >= 3:
+            tr_seg = median_filter(fn_seg, size=k_seg, mode="nearest")
+        else:
+            tr_seg = np.ones_like(fn_seg, dtype=np.float64)
+
+        fd_seg = (fn_seg - tr_seg) + 1.0
+        t_parts.append(t_seg)
+        fn_parts.append(fn_seg)
+        en_parts.append(en_seg)
+        tr_parts.append(tr_seg)
+        fd_parts.append(fd_seg)
+
+    if len(t_parts) == 0:
+        return detrend_by_orbit_segments(
+            t_s,
+            f_s,
+            e_s,
+            gap_days=float(gap_days),
+            kernel_size=kernel_size
+        )
+
+    return (
+        np.concatenate(t_parts),
+        np.concatenate(fn_parts),
+        np.concatenate(en_parts),
+        np.concatenate(tr_parts),
+        np.concatenate(fd_parts)
+    )
+
+
+# ---------------------------------------------------------------------
+# NAME: Gap-Proximity Epoch and Wing-Asymmetry Veto
+# FORMULA: frac_near_gap > 0.50 or (max(n_left, n_right) >= 10 and min/max < 0.35)
+# WHAT IT DOES: Vetoes periodic BLS detections locked to orbit boundaries or asymmetric wings
+# HOW IT HELPS: Rejects QLP downlink ramp aliases as no_transit before false alerts form
+# QUANTITIES:
+#   t              : Working light-curve time array (NumPy 1D array of float64, d)
+#   period         : Best BLS trial period in days (float64, d)
+#   t0             : Best BLS mid-transit epoch (float64, d)
+#   gap_edges      : Original segment boundary timestamps before trimming (NumPy 1D array, d)
+#   gap_tol_days   : Proximity radius around gap edges (float64, d)
+#   min_wing_pts   : Minimum point count in larger wing for symmetry test (integer)
+#   min_wing_ratio : Minimum minor-to-major wing point count ratio (float64)
+#   is_vetoed      : True when transit matches gap-edge or asymmetric-wing artifact (bool)
+#   reason         : Diagnostic reason string ("gap_epoch_overlap", "asymmetric_phase_wing", "ok")
+# ---------------------------------------------------------------------
+def check_gap_artifact_vetoes(
+    t,
+    period,
+    t0,
+    gap_edges,
+    gap_tol_days=0.35,
+    min_wing_pts=10,
+    min_wing_ratio=0.35
+):
+    t_arr = np.asarray(t, dtype=np.float64)
+    p_val = float(period)
+    t0_val = float(t0)
+    if len(t_arr) == 0 or p_val <= config.TOLERANCE_ZERO:
+        return False, "ok"
+
+    t_min = float(np.min(t_arr))
+    t_max = float(np.max(t_arr))
+
+    if gap_edges is not None and len(gap_edges) > 0:
+        edges_arr = np.asarray(gap_edges, dtype=np.float64)
+        k_start = int(math.ceil((t_min - t0_val) / p_val))
+        k_end = int(math.floor((t_max - t0_val) / p_val))
+        k_cap = min(k_end + 1, k_start + 10000)
+        n_epochs = 0
+        n_near_gap = 0
+        for k_idx in range(k_start, k_cap):
+            t_ep = t0_val + (float(k_idx) * p_val)
+            if t_ep >= (t_min - 1e-9) and t_ep <= (t_max + 1e-9):
+                n_epochs = (n_epochs + 1)
+                min_dist = float(np.min(np.abs(edges_arr - t_ep)))
+                if min_dist <= float(gap_tol_days):
+                    n_near_gap = (n_near_gap + 1)
+
+        if n_epochs > 0 and (float(n_near_gap) / float(n_epochs)) > 0.50:
+            return True, "gap_epoch_overlap"
+
+    shifted = (t_arr - t0_val) + (0.5 * p_val)
+    phase_hr = (np.mod(shifted, p_val) - (0.5 * p_val)) * 24.0
+    n_left = int(np.sum((phase_hr >= -4.0) & (phase_hr <= -1.0)))
+    n_right = int(np.sum((phase_hr >= 1.0) & (phase_hr <= 4.0)))
+    max_w = max(n_left, n_right)
+    min_w = min(n_left, n_right)
+    if max_w >= int(min_wing_pts):
+        wing_ratio = float(min_w) / float(max_w)
+        if wing_ratio < float(min_wing_ratio):
+            return True, "asymmetric_phase_wing"
+
+    return False, "ok"
+
+
+# ---------------------------------------------------------------------
 # NAME: Transit Ingress/Egress Box Sharpness Ratio
 # FORMULA: sharpness = core_depth / max(abs(shoulder_drop), 0.5 * baseline_std, 0.0001)
 # WHAT IT DOES: Computes core-to-shoulder ratio with baseline noise floor

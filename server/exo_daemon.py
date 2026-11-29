@@ -19,6 +19,7 @@ import html
 import shutil
 import datetime
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
@@ -258,6 +259,12 @@ def parse_candidates_dicts():
                 msec_s = "none"
                 xsec_s = "0"
                 hlsp_s = "none"
+            teff_clean = str(row[11]).strip()
+            if vetting.sanitize_teff_k(teff_clean) <= 0.0:
+                teff_clean = "0.0"
+            rstar_clean = str(row[12]).strip()
+            if vetting.sanitize_stellar_radius(rstar_clean) <= 0.0:
+                rstar_clean = "0.0"
             rec = {
                 "target": row[0],
                 "ra": row[1],
@@ -270,8 +277,8 @@ def parse_candidates_dicts():
                 "oe_ratio": row[8],
                 "box_sharpness": row[9],
                 "mono_snr": row[10],
-                "teff_k": row[11],
-                "rstar_rsun": row[12],
+                "teff_k": teff_clean,
+                "rstar_rsun": rstar_clean,
                 "scan_mode": row[13],
                 "decision": row[14],
                 "image_path": row[15],
@@ -287,6 +294,12 @@ def parse_candidates_dicts():
                 "hlsp_source": hlsp_s
             }
         elif n_cols >= 17:
+            teff_clean = str(row[11]).strip()
+            if vetting.sanitize_teff_k(teff_clean) <= 0.0:
+                teff_clean = "0.0"
+            rstar_clean = str(row[12]).strip()
+            if vetting.sanitize_stellar_radius(rstar_clean) <= 0.0:
+                rstar_clean = "0.0"
             rec = {
                 "target": row[0],
                 "ra": row[1],
@@ -299,8 +312,8 @@ def parse_candidates_dicts():
                 "oe_ratio": row[8],
                 "box_sharpness": row[9],
                 "mono_snr": row[10],
-                "teff_k": row[11],
-                "rstar_rsun": row[12],
+                "teff_k": teff_clean,
+                "rstar_rsun": rstar_clean,
                 "scan_mode": row[13],
                 "decision": row[14],
                 "image_path": row[15],
@@ -450,6 +463,8 @@ def load_synchronized_state():
         st["order"] = "reverse"
     if "skip_scanned" not in st:
         st["skip_scanned"] = True
+    if "doh_url" not in st:
+        st["doh_url"] = ""
 
     iso_ist = get_ist_iso_timestamp()
     if "last_update" not in st or str(st["last_update"]).endswith("Z"):
@@ -457,8 +472,14 @@ def load_synchronized_state():
     if "last_scan" not in st or str(st["last_scan"]).endswith("Z"):
         st["last_scan"] = st["last_update"]
 
-    records = parse_candidates_dicts()
-    st["candidates_count"] = len(records)
+    if os.path.exists(CANDIDATES_CSV):
+        records = parse_candidates_dicts()
+        st["candidates_count"] = len(records)
+    else:
+        try:
+            st["candidates_count"] = max(0, int(st.get("candidates_count", 0)))
+        except Exception:
+            st["candidates_count"] = 0
     st["base_path"] = config.BASE_DIR
 
     return st
@@ -577,6 +598,94 @@ def save_state_updates(updates):
     f_out = open(STATE_JSON, "w", encoding="utf-8")
     json.dump(st, f_out, indent=2)
     f_out.close()
+
+
+# ---------------------------------------------------------------------
+# NAME: Startup State Reconciler
+# FORMULA: if status == "running" and not is_pid_alive(pid): status = "idle"
+# WHAT IT DOES: Loads persisted state.json on daemon boot without overwriting prefs
+# HOW IT HELPS: Keeps targets, mode, doh_url, and counts intact across restarts
+# QUANTITIES:
+#   st : Reconciled startup pipeline state dictionary (dict)
+# ---------------------------------------------------------------------
+def reconcile_startup_state():
+    st = load_synchronized_state()
+    changed = not os.path.exists(STATE_JSON)
+    if str(st.get("status", "")).strip() == "running":
+        if not is_pid_alive(st.get("pid")):
+            st["status"] = "idle"
+            st["pid"] = None
+            st["current_target"] = "none"
+            changed = True
+
+    pref_doh = str(st.get("doh_url", "")).strip()
+    catalog_index.set_preferred_doh_url(pref_doh)
+
+    if changed:
+        state_dir = os.path.dirname(os.path.abspath(STATE_JSON))
+        if len(state_dir) > 0:
+            os.makedirs(state_dir, exist_ok=True)
+        tmp_path = STATE_JSON + ".boot.tmp"
+        f_out = open(tmp_path, "w", encoding="utf-8")
+        json.dump(st, f_out, indent=2)
+        f_out.close()
+        os.replace(tmp_path, STATE_JSON)
+
+    return st
+
+
+# ---------------------------------------------------------------------
+# NAME: Concurrent Release Index Prefetcher
+# FORMULA: Executor(max_workers=4).submit(fetch_text_with_doh, url, 8)
+# WHAT IT DOES: Probes SPOC, QLP, TGLC, OGLE, and TOI release URLs concurrently
+# HOW IT HELPS: Completes Sync Releases in under 15s and persists working doh_url
+# QUANTITIES:
+#   prefetched : Dictionary mapping index URL to downloaded text (dict)
+# ---------------------------------------------------------------------
+def prefetch_sync_catalog_texts():
+    st = load_synchronized_state()
+    pref_doh = str(st.get("doh_url", "")).strip()
+    catalog_index.set_preferred_doh_url(pref_doh)
+
+    sync_urls = (
+        catalog_index.SPOC_INDEX_URL,
+        catalog_index.QLP_INDEX_URL,
+        catalog_index.TGLC_INDEX_URL,
+        catalog_index.OGLE_EWS_URL,
+        catalog_index.EXOFOP_TOI_CSV_URL
+    )
+    prefetched = {}
+    executor = ThreadPoolExecutor(max_workers=4)
+    try:
+        future_map = {}
+        for probe_url in sync_urls:
+            fut = executor.submit(catalog_index.fetch_text_with_doh, probe_url, 8)
+            future_map[probe_url] = fut
+
+        deadline = time.time() + 14.0
+        for probe_url in sync_urls:
+            fut = future_map[probe_url]
+            rem_s = max(0.2, deadline - time.time())
+            try:
+                txt_val = fut.result(timeout=rem_s)
+                prefetched[probe_url] = str(txt_val)
+            except Exception:
+                prefetched[probe_url] = ""
+    finally:
+        executor.shutdown(wait=False)
+
+    any_live = False
+    for val in prefetched.values():
+        if len(str(val).strip()) > 0:
+            any_live = True
+            break
+
+    if any_live:
+        working_doh = str(catalog_index.get_last_working_doh_url()).strip()
+        if working_doh != pref_doh:
+            save_state_updates({"doh_url": working_doh})
+
+    return prefetched
 
 
 # ---------------------------------------------------------------------
@@ -960,12 +1069,14 @@ class ExoHandler(SimpleHTTPRequestHandler):
             params = self._parse_post_params(u.query)
             self._execute_scan_request(params)
         elif p == "/api/sync-catalog":
+            prefetched = prefetch_sync_catalog_texts()
             sync_data = catalog_index.sync_catalog_and_progress(
                 cache_path=CATALOG_CACHE_FILE,
                 progress_path=self._resolve_progress_file(),
                 toi_cache_path=self._resolve_toi_cache_file(),
                 force_refresh=True,
-                ttl_hours=6
+                ttl_hours=6,
+                prefetched_texts=prefetched
             )
             cat_bytes = json.dumps(sync_data, indent=2).encode("utf-8")
             send_bytes_response(self, "application/json", cat_bytes)
@@ -1031,12 +1142,16 @@ class ExoHandler(SimpleHTTPRequestHandler):
         elif p in ("/api/catalog", "/api/catalog_options"):
             params = parse_qs(u.query)
             force_ref = params.get("refresh", ["0"])[0] in ("1", "true")
+            prefetched = None
+            if force_ref:
+                prefetched = prefetch_sync_catalog_texts()
             catalog_data = catalog_index.sync_catalog_and_progress(
                 cache_path=CATALOG_CACHE_FILE,
                 progress_path=self._resolve_progress_file(),
                 toi_cache_path=self._resolve_toi_cache_file(),
                 force_refresh=force_ref,
-                ttl_hours=6
+                ttl_hours=6,
+                prefetched_texts=prefetched
             )
             cat_bytes = json.dumps(catalog_data, indent=2).encode("utf-8")
             send_bytes_response(self, "application/json", cat_bytes)
@@ -1262,6 +1377,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
 def run_double_fork_daemon():
     get_or_create_token()
     stop_previous_daemon_instances()
+    reconcile_startup_state()
 
     first_pid = os.fork()
     if first_pid > 0:

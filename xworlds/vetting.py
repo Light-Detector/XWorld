@@ -53,6 +53,14 @@ _POSITIVE_DECISION_TOKENS = (
     "anomaly_candidate"
 )
 
+_UNSURE_DECISION_TOKENS = (
+    "unsure",
+    "marginal_candidate",
+    "mono_transit_candidate",
+    "uncertain",
+    "marginal"
+)
+
 
 # ---------------------------------------------------------------------
 # NAME: Float Parsing Helper
@@ -91,6 +99,22 @@ def _safe_float(raw_val, default_val=0.0):
 def sanitize_stellar_radius(rstar_val):
     # Step 1: Parse input safely and reject non-finite or non-positive values
     val = _safe_float(rstar_val, 0.0)
+    if val <= 0.0:
+        return 0.0
+    return val
+
+
+# ---------------------------------------------------------------------
+# NAME: Stellar Effective Temperature Sanitizer
+# FORMULA: clean_teff = teff if (finite(teff) and teff > 0.0) else 0.0
+# WHAT IT DOES: Converts None, NaN, or non-positive Teff values to 0.0 K
+# HOW IT HELPS: Eliminates -1.0 FITS sentinel leaks in CSV, ECSV, and FITS
+# QUANTITIES:
+#   teff_val   : Raw stellar Teff from FITS header or catalog table (float/str)
+#   clean_teff : Validated stellar effective temperature in Kelvin or 0.0 (float, K)
+# ---------------------------------------------------------------------
+def sanitize_teff_k(teff_val):
+    val = _safe_float(teff_val, 0.0)
     if val <= 0.0:
         return 0.0
     return val
@@ -136,31 +160,19 @@ def classify_candidate_bucket(record):
     if simbad not in _NEUTRAL_SIMBAD_TOKENS:
         return "known"
 
-    # Step 3: Route offline catalog verification rows into unsure bucket
-    if "catalog_offline" in (simbad, vsx, exofop):
-        return "unsure"
+    # Step 3: Enforce strict negative routing for all rejected, no_transit, and pspl_normal decisions
+    if dec.startswith("rejected_") or dec == "no_transit" or dec == "pspl_normal":
+        return "negative"
 
     # Step 4: Match confirmed novel planet, monotransit, and microlensing positives
     if dec in _POSITIVE_DECISION_TOKENS:
         return "positive"
 
-    # Step 5: Route strong borderline TESS variables and OGLE high-SDE rows into unsure
-    sde_val = _safe_float(record.get("sde"), 0.0)
-    oe_val = _safe_float(record.get("oe_ratio"), 0.0)
-    r_comp_val = _safe_float(record.get("r_comp_rjup"), 0.0)
-
-    raw_var_ok = True
-    if "raw_var" in record and str(record.get("raw_var", "")).strip() != "":
-        raw_var_ok = (_safe_float(record.get("raw_var"), 0.0) <= 1.5)
-
-    if dec == "rejected_variable":
-        if sde_val >= 7.2 and oe_val >= 0.65 and r_comp_val > 0.0 and r_comp_val <= 2.5 and raw_var_ok:
-            return "unsure"
-
-    if dec == "pspl_normal" and sde_val >= 7.0:
+    # Step 5: Route only explicit uncertain or marginal decisions into unsure bucket
+    if dec in _UNSURE_DECISION_TOKENS:
         return "unsure"
 
-    # Step 6: Default all remaining rejections and non-detections to negative
+    # Step 6: Default all remaining unrecognized decisions to negative
     return "negative"
 
 
@@ -291,10 +303,19 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
                 fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
 
         src_esc = html.escape(str(rec.get("hlsp_source", "none")))
+        teff_num = _safe_float(rec.get("teff_k"), 0.0)
+        if teff_num > 0.0:
+            teff_esc = html.escape(str(rec.get("teff_k", "")))
+        else:
+            teff_esc = "N/A"
         if is_micro:
             extra_metrics_html = ""
         else:
-            rcomp_esc = html.escape(str(rec.get("r_comp_rjup", "0.0")))
+            rcomp_num = _safe_float(rec.get("r_comp_rjup"), 0.0)
+            if rcomp_num > 0.0:
+                rcomp_esc = html.escape(str(rec.get("r_comp_rjup", "0.0")))
+            else:
+                rcomp_esc = "N/A"
             simbad_esc = html.escape(str(rec.get("simbad_type", "none")))
             vsx_esc = html.escape(str(rec.get("vsx_type", "none")))
             exofop_esc = html.escape(str(rec.get("exofop_status", "none")))
@@ -346,7 +367,7 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
             + extra_metrics_html
             + "<div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + src_esc + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(str(rec.get("ra", ""))) + ", " + html.escape(str(rec.get("dec", ""))) + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + html.escape(str(rec.get("teff_k", ""))) + "</span></div>"
+            + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + teff_esc + "</span></div>"
             + "</div>"
             + img_html
             + "<div class='card-links'>" + fits_html + "</div>"

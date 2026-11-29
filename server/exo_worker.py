@@ -8,6 +8,8 @@
 import os
 import sys
 import gc
+import csv
+import math
 import json
 import time
 import resource
@@ -404,8 +406,8 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
         oe_ratio=rec["oe_ratio"],
         box_sharpness=rec["sharpness"],
         mono_snr=rec["mono_snr"],
-        teff_k=rec["teff_k"],
-        rstar_rsun=rec["rstar_sun"],
+        teff_k=vetting.sanitize_teff_k(rec.get("teff_k", 0.0)),
+        rstar_rsun=vetting.sanitize_stellar_radius(rec.get("rstar_sun", 0.0)),
         scan_mode=rec["scan_mode"],
         r_comp_rjup=rec.get("r_comp_rjup", 0.0),
         secondary_snr=rec.get("secondary_snr", 0.0),
@@ -433,6 +435,96 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
 
 # Expose Stage D vetting rule function at worker module namespace as well
 apply_stage_d_catalog_vetting = transit_math.apply_stage_d_catalog_vetting
+
+
+def _has_valid_sky_coords(ra_val, dec_val):
+    if not (math.isfinite(ra_val) and math.isfinite(dec_val)):
+        return False
+    return (abs(ra_val) > 1e-6) or (abs(dec_val) > 1e-6)
+
+
+def _extract_fits_sector_card(fits_path):
+    if not fits_path or (not os.path.exists(fits_path)):
+        return 0
+    try:
+        import astropy.io.fits as fits
+        hdr0 = fits.getheader(fits_path, 0)
+        if "SECTOR" in hdr0:
+            return max(0, int(round(float(hdr0["SECTOR"]))))
+        hdr1 = fits.getheader(fits_path, 1)
+        if "SECTOR" in hdr1:
+            return max(0, int(round(float(hdr1["SECTOR"]))))
+    except Exception:
+        pass
+    return 0
+
+
+def _load_tess_pixel_seen_list(output_paths, scan_mode, active_sector=0):
+    clean_mode = str(scan_mode).strip().lower()
+    if clean_mode not in ("faint", "sector", "sibling"):
+        return []
+    csv_path = output_paths.get("candidates_csv", "")
+    exports_dir = output_paths.get("exports_dir", "")
+    if not csv_path or (not os.path.exists(csv_path)):
+        return []
+
+    seen_stars = []
+    try:
+        active_sec_int = max(0, int(active_sector))
+    except Exception:
+        active_sec_int = 0
+
+    try:
+        f_csv = open(csv_path, "r", newline="", encoding="utf-8")
+        reader = csv.reader(f_csv)
+        is_hdr = True
+        for row in reader:
+            if is_hdr and len(row) > 0 and row[0] == "target":
+                is_hdr = False
+                continue
+            is_hdr = False
+            if len(row) < 17:
+                continue
+            row_target = str(row[0]).strip()
+            row_mode = str(row[13]).strip().lower()
+            if row_mode not in ("faint", "sector", "sibling"):
+                continue
+            if row_mode != clean_mode:
+                continue
+            try:
+                row_ra = float(row[1])
+                row_dec = float(row[2])
+            except Exception:
+                continue
+            if not _has_valid_sky_coords(row_ra, row_dec):
+                continue
+
+            fits_name = os.path.basename(str(row[16]).strip())
+            if len(fits_name) > 0 and fits_name != "none.fits" and active_sec_int > 0:
+                fits_sec = _extract_fits_sector_card(os.path.join(exports_dir, fits_name))
+                if fits_sec > 0 and fits_sec != active_sec_int:
+                    continue
+
+            seen_stars.append((row_target, row_ra, row_dec))
+        f_csv.close()
+    except Exception:
+        pass
+    return seen_stars
+
+
+def _find_tess_pixel_duplicate(target_id, ra_val, dec_val, seen_stars, max_sep_arcsec=21.0):
+    if not _has_valid_sky_coords(ra_val, dec_val):
+        return None, 0.0
+    clean_id = str(target_id).strip()
+    for prev_target, prev_ra, prev_dec in seen_stars:
+        if prev_target == clean_id:
+            continue
+        dx = (ra_val - prev_ra) * math.cos(math.radians(prev_dec))
+        dy = dec_val - prev_dec
+        sep_arcsec = math.hypot(dx, dy) * 3600.0
+        if sep_arcsec <= float(max_sep_arcsec):
+            return prev_target, sep_arcsec
+    return None, 0.0
 
 
 # ---------------------------------------------------------------------
@@ -485,37 +577,22 @@ def evaluate_transit_signal(
                 k_adapt = k_cand
         del t_sorted_tmp
 
-    t_seg, f_seg, e_seg, _, _ = transit_math.detrend_by_orbit_segments(
+    gap_edges = transit_math.extract_orbit_gap_edges(t, gap_days=0.3)
+    t_work, f_work, e_work, trend_work, detrended_work = transit_math.detrend_tess_orbit_segments(
         t,
         f,
         err,
-        gap_days=0.20,
+        gap_days=0.3,
+        trim_days=0.35,
+        min_trim_dur=1.2,
         kernel_size=k_adapt
     )
-    t_clean_seg, f_clean_seg, e_clean_seg = transit_math.clean_tess_outliers_and_gaps(
-        t_seg,
-        f_seg,
-        e_seg
-    )
-    t_work, f_work, e_work, trend_work, detrended_work = transit_math.detrend_by_orbit_segments(
-        t_clean_seg,
-        f_clean_seg,
-        e_clean_seg,
-        gap_days=0.20,
-        kernel_size=k_adapt
-    )
-    del t_seg
-    del f_seg
-    del e_seg
-    del t_clean_seg
-    del f_clean_seg
-    del e_clean_seg
 
     # Step 2: Record downlink gap midpoints before masking primary TOIs
     gap_mids = []
     if len(t_work) > 1:
         dt_work = np.diff(t_work)
-        gap_indices = np.where(dt_work > 0.20)[0]
+        gap_indices = np.where(dt_work > 0.3)[0]
         for g_i in gap_indices:
             mid_val = (0.5 * (float(t_work[g_i]) + float(t_work[g_i + 1])))
             gap_mids.append(mid_val)
@@ -598,6 +675,12 @@ def evaluate_transit_signal(
         config.PERIOD_MIN,
         p_max_req
     )
+    is_gap_artifact, gap_veto_reason = transit_math.check_gap_artifact_vetoes(
+        t_work,
+        best_p,
+        best_t0,
+        gap_edges
+    )
 
     # Step 6: Execute Odd/Even parity, Box Sharpness, Flatness, Monotransit, EB, and Centroid checks
     oe_ratio, diff_sigma, has_both_parities, is_oe_valid = transit_math.check_odd_even_metrics(
@@ -630,7 +713,7 @@ def evaluate_transit_signal(
 
     ra_deg = float(meta.get("ra", 0.0))
     dec_deg = float(meta.get("dec", 0.0))
-    teff_k = float(meta.get("teff", 0.0))
+    teff_k = vetting.sanitize_teff_k(meta.get("teff", 0.0))
     rstar_sun = vetting.sanitize_stellar_radius(meta.get("rstar", 0.0))
     sector_num = int(meta.get("sector", 0))
     tic_num = int(meta.get("ticid", 0))
@@ -717,6 +800,8 @@ def evaluate_transit_signal(
 
     if is_alias:
         decision = "rejected_alias"
+    elif is_gap_artifact:
+        decision = "no_transit"
     elif is_eb_rejected:
         decision = "rejected_eclipsing_binary"
     elif is_bg_eb:
@@ -1183,6 +1268,7 @@ def scan_toi_siblings(
         scan_meta.update(slice_meta)
 
     found_count = 0
+    seen_stars = _load_tess_pixel_seen_list(output_paths, "sibling", active_sector=sector)
     for entry in toi_list:
         tic_id = entry["tic_id"]
         toi_id = entry["toi"]
@@ -1263,6 +1349,28 @@ def scan_toi_siblings(
             mask_list = data_fetch.fetch_all_tois_for_tic(entry["tid"], offline=offline)
             if len(mask_list) == 0:
                 mask_list = [entry]
+
+        ra_chk = float(meta.get("ra", 0.0))
+        dec_chk = float(meta.get("dec", 0.0))
+        dup_target, dup_sep = _find_tess_pixel_duplicate(label, ra_chk, dec_chk, seen_stars)
+        if dup_target is not None:
+            log_worker_event(
+                log_path,
+                "Skipped blended TESS pixel duplicate: "
+                + label
+                + " (sep="
+                + format(dup_sep, ".2f")
+                + "\" from "
+                + dup_target
+                + ")"
+            )
+            del t
+            del f
+            del err
+            gc.collect()
+            continue
+        if _has_valid_sky_coords(ra_chk, dec_chk):
+            seen_stars.append((label, ra_chk, dec_chk))
 
         # Step 3: Evaluate masked residual light curve for outer siblings
         decision = evaluate_transit_signal(
@@ -1368,6 +1476,7 @@ def scan_sector_targets(
 
     found_count = 0
     batch_mono_records = []
+    seen_stars = _load_tess_pixel_seen_list(output_paths, "sector", active_sector=sector)
     for item in target_items:
         tic_id = item["tic_id"]
         update_pipeline_state(
@@ -1424,6 +1533,28 @@ def scan_sector_targets(
             if tic_id == "TIC_CUSTOM" and int(meta.get("ticid", 0)) > 0:
                 tic_id = "TIC_" + str(int(meta["ticid"]))
             active_mode = "sector"
+
+        ra_chk = float(meta.get("ra", 0.0))
+        dec_chk = float(meta.get("dec", 0.0))
+        dup_target, dup_sep = _find_tess_pixel_duplicate(tic_id, ra_chk, dec_chk, seen_stars)
+        if dup_target is not None:
+            log_worker_event(
+                log_path,
+                "Skipped blended TESS pixel duplicate: "
+                + tic_id
+                + " (sep="
+                + format(dup_sep, ".2f")
+                + "\" from "
+                + dup_target
+                + ")"
+            )
+            del t
+            del f
+            del err
+            gc.collect()
+            continue
+        if _has_valid_sky_coords(ra_chk, dec_chk):
+            seen_stars.append((tic_id, ra_chk, dec_chk))
 
         # Step 3: Run full photometry and transit detection pipeline
         decision = evaluate_transit_signal(
@@ -1544,6 +1675,13 @@ def scan_faint_hlsp_targets(
 
     found_count = 0
     batch_mono_records = []
+    eff_faint_sec = sector
+    if len(target_items) > 0:
+        try:
+            eff_faint_sec = int(target_items[0].get("sector", sector))
+        except Exception:
+            eff_faint_sec = sector
+    seen_stars = _load_tess_pixel_seen_list(output_paths, "faint", active_sector=eff_faint_sec)
     for item in target_items:
         tic_id = str(item.get("tic_id", "TIC_UNKNOWN"))
         hlsp_src = str(item.get("hlsp_source", "QLP"))
@@ -1604,6 +1742,28 @@ def scan_faint_hlsp_targets(
             if int(meta.get("ticid", 0)) > 0 and (tic_id.startswith("GAIA_") or tic_id == "TIC_CUSTOM" or tic_id == "TIC_UNKNOWN"):
                 tic_id = "TIC_" + str(int(meta["ticid"]))
             active_mode = "faint"
+
+        ra_chk = float(meta.get("ra", 0.0))
+        dec_chk = float(meta.get("dec", 0.0))
+        dup_target, dup_sep = _find_tess_pixel_duplicate(tic_id, ra_chk, dec_chk, seen_stars)
+        if dup_target is not None:
+            log_worker_event(
+                log_path,
+                "Skipped blended TESS pixel duplicate: "
+                + tic_id
+                + " (sep="
+                + format(dup_sep, ".2f")
+                + "\" from "
+                + dup_target
+                + ")"
+            )
+            del t
+            del f
+            del err
+            gc.collect()
+            continue
+        if _has_valid_sky_coords(ra_chk, dec_chk):
+            seen_stars.append((tic_id, ra_chk, dec_chk))
 
         # Step 3: Run shared transit physics and vetting stages
         decision = evaluate_transit_signal(
@@ -2231,6 +2391,8 @@ def run_worker_pipeline():
     output_paths = build_output_paths(args.output_dir)
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
+    data_fetch.set_state_json_path(output_paths["state_json"])
+    data_fetch.load_persisted_doh_url(output_paths["state_json"])
 
     # Step 1: Write worker PID files when operating in active runtime directory
     if len(args.output_dir) == 0:

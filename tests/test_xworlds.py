@@ -1734,7 +1734,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         stdlib_mods = {
             "os", "sys", "json", "time", "signal", "secrets", "io",
             "zipfile", "csv", "base64", "html", "shutil", "datetime",
-            "subprocess", "http", "urllib", "xworlds"
+            "subprocess", "http", "urllib", "concurrent", "xworlds"
         }
         catalog_stdlib_mods = {"json", "os", "re", "subprocess", "time", "datetime"}
         core_files = [
@@ -2502,9 +2502,11 @@ class TestXWorldsPipeline(unittest.TestCase):
             ({"target": "ROMAN_SIM_001", "decision": "microlensing_anomaly", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "positive"),
             ({"target": "OGLE-2026-BLG-0002", "decision": "microlensing_wing_anomaly", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "positive"),
             ({"target": "OGLE-FFP-1", "decision": "microlensing_ffp_candidate", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "positive"),
-            ({"target": "TIC_768070", "decision": "rejected_non_repeating", "simbad_type": "catalog_offline", "vsx_type": "catalog_offline", "exofop_status": "clear_novel"}, "unsure"),
-            ({"target": "TIC_6253850", "decision": "rejected_variable", "sde": "9.32", "oe_ratio": "0.754", "r_comp_rjup": "1.146", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "unsure"),
-            ({"target": "OGLE-2026-BLG-0020", "decision": "pspl_normal", "sde": "7.67", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "unsure"),
+            ({"target": "TIC_UNSURE_1", "decision": "unsure", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "unsure"),
+            ({"target": "TIC_MARG_1", "decision": "marginal_candidate", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "unsure"),
+            ({"target": "TIC_768070", "decision": "rejected_non_repeating", "simbad_type": "catalog_offline", "vsx_type": "catalog_offline", "exofop_status": "clear_novel"}, "negative"),
+            ({"target": "TIC_6253850", "decision": "rejected_variable", "sde": "9.32", "oe_ratio": "0.754", "r_comp_rjup": "1.146", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "negative"),
+            ({"target": "OGLE-2026-BLG-0020", "decision": "pspl_normal", "sde": "7.67", "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped"}, "negative"),
             ({"target": "TIC_KNOWN_TOI", "decision": "rejected_alias", "simbad_type": "*", "vsx_type": "none", "exofop_status": "known_toi"}, "known"),
             ({"target": "TIC_KNOWN_EP", "decision": "planet_candidate", "simbad_type": "*", "vsx_type": "EP (Known Exoplanet)", "exofop_status": "clear_novel"}, "known"),
             ({"target": "TIC_KNOWN_EB", "decision": "rejected_known_binary", "simbad_type": "EB*", "vsx_type": "none", "exofop_status": "skipped"}, "known"),
@@ -2526,8 +2528,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                 simbad_type="skipped", vsx_type="skipped", exofop_status="skipped"
             )
             export_tools.save_candidates_csv_row(
-                csv_p, "TIC_6253850", 282.9, -53.0, 4184.6, 6.5, 0.007, 0.25, 9.32,
-                "rejected_variable", "none.png", "none.fits", oe_ratio=0.754, rstar_rsun=1.401,
+                csv_p, "TIC_MARG_1", 282.9, -53.0, 4184.6, 6.5, 0.007, 0.25, 7.1,
+                "marginal_candidate", "none.png", "none.fits", oe_ratio=0.754, rstar_rsun=1.401,
                 r_comp_rjup=1.146, scan_mode="faint",
                 simbad_type="skipped", vsx_type="skipped", exofop_status="skipped"
             )
@@ -2537,8 +2539,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                 simbad_type="*", vsx_type="none", exofop_status="known_toi"
             )
             export_tools.save_candidates_csv_row(
-                csv_p, "TIC_NEG_1", 120.0, -45.0, 1.0, 3.5, 0.001, 0.1, 4.2,
-                "no_transit", "none.png", "none.fits", scan_mode="sector",
+                csv_p, "TIC_6253850", 120.0, -45.0, 1.0, 3.5, 0.005, 0.1, 9.32,
+                "rejected_variable", "none.png", "none.fits", oe_ratio=0.754, rstar_rsun=1.4,
+                r_comp_rjup=1.146, scan_mode="faint",
                 simbad_type="skipped", vsx_type="skipped", exofop_status="skipped"
             )
             orig_csv = exo_daemon.CANDIDATES_CSV
@@ -3468,6 +3471,327 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.assertIn("<title>XWorlds Discovery Center</title>", wtxt)
                     self.assertNotIn("Roman-Prep Transit", wtxt)
         self.assertTrue(checked_ui)
+
+    def test_qlp_orbit_gap_pixel_dedup_buckets_teff_and_sync_state(self):
+        """Verify QLP orbit trimming/gap vetoes/plot NaNs, 21\" dedup, strict buckets, Teff=-1 sanitization, and Sync+DoH+startup state."""
+        import http.server
+        import io
+        import json
+        import tempfile
+        import threading
+        import time
+        import urllib.request
+        from unittest.mock import patch
+        import astropy.io.fits as fits
+        import matplotlib.pyplot as plt
+        from xworlds import catalog_index, transit_math, vetting
+
+        # 1. Synthetic QLP light curve with 3 orbit gaps (0.75 d, 2.6 d, 0.75 d) and 2% scattered-light ramps -> no_transit + NaN plot break
+        rng = np.random.RandomState(123)
+        seg1 = np.linspace(1000.0, 1006.0, 300)
+        seg2 = np.linspace(1006.75, 1012.75, 300)
+        seg3 = np.linspace(1015.35, 1021.35, 300)
+        seg4 = np.linspace(1022.10, 1028.10, 300)
+        segs = [seg1, seg2, seg3, seg4]
+        f_parts = []
+        for sg in segs:
+            fl = 1.0 + rng.normal(0.0, 0.0008, len(sg))
+            left_ramp = np.maximum(0.0, 1.0 - ((sg - sg[0]) / 0.35))
+            right_ramp = np.maximum(0.0, 1.0 - ((sg[-1] - sg) / 0.35))
+            fl = fl - (0.020 * left_ramp) - (0.020 * right_ramp)
+            f_parts.append(fl)
+        t_qlp = np.concatenate(segs)
+        f_qlp = np.concatenate(f_parts)
+        e_qlp = np.full_like(t_qlp, 0.0008, dtype=np.float64)
+
+        gap_edges = transit_math.extract_orbit_gap_edges(t_qlp, gap_days=0.3)
+        t_tr, fn_tr, en_tr, tr_tr, fd_tr = transit_math.detrend_tess_orbit_segments(
+            t_qlp, f_qlp, e_qlp, gap_days=0.3, trim_days=0.35, min_trim_dur=1.2, kernel_size=51
+        )
+        self.assertLess(len(t_tr), len(t_qlp))
+        self.assertGreaterEqual(float(np.min(t_tr)), 1000.34)
+        self.assertLess(float(np.max(np.abs(fd_tr - 1.0))), 0.006)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            meta_qlp = {"ra": 120.5, "dec": -40.2, "teff": -1.0, "rstar": -1.0, "sector": 55, "ticid": 444555}
+            plotted_lines = []
+            orig_savefig = plt.Figure.savefig
+
+            def capture_plot(fig_self, *a, **kw):
+                for line in fig_self.axes[0].get_lines():
+                    if line.get_label() == "Median Trend":
+                        plotted_lines.append(np.copy(line.get_ydata()))
+                return orig_savefig(fig_self, *a, **kw)
+
+            with patch.object(plt.Figure, "savefig", capture_plot):
+                verdict_qlp = exo_worker.evaluate_transit_signal(
+                    "TIC_444555", meta_qlp, t_qlp, f_qlp, e_qlp, out_paths, scan_mode="faint", offline=True, hlsp_source="QLP"
+                )
+            self.assertEqual(verdict_qlp, "no_transit")
+            self.assertTrue(len(plotted_lines) >= 1)
+            self.assertTrue(bool(np.isnan(plotted_lines[0]).any()))
+
+            # Check -1.0 Teff and Rstar sanitized to 0.0 in CSV/FITS and rendered as "N/A" in HTML
+            with open(out_paths["candidates_csv"], "r", encoding="utf-8") as fc:
+                csv_txt = fc.read()
+            self.assertNotIn(",-1.0,", csv_txt)
+            with fits.open(os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_444555.fits")) as hdul:
+                self.assertEqual(float(hdul[0].header["TEFF"]), 0.0)
+                self.assertEqual(float(hdul[0].header["RAD"]), 0.0)
+            html_rep = export_tools.build_offline_report_html(
+                csv_path=out_paths["candidates_csv"],
+                log_path=out_paths["log_file"],
+                exports_dir=out_paths["exports_dir"]
+            ).decode("utf-8")
+            self.assertIn("faint | N/A", html_rep)
+            self.assertIn("N/A", html_rep)
+            self.assertNotIn("-1.0", html_rep)
+
+        # 2. Asymmetric phase fold (n_left=83, n_right=10) -> vetoed as no_transit; >50% epochs near gap_edges -> no_transit
+        p_asym = 4.0
+        t0_asym = 2.0
+        left_hrs = np.linspace(-3.9, -1.1, 83)
+        right_hrs = np.linspace(1.1, 3.9, 10)
+        t_left = np.concatenate([(t0_asym + (k * p_asym)) + (left_hrs / 24.0) for k in range(3)][:1])
+        t_wings = np.concatenate([t0_asym + (left_hrs / 24.0), t0_asym + (right_hrs / 24.0)])
+        is_veto_w, r_w = transit_math.check_gap_artifact_vetoes(t_wings, p_asym, t0_asym, np.array([]))
+        self.assertTrue(is_veto_w)
+        self.assertEqual(r_w, "asymmetric_phase_wing")
+
+        t_sym = np.linspace(10.0, 22.0, 400)
+        is_veto_g, r_g = transit_math.check_gap_artifact_vetoes(
+            t_sym, 4.0, 12.1, np.array([12.0, 16.0, 20.0])
+        )
+        self.assertTrue(is_veto_g)
+        self.assertEqual(r_g, "gap_epoch_overlap")
+
+        # Full evaluate_transit_signal check on asymmetric flux fold
+        t_as = np.concatenate([
+            np.linspace(0.0, 5.0, 300),
+            t0_asym + 8.0 + (left_hrs / 24.0),
+            t0_asym + 8.0 + (right_hrs / 24.0),
+            np.linspace(14.0, 24.0, 500)
+        ])
+        t_as = np.sort(t_as)
+        f_as = 1.0 + np.random.RandomState(5).normal(0.0, 0.0005, len(t_as))
+        # Inject deep periodic dips at t0_asym=2.0, p=4.0 ONLY where left wing points exist and right wing is gapped
+        ph_as = (np.mod((t_as - 10.0) + 2.0, 4.0) - 2.0) * 24.0
+        f_as[np.abs(ph_as) <= 0.8] -= 0.015
+        # Construct explicit orbit gaps removing right wing [+1h, +4h] after t=10 so n_left >= 83, n_right == 10
+        keep_asym = ~((ph_as >= 0.9) & (ph_as <= 4.1))
+        t_as_gap = np.concatenate([t_as[keep_asym], np.array([10.0 + (h / 24.0) for h in right_hrs[:10]])])
+        # Build clean multi-orbit series with exact wing ratio < 0.35 near t=10 (actually let's build directly with n_left=83, n_right=10 in [-4h,-1h] & [+1h,+4h])
+        t_orb = []
+        for k_ep in (2.0, 6.0, 10.0, 14.0, 18.0, 22.0):
+            # Away from transit outside +-4h
+            t_orb.append(np.linspace(k_ep - 1.8, k_ep - (4.5 / 24.0), 40))
+            t_orb.append(np.linspace(k_ep + (4.5 / 24.0), k_ep + 1.8, 40))
+            # Transit core +-0.7h
+            t_orb.append(np.linspace(k_ep - (0.7 / 24.0), k_ep + (0.7 / 24.0), 12))
+            if k_ep in (6.0, 10.0, 14.0, 18.0):
+                t_orb.append(k_ep + np.linspace(-3.9 / 24.0, -1.1 / 24.0, 21))
+            if k_ep == 10.0:
+                t_orb.append(k_ep + np.linspace(1.1 / 24.0, 3.9 / 24.0, 10))
+        t_asym_full = np.unique(np.concatenate(t_orb))
+        f_asym_full = np.ones_like(t_asym_full)
+        ph_af = (np.mod((t_asym_full - 2.0) + 2.0, 4.0) - 2.0) * 24.0
+        f_asym_full[np.abs(ph_af) <= 0.8] = 0.985
+        e_asym_full = np.full_like(t_asym_full, 0.0005)
+        with tempfile.TemporaryDirectory() as tmp_asym:
+            out_asym = exo_worker.build_output_paths(tmp_asym)
+            v_asym = exo_worker.evaluate_transit_signal(
+                "TIC_ASYM", {"ra": 10.0, "dec": 10.0, "teff": 5500.0, "rstar": 1.0, "sector": 55, "ticid": 77},
+                t_asym_full, f_asym_full, e_asym_full, out_asym, scan_mode="faint", offline=True
+            )
+            self.assertEqual(v_asym, "no_transit")
+
+        # 3. 21-arcsecond TESS pixel deduplication in QLP faint mode (1.5" skipped, 30" kept)
+        with tempfile.TemporaryDirectory() as tmp_dedup:
+            out_dd = exo_worker.build_output_paths(tmp_dedup)
+            t_dd = np.linspace(0.0, 25.0, 500)
+            f_dd = np.ones_like(t_dd)
+            e_dd = np.full_like(t_dd, 0.001)
+            ra_base = 150.0
+            dec_base = -20.0
+            d_dec_1p5 = 1.5 / 3600.0
+            d_dec_30 = 30.0 / 3600.0
+
+            hlsp_items = [
+                {"tic_id": "TIC_900001", "url": "https://mast.example/1.fits", "sector": 55, "hlsp_source": "QLP"},
+                {"tic_id": "TIC_900002", "url": "https://mast.example/2.fits", "sector": 55, "hlsp_source": "QLP"},
+                {"tic_id": "TIC_900003", "url": "https://mast.example/3.fits", "sector": 55, "hlsp_source": "QLP"},
+            ]
+
+            def fake_parse_hlsp(stream):
+                url_idx = getattr(stream, "idx", 1)
+                if url_idx == 1:
+                    meta_u = {"ra": ra_base, "dec": dec_base, "teff": 5200.0, "rstar": 0.9, "sector": 55, "ticid": 900001, "hlsp_source": "QLP"}
+                elif url_idx == 2:
+                    meta_u = {"ra": ra_base, "dec": dec_base + d_dec_1p5, "teff": 5200.0, "rstar": 0.9, "sector": 55, "ticid": 900002, "hlsp_source": "QLP"}
+                else:
+                    meta_u = {"ra": ra_base, "dec": dec_base + d_dec_30, "teff": 5300.0, "rstar": 0.95, "sector": 55, "ticid": 900003, "hlsp_source": "QLP"}
+                return np.copy(t_dd), np.copy(f_dd), np.copy(e_dd), meta_u
+
+            class DummyStream(io.BytesIO):
+                def __init__(self, idx):
+                    super().__init__(b"x")
+                    self.idx = idx
+
+            def fake_fetch_ram(u):
+                if "1.fits" in u:
+                    return DummyStream(1), ""
+                if "2.fits" in u:
+                    return DummyStream(2), ""
+                return DummyStream(3), ""
+
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", return_value=hlsp_items), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=fake_fetch_ram), \
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", side_effect=fake_parse_hlsp):
+                exo_worker.scan_faint_hlsp_targets(55, 0, 3, "", False, out_dd)
+
+            self.assertEqual(export_tools.count_unique_candidates(out_dd["candidates_csv"]), 2)
+            with open(out_dd["candidates_csv"], "r", encoding="utf-8") as fc_dd:
+                dd_csv = fc_dd.read()
+            self.assertIn("TIC_900001", dd_csv)
+            self.assertNotIn("TIC_900002", dd_csv)
+            self.assertIn("TIC_900003", dd_csv)
+            with open(out_dd["log_file"], "r", encoding="utf-8") as fl_dd:
+                dd_log = fl_dd.read()
+            self.assertIn("Skipped blended TESS pixel duplicate: TIC_900002", dd_csv + dd_log)
+
+        # 4. rejected_variable with sde=9.91 maps strictly to "negative" and teff_k=-1 sanitizes in FITS reader
+        rec_rv = {
+            "target": "TIC_RV_HIGH", "decision": "rejected_variable", "sde": "9.91",
+            "oe_ratio": "0.85", "r_comp_rjup": "-1.0", "teff_k": "-1.0",
+            "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped", "scan_mode": "faint"
+        }
+        self.assertEqual(export_tools.classify_candidate_bucket(rec_rv), "negative")
+        html_rv = vetting.build_offline_report_html_from_records([rec_rv], "", "2026-11-29", "/nonexistent").decode("utf-8")
+        self.assertIn("Negatives (1)", html_rv)
+        self.assertIn("Unsure (0)", html_rv)
+        self.assertIn("data-bucket='negative'", html_rv)
+        self.assertIn("faint | N/A", html_rv)
+
+        # Verify parse_hlsp_lightcurve and read_fits_light_curve_with_meta clamp TEFF=-1.0 / RAD=-1.0 to 0.0
+        fits_buf = io.BytesIO()
+        hdr_p = fits.Header()
+        hdr_p["RA_OBJ"] = 123.4
+        hdr_p["DEC_OBJ"] = -45.6
+        hdr_p["TEFF"] = -1.0
+        hdr_p["RADIUS"] = -1.0
+        hdr_p["SECTOR"] = 55
+        hdr_p["TICID"] = 555666
+        hdr_p["ORIGIN"] = "QLP"
+        col_t = fits.Column(name="TIME", format="D", array=np.linspace(0.0, 5.0, 120))
+        col_f = fits.Column(name="KSPSAP_FLUX", format="D", array=np.ones(120))
+        col_e = fits.Column(name="KSPSAP_FLUX_ERR", format="D", array=np.full(120, 0.001))
+        hdul_mem = fits.HDUList([fits.PrimaryHDU(header=hdr_p), fits.BinTableHDU.from_columns([col_t, col_f, col_e])])
+        hdul_mem.writeto(fits_buf)
+        raw_fits_bytes = fits_buf.getvalue()
+        _, _, _, meta_hlsp = data_fetch.parse_hlsp_lightcurve(io.BytesIO(raw_fits_bytes))
+        self.assertEqual(meta_hlsp["teff"], 0.0)
+        self.assertEqual(meta_hlsp["rstar"], 0.0)
+        _, _, _, meta_spoc = data_fetch.read_fits_light_curve_with_meta(io.BytesIO(raw_fits_bytes))
+        self.assertEqual(meta_spoc["teff"], 0.0)
+        self.assertEqual(meta_spoc["rstar"], 0.0)
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fui:
+            ui_js = fui.read()
+        self.assertIn('dec.indexOf("rejected_") === 0 || dec === "no_transit" || dec === "pspl_normal"', ui_js)
+        self.assertIn('"N/A"', ui_js)
+
+        # 5. Concurrent Sync Releases (< 15s), persisted doh_url, and daemon startup state preservation
+        with tempfile.TemporaryDirectory() as tmp_s:
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_state = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            orig_prog = exo_daemon.SCAN_PROGRESS_JSON
+            orig_toi = exo_daemon.TOI_CACHE_CSV
+            orig_df_state = data_fetch._STATE_JSON_PATH
+            orig_df_persist = data_fetch._PERSIST_DOH_ENABLED
+            orig_active_doh = data_fetch._ACTIVE_DOH_URL
+            orig_cat_last = catalog_index._LAST_WORKING_DOH_URL
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = os.path.join(tmp_s, "catalog_index.json")
+                exo_daemon.STATE_JSON = os.path.join(tmp_s, "state.json")
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_s, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_s, "candidates_scientific.ecsv")
+                exo_daemon.SCAN_PROGRESS_JSON = os.path.join(tmp_s, "scan_progress.json")
+                exo_daemon.TOI_CACHE_CSV = os.path.join(tmp_s, "toi_cache.csv")
+
+                with open(exo_daemon.STATE_JSON, "w", encoding="utf-8") as fs:
+                    json.dump({
+                        "status": "running",
+                        "pid": 99999999,
+                        "current_target": "OGLE-2026-BLG-0001",
+                        "candidates_count": 29,
+                        "targets": 25,
+                        "skip_scanned": False,
+                        "mode": "ogle",
+                        "dataset_label": "OGLE-IV Active Season",
+                        "dataset_url": "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                        "doh_url": "https://8.8.8.8/dns-query"
+                    }, fs)
+
+                boot_st = exo_daemon.reconcile_startup_state()
+                self.assertEqual(boot_st["status"], "idle")
+                self.assertIsNone(boot_st["pid"])
+                self.assertEqual(boot_st["candidates_count"], 29)
+                self.assertEqual(boot_st["targets"], 25)
+                self.assertFalse(boot_st["skip_scanned"])
+                self.assertEqual(boot_st["mode"], "ogle")
+                self.assertEqual(boot_st["dataset_label"], "OGLE-IV Active Season")
+                self.assertEqual(boot_st["doh_url"], "https://8.8.8.8/dns-query")
+
+                # Verify persisted doh_url loads directly into data_fetch
+                loaded_doh = data_fetch.load_persisted_doh_url(exo_daemon.STATE_JSON)
+                self.assertEqual(loaded_doh, "https://8.8.8.8/dns-query")
+
+                # Verify parallel Sync Releases across 5 endpoints with 0.4s latency finishes in < 1.2s total
+                def fake_slow_probe(url, timeout_sec=8):
+                    time.sleep(0.35)
+                    catalog_index._LAST_WORKING_DOH_URL = "https://1.1.1.1/dns-query"
+                    if "bulk_downloads" in url:
+                        return '<a href="tesscurl_sector_108_lc.sh">S108</a>'
+                    if "/hlsp/qlp" in url:
+                        return '<a href="hlsp_qlp_tess_ffi_s0104_tess_v01_llc-fits.sh">Q104</a>'
+                    if "/hlsp/tglc" in url:
+                        return '<a href="hlsp_tglc_tess_ffi_s0055_tess_v1_llc.sh">T55</a>'
+                    if "ogle" in url:
+                        return "<H1>2026 SEASON</H1>"
+                    return "TIC ID,TOI\n100001,501.01\n"
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                try:
+                    t0_sync = time.time()
+                    with patch.object(catalog_index, "fetch_text_with_doh", side_effect=fake_slow_probe):
+                        req = urllib.request.Request("http://127.0.0.1:" + str(port) + "/api/sync-catalog", data=b"", method="POST")
+                        urllib.request.urlopen(req, timeout=5).read()
+                    elapsed_sync = time.time() - t0_sync
+                    self.assertLess(elapsed_sync, 1.4)
+                    with open(exo_daemon.STATE_JSON, "r", encoding="utf-8") as f_chk:
+                        st_after = json.load(f_chk)
+                    self.assertEqual(st_after["doh_url"], "https://1.1.1.1/dns-query")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+                exo_daemon.SCAN_PROGRESS_JSON = orig_prog
+                exo_daemon.TOI_CACHE_CSV = orig_toi
+                data_fetch._STATE_JSON_PATH = orig_df_state
+                data_fetch._PERSIST_DOH_ENABLED = orig_df_persist
+                data_fetch._ACTIVE_DOH_URL = orig_active_doh
+                catalog_index._LAST_WORKING_DOH_URL = orig_cat_last
 
 
 if __name__ == "__main__":

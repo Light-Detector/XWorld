@@ -54,6 +54,69 @@ DOH_RESOLVER_LABELS = {
 
 _ACTIVE_DOH_URL = ""
 _TELEMETRY_LOG_PATH = ""
+_STATE_JSON_PATH = config.STATE_JSON
+_PERSIST_DOH_ENABLED = False
+
+
+def set_state_json_path(state_path):
+    global _STATE_JSON_PATH
+    global _PERSIST_DOH_ENABLED
+    if state_path and len(str(state_path).strip()) > 0:
+        _STATE_JSON_PATH = str(state_path).strip()
+        _PERSIST_DOH_ENABLED = True
+    else:
+        _STATE_JSON_PATH = config.STATE_JSON
+
+
+def get_persisted_doh_url(state_path=None):
+    target_path = _STATE_JSON_PATH
+    if state_path and len(str(state_path).strip()) > 0:
+        target_path = str(state_path).strip()
+    if not os.path.exists(target_path):
+        return ""
+    try:
+        f_st = open(target_path, "r", encoding="utf-8")
+        st_obj = json.load(f_st)
+        f_st.close()
+        if isinstance(st_obj, dict) and "doh_url" in st_obj:
+            cand = str(st_obj.get("doh_url", "")).strip()
+            if len(cand) == 0 or cand.startswith("https://"):
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
+def load_persisted_doh_url(state_path=None):
+    global _ACTIVE_DOH_URL
+    doh_val = get_persisted_doh_url(state_path=state_path)
+    if len(doh_val) > 0:
+        _ACTIVE_DOH_URL = doh_val
+    return str(_ACTIVE_DOH_URL)
+
+
+def _persist_working_doh_url(doh_url, state_path=None):
+    if (not _PERSIST_DOH_ENABLED) and (state_path is None):
+        return
+    target_path = _STATE_JSON_PATH
+    if state_path and len(str(state_path).strip()) > 0:
+        target_path = str(state_path).strip()
+    if not os.path.exists(target_path):
+        return
+    try:
+        f_in = open(target_path, "r", encoding="utf-8")
+        st_obj = json.load(f_in)
+        f_in.close()
+        if not isinstance(st_obj, dict):
+            return
+        st_obj["doh_url"] = str(doh_url).strip()
+        tmp_path = target_path + ".doh.tmp"
+        f_out = open(tmp_path, "w", encoding="utf-8")
+        json.dump(st_obj, f_out, indent=2)
+        f_out.close()
+        os.replace(tmp_path, target_path)
+    except Exception:
+        pass
 
 
 def set_telemetry_log_path(log_path):
@@ -192,10 +255,11 @@ def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
 #   text_mode   : Decode stdout/stderr as text when True, bytes when False (boolean)
 #   proc        : CompletedProcess object returned by curl execution
 # ---------------------------------------------------------------------
-def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
+def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True, budget_sec=None):
     global _ACTIVE_DOH_URL
 
     # Step 1: Build ordered resolver list starting with active cached resolver
+    t_budget_start = time.time()
     current_active = str(_ACTIVE_DOH_URL)
     candidates = [current_active]
     for cand in DOH_RESOLVER_CANDIDATES:
@@ -203,8 +267,12 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
             candidates.append(cand)
 
     # Step 2: Execute first attempt using active resolver
-    first_cmd = _build_curl_cmd_for_resolver(cmd_args, current_active, timeout_sec)
-    first_proc = _execute_single_curl(first_cmd, timeout_sec, text_mode)
+    eff_first_timeout = timeout_sec
+    if budget_sec is not None and timeout_sec is not None:
+        rem_first = float(budget_sec) - (time.time() - t_budget_start)
+        eff_first_timeout = max(2, min(int(timeout_sec), int(math.ceil(rem_first))))
+    first_cmd = _build_curl_cmd_for_resolver(cmd_args, current_active, eff_first_timeout)
+    first_proc = _execute_single_curl(first_cmd, eff_first_timeout, text_mode)
     first_rc = int(first_proc.returncode)
     if first_rc == 0:
         return first_proc
@@ -218,13 +286,23 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True):
     # Step 4: Try remaining IP-literal DoH resolvers until one returns rc=0
     last_proc = first_proc
     for alt_doh in candidates[1:]:
-        alt_cmd = _build_curl_cmd_for_resolver(cmd_args, alt_doh, timeout_sec)
-        alt_proc = _execute_single_curl(alt_cmd, timeout_sec, text_mode)
+        eff_timeout = timeout_sec
+        if budget_sec is not None:
+            rem_s = float(budget_sec) - (time.time() - t_budget_start)
+            if rem_s <= 1.0:
+                break
+            if timeout_sec is not None:
+                eff_timeout = max(2, min(int(timeout_sec), int(math.ceil(rem_s))))
+            else:
+                eff_timeout = max(2, int(math.ceil(rem_s)))
+        alt_cmd = _build_curl_cmd_for_resolver(cmd_args, alt_doh, eff_timeout)
+        alt_proc = _execute_single_curl(alt_cmd, eff_timeout, text_mode)
         alt_rc = int(alt_proc.returncode)
         last_proc = alt_proc
 
         if alt_rc == 0:
             _ACTIVE_DOH_URL = alt_doh
+            _persist_working_doh_url(alt_doh)
             _log_dns_switch(alt_doh)
             return alt_proc
 
@@ -560,7 +638,7 @@ def read_fits_light_curve_with_meta(stream):
     # Step 3: Read stellar metadata from headers
     ra_obj = read_header_float(hdr0, hdr1, "RA_OBJ", 0.0)
     dec_obj = read_header_float(hdr0, hdr1, "DEC_OBJ", 0.0)
-    teff_obj = read_header_float(hdr0, hdr1, "TEFF", 0.0)
+    teff_obj = vetting.sanitize_teff_k(read_header_float(hdr0, hdr1, "TEFF", 0.0))
     rad_obj = read_header_float(hdr0, hdr1, "RAD", 0.0)
     if rad_obj <= 0.0:
         rad_obj = read_header_float(hdr0, hdr1, "RADIUS", 0.0)
@@ -711,6 +789,7 @@ def parse_toi_archive_row(row):
     teff_k = 0.0
     if "st_teff" in row.colnames:
         teff_k = safe_float_cell(row["st_teff"], 0.0)
+    teff_k = vetting.sanitize_teff_k(teff_k)
 
     rstar_sun = 0.0
     if "st_rad" in row.colnames:
@@ -1776,9 +1855,8 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
             dec_deg = _dms_to_deg(raw_dec)
         else:
             dec_deg = safe_float_cell(raw_dec, 0.0)
-        teff_k = safe_float_cell(row.get("Stellar Eff Temp (K)", row.get("st_teff")), 0.0)
-        rstar_sun = safe_float_cell(row.get("Stellar Radius (R_Sun)", row.get("st_rad")), 0.0)
-        rstar_sun = vetting.sanitize_stellar_radius(rstar_sun)
+        teff_k = vetting.sanitize_teff_k(safe_float_cell(row.get("Stellar Eff Temp (K)", row.get("st_teff")), 0.0))
+        rstar_sun = vetting.sanitize_stellar_radius(safe_float_cell(row.get("Stellar Radius (R_Sun)", row.get("st_rad")), 0.0))
         disp_str = str(row.get("TFOPWG Disposition", row.get("tfopwg_disp", "PC"))).strip()
         if len(disp_str) == 0:
             disp_str = "PC"
@@ -3070,7 +3148,7 @@ def parse_hlsp_lightcurve(raw_bytes):
 
     ra_obj = read_header_float(hdr0, hdr1, "RA_OBJ", 0.0)
     dec_obj = read_header_float(hdr0, hdr1, "DEC_OBJ", 0.0)
-    teff_obj = read_header_float(hdr0, hdr1, "TEFF", 0.0)
+    teff_obj = vetting.sanitize_teff_k(read_header_float(hdr0, hdr1, "TEFF", 0.0))
     rad_obj = read_header_float(hdr0, hdr1, "RAD", 0.0)
     if rad_obj <= 0.0:
         rad_obj = read_header_float(hdr0, hdr1, "RADIUS", 0.0)
@@ -3678,7 +3756,15 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
             urls_to_try.append(s_alt)
 
     err_list = []
-    for url in urls_to_try:
+    t_fetch_start = time.time()
+    max_total_s = 23.0
+    for url_idx, url in enumerate(urls_to_try):
+        elapsed_s = time.time() - t_fetch_start
+        if url_idx > 0 and elapsed_s >= 21.0:
+            break
+        rem_budget = max(2.0, max_total_s - elapsed_s)
+        req_max = min(12, max(2, int(rem_budget)))
+        req_conn = min(6, req_max)
         cmd = [
             "curl",
             "-s",
@@ -3686,13 +3772,13 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
             "-D",
             "/dev/stderr",
             "--connect-timeout",
-            "10",
+            str(req_conn),
             "--max-time",
-            "15",
+            str(req_max),
             url
         ]
         try:
-            proc = run_curl_with_dns_fallback(cmd, 15, text_mode=False)
+            proc = run_curl_with_dns_fallback(cmd, req_max, text_mode=False, budget_sec=rem_budget)
             http_code = _extract_http_status_from_headers(proc.stderr)
             raw_out = proc.stdout
             if isinstance(raw_out, bytes):
@@ -3727,3 +3813,6 @@ def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=N
         extra_urls=extra_urls
     )
     return hjd, flx, ferr
+
+
+load_persisted_doh_url()

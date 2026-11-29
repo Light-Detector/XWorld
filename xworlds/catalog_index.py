@@ -28,7 +28,26 @@ DOH_FALLBACK_URLS = [
     "",
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
+    "https://[2001:4860:4860::8888]/dns-query",
 ]
+
+_PREFERRED_DOH_URL = ""
+_LAST_WORKING_DOH_URL = ""
+
+
+def set_preferred_doh_url(doh_url):
+    global _PREFERRED_DOH_URL
+    if doh_url is None:
+        _PREFERRED_DOH_URL = ""
+        return
+    clean = str(doh_url).strip()
+    if len(clean) == 0 or clean.startswith("https://"):
+        _PREFERRED_DOH_URL = clean
+
+
+def get_last_working_doh_url():
+    return str(_LAST_WORKING_DOH_URL)
 
 
 # ---------------------------------------------------------------------
@@ -56,19 +75,34 @@ def get_ist_sync_timestamp():
 #   timeout_sec : Maximum curl request timeout in seconds (integer, s)
 #   out_text    : Decoded HTML text on success or empty string on failure
 # ---------------------------------------------------------------------
-def fetch_text_with_doh(url, timeout_sec=12):
-    # Step 1: Normalize timeout bounds
-    safe_timeout = max(2, int(timeout_sec))
+def fetch_text_with_doh(url, timeout_sec=8):
+    # Step 1: Normalize fast timeout bounds and resolver priority
+    global _LAST_WORKING_DOH_URL
+    safe_timeout = max(2, min(8, int(timeout_sec)))
+    conn_timeout = max(2, min(5, safe_timeout))
     timeout_str = str(safe_timeout)
-    proc_timeout = float(safe_timeout) + 5.0
+    conn_str = str(conn_timeout)
+    proc_timeout = float(safe_timeout) + 3.0
 
-    # Step 2: Execute curl -fsSL with automatic DoH fallback on exit codes 6, 7, 28
-    for doh_url in DOH_FALLBACK_URLS:
+    resolvers = []
+    if len(_LAST_WORKING_DOH_URL) > 0:
+        resolvers.append(_LAST_WORKING_DOH_URL)
+    elif len(_PREFERRED_DOH_URL) > 0:
+        resolvers.append(_PREFERRED_DOH_URL)
+    for cand_doh in DOH_FALLBACK_URLS:
+        if cand_doh not in resolvers:
+            resolvers.append(cand_doh)
+
+    # Step 2: Execute curl -fsSL with automatic DoH fallback on exit codes 6, 7, 28, 56
+    t_start = time.time()
+    for doh_url in resolvers:
+        if len(resolvers) > 1 and (time.time() - t_start) >= 13.0:
+            break
         cmd = ["curl", "-fsSL"]
         if len(doh_url) > 0:
             cmd.append("--doh-url")
             cmd.append(doh_url)
-        cmd.extend(["--connect-timeout", timeout_str, "--max-time", timeout_str, str(url)])
+        cmd.extend(["--connect-timeout", conn_str, "--max-time", timeout_str, str(url)])
 
         try:
             proc = subprocess.run(
@@ -91,9 +125,10 @@ def fetch_text_with_doh(url, timeout_sec=12):
             else:
                 out_text = str(raw_bytes)
             if len(out_text.strip()) > 0:
+                _LAST_WORKING_DOH_URL = doh_url
                 return out_text
 
-        if rc not in (6, 7, 28):
+        if rc not in (6, 7, 28, 56):
             return ""
 
     return ""
@@ -780,13 +815,16 @@ def extract_toi_stats_from_csv(csv_text):
     return max_str, valid_count
 
 
-def refresh_exofop_toi_cache(toi_cache_path=None, timeout_sec=20):
+def refresh_exofop_toi_cache(toi_cache_path=None, timeout_sec=8, prefetched_text=None):
     if toi_cache_path and len(str(toi_cache_path).strip()) > 0:
         target_cache = str(toi_cache_path).strip()
     else:
         target_cache = DEFAULT_TOI_CACHE_PATH
 
-    csv_text = fetch_text_with_doh(EXOFOP_TOI_CSV_URL, timeout_sec=timeout_sec)
+    if prefetched_text is not None:
+        csv_text = str(prefetched_text)
+    else:
+        csv_text = fetch_text_with_doh(EXOFOP_TOI_CSV_URL, timeout_sec=timeout_sec)
     if len(csv_text.strip()) > 0:
         max_toi, total_cnt = extract_toi_stats_from_csv(csv_text)
         if total_cnt > 0:
@@ -880,7 +918,7 @@ def extract_ogle_alert_stats_from_html(html_text, fallback_year=None):
 #   ttl_hours     : Maximum cache age in hours before automatic refresh (float, h)
 #   catalog_obj   : Dictionary keyed by discovery mode with attached URLs (dict)
 # ---------------------------------------------------------------------
-def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6):
+def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6, prefetched_texts=None):
     # Step 1: Resolve cache file path and return fresh cache if within TTL
     if cache_path and len(str(cache_path).strip()) > 0:
         target_cache = str(cache_path).strip()
@@ -898,9 +936,15 @@ def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6
             pass
 
     used_fallback = False
+    pre_map = prefetched_texts
+    if not isinstance(pre_map, dict):
+        pre_map = {}
 
     # Step 2: Fetch and parse live TESS SPOC sectors
-    spoc_html = fetch_text_with_doh(SPOC_INDEX_URL, timeout_sec=12)
+    if SPOC_INDEX_URL in pre_map:
+        spoc_html = str(pre_map.get(SPOC_INDEX_URL, ""))
+    else:
+        spoc_html = fetch_text_with_doh(SPOC_INDEX_URL, timeout_sec=8)
     spoc_entries = parse_spoc_sectors_from_html(spoc_html)
     if len(spoc_entries) == 0:
         used_fallback = True
@@ -910,7 +954,10 @@ def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6
             spoc_entries = _build_seed_spoc_entries()
 
     # Step 3: Fetch and parse live QLP and TGLC HLSP sectors
-    qlp_html = fetch_text_with_doh(QLP_INDEX_URL, timeout_sec=12)
+    if QLP_INDEX_URL in pre_map:
+        qlp_html = str(pre_map.get(QLP_INDEX_URL, ""))
+    else:
+        qlp_html = fetch_text_with_doh(QLP_INDEX_URL, timeout_sec=8)
     qlp_entries = parse_qlp_sectors_from_html(qlp_html)
     if len(qlp_entries) == 0:
         used_fallback = True
@@ -922,7 +969,10 @@ def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6
         else:
             qlp_entries = _build_seed_qlp_entries()
 
-    tglc_html = fetch_text_with_doh(TGLC_INDEX_URL, timeout_sec=12)
+    if TGLC_INDEX_URL in pre_map:
+        tglc_html = str(pre_map.get(TGLC_INDEX_URL, ""))
+    else:
+        tglc_html = fetch_text_with_doh(TGLC_INDEX_URL, timeout_sec=8)
     tglc_entries = parse_tglc_sectors_from_html(tglc_html)
     if len(tglc_entries) == 0:
         used_fallback = True
@@ -945,7 +995,10 @@ def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6
     micro_entries = _build_microlensing_entries()
 
     # Step 5: Fetch and parse live OGLE-IV EWS seasons
-    ogle_html = fetch_text_with_doh(OGLE_EWS_URL, timeout_sec=12)
+    if OGLE_EWS_URL in pre_map:
+        ogle_html = str(pre_map.get(OGLE_EWS_URL, ""))
+    else:
+        ogle_html = fetch_text_with_doh(OGLE_EWS_URL, timeout_sec=8)
     ogle_entries = parse_ogle_seasons_from_html(ogle_html)
     if len(ogle_entries) == 0:
         used_fallback = True
@@ -1002,7 +1055,8 @@ def sync_catalog_and_progress(
     progress_path=None,
     toi_cache_path=None,
     force_refresh=True,
-    ttl_hours=6
+    ttl_hours=6,
+    prefetched_texts=None
 ):
     if progress_path and len(str(progress_path).strip()) > 0:
         prog_file = str(progress_path).strip()
@@ -1025,11 +1079,19 @@ def sync_catalog_and_progress(
     catalog_obj, prev_cache, live_ogle_html = _discover_catalog_internal(
         cache_path=cache_path,
         force_refresh=force_refresh,
-        ttl_hours=ttl_hours
+        ttl_hours=ttl_hours,
+        prefetched_texts=prefetched_texts
     )
 
     if force_refresh:
-        toi_stats = refresh_exofop_toi_cache(toi_cache_path=toi_file, timeout_sec=20)
+        pre_toi = None
+        if isinstance(prefetched_texts, dict) and EXOFOP_TOI_CSV_URL in prefetched_texts:
+            pre_toi = prefetched_texts.get(EXOFOP_TOI_CSV_URL, "")
+        toi_stats = refresh_exofop_toi_cache(
+            toi_cache_path=toi_file,
+            timeout_sec=8,
+            prefetched_text=pre_toi
+        )
     else:
         if os.path.isfile(toi_file):
             try:
