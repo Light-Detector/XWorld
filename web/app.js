@@ -50,6 +50,7 @@
       }
     }
   }
+  window.saveScanFormToStorage = saveScanFormToStorage;
 
   function restoreScanFormFromStorage() {
     var restoredAny = false;
@@ -235,7 +236,6 @@
     handleForegroundRecovery();
   });
 
-  window.saveScanFormToStorage = saveScanFormToStorage;
   window.syncWakeLockForStatus = syncWakeLockForStatus;
   window.onWorkerStatusUpdated = function(st) {
     if (!st) {

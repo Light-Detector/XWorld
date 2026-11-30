@@ -7,6 +7,7 @@
 
 import os
 import sys
+import tempfile
 import unittest
 import numpy as np
 
@@ -20,6 +21,18 @@ from server import exo_worker, exo_daemon
 
 
 class TestXWorldsPipeline(unittest.TestCase):
+
+    def setUp(self):
+        self._orig_toi_cache_path = getattr(data_fetch, "TOI_CACHE_FILE", None)
+        self._orig_telemetry_log_path = getattr(data_fetch, "_TELEMETRY_LOG_PATH", None)
+        self._iso_tmp_dir = tempfile.TemporaryDirectory()
+        data_fetch.set_toi_cache_path(os.path.join(self._iso_tmp_dir.name, "toi_cache.csv"))
+        data_fetch.set_telemetry_log_path(os.path.join(self._iso_tmp_dir.name, "pipeline.log"))
+
+    def tearDown(self):
+        data_fetch.set_toi_cache_path(self._orig_toi_cache_path)
+        data_fetch.set_telemetry_log_path(self._orig_telemetry_log_path)
+        self._iso_tmp_dir.cleanup()
 
     def test_config_thresholds(self):
         """Verify physics constants and safety thresholds."""
@@ -4240,6 +4253,176 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(ogle_probe_calls[0][0], "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html")
             self.assertEqual(ogle_probe_calls[0][1].get("connect_timeout"), 5)
             self.assertEqual(ogle_probe_calls[0][1].get("max_time"), 8)
+
+    def test_offset_storage_sync_and_test_log_toi_cache_isolation(self):
+        """Verify applySavedOffsetForSelection persists offset and tests stay isolated from data files."""
+        import re
+        import tempfile
+        from unittest.mock import patch
+
+        # 1. Verify web/index.html calls saveScanFormToStorage() inside applySavedOffsetForSelection()
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as f_idx:
+            html_src = f_idx.read()
+        fn_start = html_src.find("function applySavedOffsetForSelection()")
+        fn_end = html_src.find("function renderSyncStatusBanner", fn_start)
+        self.assertGreaterEqual(fn_start, 0)
+        self.assertGreater(fn_end, fn_start)
+        fn_body = html_src[fn_start:fn_end]
+        self.assertIn("saveScanFormToStorage()", fn_body)
+
+        # Verify web/app.js exposes window.saveScanFormToStorage before loadCatalogOptions or runPollCycle
+        app_js_path = os.path.join(config.WEB_DIR, "app.js")
+        with open(app_js_path, "r", encoding="utf-8") as f_app:
+            app_src = f_app.read()
+        expose_pos = app_src.find("window.saveScanFormToStorage")
+        load_pos = app_src.find("loadCatalogOptions(")
+        poll_pos = app_src.find("runPollCycle(")
+        self.assertGreaterEqual(expose_pos, 0)
+        self.assertGreater(load_pos, expose_pos)
+        self.assertGreater(poll_pos, expose_pos)
+
+        # Verify runtime JS execution persists updated offset into localStorage
+        import json
+        import shutil
+        import subprocess
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_start = html_src.find("<script>") + len("<script>")
+            script_end = html_src.find("</script>", script_start)
+            inline_js = html_src[script_start:script_end]
+            node_driver = (
+                "const vm = require('vm');\n"
+                "const store = {};\n"
+                "const elems = {\n"
+                "  'scan-mode': { value: 'sibling', options: [{ value: 'sibling' }], addEventListener: () => {} },\n"
+                "  'datasetSelect': { value: 'exofop_all_tois', options: [{ value: 'exofop_all_tois' }], addEventListener: () => {}, appendChild: () => {}, innerHTML: '' },\n"
+                "  'scan-offset': { value: '0', addEventListener: () => {} },\n"
+                "  'scan-targets': { value: '20', addEventListener: () => {} },\n"
+                "  'scan-order': { value: 'reverse', addEventListener: () => {} },\n"
+                "  'scan-offline': { checked: false, addEventListener: () => {} },\n"
+                "  'scan-skip-scanned': { checked: true, addEventListener: () => {} },\n"
+                "  'sync-status': { textContent: '' },\n"
+                "  'attached-url': { value: '' }\n"
+                "};\n"
+                "const ctx = {\n"
+                "  window: null,\n"
+                "  addEventListener: () => {},\n"
+                "  document: { getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible', createElement: () => ({}), querySelector: () => null, querySelectorAll: () => [] },\n"
+                "  localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+                "  navigator: {},\n"
+                "  fetch: () => new Promise(() => {}),\n"
+                "  setInterval: () => 1,\n"
+                "  clearInterval: () => {},\n"
+                "  console,\n"
+                "  Promise,\n"
+                "  Number,\n"
+                "  String,\n"
+                "  Boolean,\n"
+                "  Math,\n"
+                "  Date,\n"
+                "  parseInt,\n"
+                "  parseFloat,\n"
+                "  isNaN\n"
+                "};\n"
+                "ctx.window = ctx;\n"
+                "vm.createContext(ctx);\n"
+                "vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "ctx.scanProgressMap['sibling|exofop_all_tois|reverse'] = { next_offset: 40 };\n"
+                "ctx.applySavedOffsetForSelection();\n"
+                "if (String(elems['scan-offset'].value) !== '40') throw new Error('offset not updated');\n"
+                "if (store['xworlds_form_scan-offset'] !== '40') throw new Error('offset not saved: ' + store['xworlds_form_scan-offset']);\n"
+            )
+            node_res = subprocess.run([node_bin, "-e", node_driver], capture_output=True, text=True)
+            self.assertEqual(node_res.returncode, 0, node_res.stderr)
+
+        # 2. Verify set_toi_cache_path toggles path and _TELEMETRY_LOG_PATH=None skips config.LOG_FILE
+        self.assertTrue(hasattr(data_fetch, "set_toi_cache_path"))
+        orig_cfg_log = config.LOG_FILE
+        orig_cache = data_fetch.TOI_CACHE_FILE
+        orig_log = getattr(data_fetch, "_TELEMETRY_LOG_PATH", None)
+        with tempfile.TemporaryDirectory() as tmp_d:
+            dummy_cfg_log = os.path.join(tmp_d, "cfg_pipeline.log")
+            custom_cache = os.path.join(tmp_d, "custom_toi_cache.csv")
+            try:
+                config.LOG_FILE = dummy_cfg_log
+                data_fetch.set_telemetry_log_path(None)
+                self.assertIsNone(getattr(data_fetch, "_TELEMETRY_LOG_PATH", "MISSING"))
+                data_fetch._log_telemetry("ISOLATION_CHECK_NO_FALLBACK")
+                self.assertFalse(os.path.exists(dummy_cfg_log))
+
+                data_fetch.set_toi_cache_path(custom_cache)
+                self.assertEqual(data_fetch._resolve_toi_cache_path(), custom_cache)
+                data_fetch.set_toi_cache_path(None)
+                self.assertEqual(
+                    os.path.abspath(data_fetch._resolve_toi_cache_path()),
+                    os.path.abspath(os.path.join(config.DATA_DIR, "toi_cache.csv"))
+                )
+            finally:
+                config.LOG_FILE = orig_cfg_log
+                data_fetch.TOI_CACHE_FILE = orig_cache
+                data_fetch.set_telemetry_log_path(orig_log)
+
+        # 3. Verify running TOI catalog and TIC_111222 evaluation does not write to data/ files
+        real_log_path = os.path.join(BASE_DIR, "data", "pipeline.log")
+        real_toi_path = os.path.join(BASE_DIR, "data", "toi_cache.csv")
+        before_log = ""
+        if os.path.exists(real_log_path):
+            with open(real_log_path, "r", encoding="utf-8", errors="replace") as fl_b:
+                before_log = fl_b.read()
+        before_toi = ""
+        if os.path.exists(real_toi_path):
+            with open(real_toi_path, "r", encoding="utf-8", errors="replace") as ft_b:
+                before_toi = ft_b.read()
+
+        class FakeProcIso:
+            def __init__(self, rc, out_val, err_val=b""):
+                self.returncode = rc
+                self.stdout = out_val
+                self.stderr = err_val
+
+        csv_rows = ["tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,tfopwg_disp,ra,dec,st_teff,st_rad"]
+        for idx in range(22):
+            csv_rows.append(
+                f"{111222 + idx},\"{810 + idx}.01\",3.5,2459500.5,2.5,1200.0,\"PC\",120.0,-45.0,5500.0,0.9"
+            )
+        fake_csv_bytes = ("\n".join(csv_rows) + "\n").encode("utf-8")
+
+        with patch.object(
+            data_fetch.subprocess,
+            "run",
+            return_value=FakeProcIso(0, fake_csv_bytes, b"HTTP/2 200\r\n")
+        ):
+            data_fetch.fetch_toi_catalog(limit=5, offline=False)
+
+        with patch.object(
+            data_fetch.subprocess,
+            "run",
+            return_value=FakeProcIso(28, b"", b"curl: (28) timeout")
+        ):
+            t_iso, f_raw_iso = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+            f_iso = f_raw_iso * 25000.0
+            e_iso = np.full_like(f_iso, 55.0)
+            with tempfile.TemporaryDirectory() as tmp_eval:
+                out_iso = exo_worker.build_output_paths(tmp_eval)
+                meta_iso = {"ra": 120.0, "dec": -45.0, "teff": 5500.0, "rstar": 0.9, "sector": 55, "ticid": 111222}
+                exo_worker.evaluate_transit_signal(
+                    "TIC_111222", meta_iso, t_iso, f_iso, e_iso, out_iso, primary_mask_list=None, scan_mode="sector"
+                )
+
+        after_log = ""
+        if os.path.exists(real_log_path):
+            with open(real_log_path, "r", encoding="utf-8", errors="replace") as fl_a:
+                after_log = fl_a.read()
+        after_toi = ""
+        if os.path.exists(real_toi_path):
+            with open(real_toi_path, "r", encoding="utf-8", errors="replace") as ft_a:
+                after_toi = ft_a.read()
+
+        self.assertEqual(after_log, before_log)
+        self.assertEqual(after_toi, before_toi)
+        self.assertNotIn("TIC_111222", after_log)
+        self.assertNotIn("111222", after_toi)
 
 
 if __name__ == "__main__":

@@ -59,10 +59,18 @@ DOH_RESOLVER_LABELS = {
 }
 
 _ACTIVE_DOH_URL = ""
-_TELEMETRY_LOG_PATH = ""
+_TELEMETRY_LOG_PATH = None
 _STATE_JSON_PATH = config.STATE_JSON
 _PERSIST_DOH_ENABLED = False
 _LOGGED_ROUTE_LABEL = ""
+
+
+def set_toi_cache_path(path=None):
+    global TOI_CACHE_FILE
+    if path is not None and len(str(path).strip()) > 0:
+        TOI_CACHE_FILE = str(path).strip()
+    else:
+        TOI_CACHE_FILE = _DEFAULT_TOI_CACHE_FILE
 
 
 def reset_network_route_log():
@@ -159,10 +167,10 @@ def _persist_working_doh_url(doh_url, state_path=None):
 
 def set_telemetry_log_path(log_path):
     global _TELEMETRY_LOG_PATH
-    if log_path and len(str(log_path).strip()) > 0:
+    if log_path is not None and len(str(log_path).strip()) > 0:
         _TELEMETRY_LOG_PATH = str(log_path).strip()
     else:
-        _TELEMETRY_LOG_PATH = ""
+        _TELEMETRY_LOG_PATH = None
 
 
 def _get_resolver_label(resolver_url):
@@ -189,21 +197,20 @@ def _log_telemetry(message):
     formatted_line = "[" + hms_str + "] " + str(message)
     print(formatted_line, flush=True)
 
-    # Step 2: Append message to active worker telemetry log file
+    # Step 2: Append message only when telemetry log path is explicitly enabled
     target_log = _TELEMETRY_LOG_PATH
-    if len(target_log) == 0:
-        target_log = str(getattr(config, "LOG_FILE", "")).strip()
-
-    if len(target_log) > 0:
-        try:
-            log_dir = os.path.dirname(target_log)
-            if len(log_dir) > 0:
-                os.makedirs(log_dir, exist_ok=True)
-            f_log = open(target_log, "a", encoding="utf-8")
-            f_log.write(formatted_line + "\n")
-            f_log.close()
-        except Exception as log_err:
-            print("Telemetry log write failed:", log_err, flush=True)
+    if target_log is not None:
+        clean_target = str(target_log).strip()
+        if len(clean_target) > 0:
+            try:
+                log_dir = os.path.dirname(clean_target)
+                if len(log_dir) > 0:
+                    os.makedirs(log_dir, exist_ok=True)
+                f_log = open(clean_target, "a", encoding="utf-8")
+                f_log.write(formatted_line + "\n")
+                f_log.close()
+            except Exception as log_err:
+                print("Telemetry log write failed:", log_err, flush=True)
 
 
 def _log_dns_switch(resolver_url):

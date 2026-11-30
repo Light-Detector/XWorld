@@ -2542,6 +2542,7 @@ def run_worker_pipeline():
     output_paths = build_output_paths(args.output_dir)
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
+    data_fetch.set_toi_cache_path(os.path.join(output_paths["data_dir"], "toi_cache.csv"))
     data_fetch.set_state_json_path(output_paths["state_json"])
     data_fetch.load_persisted_doh_url(output_paths["state_json"])
 

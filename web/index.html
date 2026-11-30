@@ -478,6 +478,9 @@
       var dsId = resolveCurrentDatasetId();
       var savedOff = getSavedOffsetForSelection(modeEl.value, dsId, ordEl.value);
       offEl.value = savedOff;
+      if (typeof window.saveScanFormToStorage === "function") {
+        window.saveScanFormToStorage();
+      }
     }
 
     function renderSyncStatusBanner(data) {
