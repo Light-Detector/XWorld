@@ -21,19 +21,39 @@ SPOC_INDEX_URL = "https://archive.stsci.edu/tess/bulk_downloads/bulk_downloads_f
 QLP_INDEX_URL = "https://archive.stsci.edu/hlsp/qlp"
 TGLC_INDEX_URL = "https://archive.stsci.edu/hlsp/tglc"
 OGLE_EWS_URL = "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
-EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=id&output=csv"
+EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv"
+NASA_TAP_TOI_CSV_URL = (
+    "https://exoplanetarchive.ipac.caltech.edu/TAP/sync?"
+    "query=select+tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,"
+    "tfopwg_disp,ra,dec,st_teff,st_rad+from+toi+where+pl_orbper+is+not+null+"
+    "order+by+toi+desc&format=csv"
+)
 ROMAN_BENCH_URL = "local://MulensModel/VBBL_Roman"
 
 DOH_FALLBACK_URLS = [
     "",
-    "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
-    "https://[2606:4700:4700::1111]/dns-query",
-    "https://[2001:4860:4860::8888]/dns-query",
+    "https://1.1.1.1/dns-query",
 ]
 
 _PREFERRED_DOH_URL = ""
 _LAST_WORKING_DOH_URL = ""
+
+
+def _is_valid_ipv4_doh_url(doh_url):
+    if doh_url is None:
+        return True
+    clean = str(doh_url).strip()
+    if len(clean) == 0:
+        return True
+    if not clean.startswith("https://"):
+        return False
+    if "[" in clean or "]" in clean:
+        return False
+    host_part = clean[len("https://"):].split("/", 1)[0]
+    if ":" in host_part:
+        return False
+    return True
 
 
 def set_preferred_doh_url(doh_url):
@@ -42,8 +62,10 @@ def set_preferred_doh_url(doh_url):
         _PREFERRED_DOH_URL = ""
         return
     clean = str(doh_url).strip()
-    if len(clean) == 0 or clean.startswith("https://"):
+    if _is_valid_ipv4_doh_url(clean):
         _PREFERRED_DOH_URL = clean
+    else:
+        _PREFERRED_DOH_URL = ""
 
 
 def get_last_working_doh_url():
@@ -85,20 +107,20 @@ def fetch_text_with_doh(url, timeout_sec=8):
     proc_timeout = float(safe_timeout) + 3.0
 
     resolvers = []
-    if len(_LAST_WORKING_DOH_URL) > 0:
+    if len(_LAST_WORKING_DOH_URL) > 0 and _is_valid_ipv4_doh_url(_LAST_WORKING_DOH_URL):
         resolvers.append(_LAST_WORKING_DOH_URL)
-    elif len(_PREFERRED_DOH_URL) > 0:
+    elif len(_PREFERRED_DOH_URL) > 0 and _is_valid_ipv4_doh_url(_PREFERRED_DOH_URL):
         resolvers.append(_PREFERRED_DOH_URL)
     for cand_doh in DOH_FALLBACK_URLS:
         if cand_doh not in resolvers:
             resolvers.append(cand_doh)
 
-    # Step 2: Execute curl -fsSL with automatic DoH fallback on exit codes 6, 7, 28, 56
+    # Step 2: Execute curl -4 -fsSL with automatic IPv4 DoH fallback
     t_start = time.time()
     for doh_url in resolvers:
         if len(resolvers) > 1 and (time.time() - t_start) >= 13.0:
             break
-        cmd = ["curl", "-fsSL"]
+        cmd = ["curl", "-4", "-fsSL"]
         if len(doh_url) > 0:
             cmd.append("--doh-url")
             cmd.append(doh_url)
@@ -128,7 +150,7 @@ def fetch_text_with_doh(url, timeout_sec=8):
                 _LAST_WORKING_DOH_URL = doh_url
                 return out_text
 
-        if rc not in (6, 7, 28, 56):
+        if rc not in (6, 7, 28, 35, 56):
             return ""
 
     return ""
@@ -824,7 +846,9 @@ def refresh_exofop_toi_cache(toi_cache_path=None, timeout_sec=8, prefetched_text
     if prefetched_text is not None:
         csv_text = str(prefetched_text)
     else:
-        csv_text = fetch_text_with_doh(EXOFOP_TOI_CSV_URL, timeout_sec=timeout_sec)
+        csv_text = fetch_text_with_doh(NASA_TAP_TOI_CSV_URL, timeout_sec=timeout_sec)
+        if len(csv_text.strip()) == 0:
+            csv_text = fetch_text_with_doh(EXOFOP_TOI_CSV_URL, timeout_sec=timeout_sec)
     if len(csv_text.strip()) > 0:
         max_toi, total_cnt = extract_toi_stats_from_csv(csv_text)
         if total_cnt > 0:
@@ -1085,8 +1109,11 @@ def sync_catalog_and_progress(
 
     if force_refresh:
         pre_toi = None
-        if isinstance(prefetched_texts, dict) and EXOFOP_TOI_CSV_URL in prefetched_texts:
-            pre_toi = prefetched_texts.get(EXOFOP_TOI_CSV_URL, "")
+        if isinstance(prefetched_texts, dict):
+            if NASA_TAP_TOI_CSV_URL in prefetched_texts and len(str(prefetched_texts.get(NASA_TAP_TOI_CSV_URL, "")).strip()) > 0:
+                pre_toi = prefetched_texts.get(NASA_TAP_TOI_CSV_URL, "")
+            elif EXOFOP_TOI_CSV_URL in prefetched_texts:
+                pre_toi = prefetched_texts.get(EXOFOP_TOI_CSV_URL, "")
         toi_stats = refresh_exofop_toi_cache(
             toi_cache_path=toi_file,
             timeout_sec=8,

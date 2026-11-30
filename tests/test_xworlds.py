@@ -1815,14 +1815,12 @@ class TestXWorldsPipeline(unittest.TestCase):
             if "--doh-url" in cmd:
                 doh_idx = cmd.index("--doh-url")
                 doh_val = cmd[doh_idx + 1]
-                if doh_val == "https://1.1.1.1/dns-query":
-                    if len(recorded_cmds) <= 3:
-                        return FakeProc(0, "ok-1111")
-                    return FakeProc(7, "")
                 if doh_val == "https://8.8.8.8/dns-query":
-                    return FakeProc(28, "")
-                if doh_val == "https://[2606:4700:4700::1111]/dns-query":
-                    return FakeProc(0, "ok-v6")
+                    if len(recorded_cmds) <= 3:
+                        return FakeProc(0, "ok-8888")
+                    return FakeProc(7, "")
+                if doh_val == "https://1.1.1.1/dns-query":
+                    return FakeProc(0, "ok-1111")
                 return FakeProc(6, "")
             return FakeProc(6, "")
 
@@ -1840,8 +1838,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.assertEqual(len(recorded_cmds), 2)
                     self.assertNotIn("--doh-url", recorded_cmds[0])
                     self.assertIn("--doh-url", recorded_cmds[1])
-                    self.assertIn("https://1.1.1.1/dns-query", recorded_cmds[1])
-                    self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://1.1.1.1/dns-query")
+                    self.assertIn("https://8.8.8.8/dns-query", recorded_cmds[1])
+                    self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://8.8.8.8/dns-query")
 
                     proc2 = data_fetch.run_curl_with_dns_fallback(
                         ["curl", "-s", "-L", "https://archive.stsci.edu/manifest.sh"],
@@ -1850,9 +1848,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.assertEqual(proc2.returncode, 0)
                     self.assertEqual(len(recorded_cmds), 3)
                     self.assertIn("--doh-url", recorded_cmds[2])
-                    self.assertIn("https://1.1.1.1/dns-query", recorded_cmds[2])
+                    self.assertIn("https://8.8.8.8/dns-query", recorded_cmds[2])
 
-                    # Simulate roaming onto IPv6-only network where 1.1.1.1 fails (rc=7)
+                    # Simulate Google IPv4 DoH unreachable (rc=7) and failover to Cloudflare IPv4 DoH
                     proc3 = data_fetch.run_curl_with_dns_fallback(
                         ["curl", "-s", "-L", "https://mast.stsci.edu/api/v0/invoke"],
                         12
@@ -1860,14 +1858,14 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.assertEqual(proc3.returncode, 0)
                     self.assertEqual(
                         data_fetch._ACTIVE_DOH_URL,
-                        "https://[2606:4700:4700::1111]/dns-query"
+                        "https://1.1.1.1/dns-query"
                     )
 
                 with open(tmp_log, "r", encoding="utf-8") as fl:
                     log_txt = fl.read()
                 self.assertEqual(log_txt.count("Network DNS switched to:"), 2)
+                self.assertIn("https://8.8.8.8/dns-query", log_txt)
                 self.assertIn("https://1.1.1.1/dns-query", log_txt)
-                self.assertIn("https://[2606:4700:4700::1111]/dns-query", log_txt)
             finally:
                 data_fetch._ACTIVE_DOH_URL = orig_active
                 data_fetch.set_telemetry_log_path(orig_log_path)
@@ -2191,7 +2189,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                     log_txt = fl.read()
                 self.assertIn("TOI catalog loaded: 20 targets (source=cache)", log_txt)
 
-                # Step 2: Cache miss downloads live ExoFOP CSV with 20s timeout and writes cache atomically
+                # Step 2: Cache miss downloads live TOI CSV with 15s timeout and writes cache atomically
                 os.unlink(cache_p)
                 with patch.object(
                     data_fetch,
@@ -2202,12 +2200,12 @@ class TestXWorldsPipeline(unittest.TestCase):
                 self.assertEqual(len(live_list), 20)
                 self.assertTrue(os.path.exists(cache_p))
                 self.assertEqual(m_curl.call_count, 1)
-                self.assertEqual(m_curl.call_args[0][1], 20)
+                self.assertEqual(m_curl.call_args[0][1], 15)
                 with open(log_p, "r", encoding="utf-8") as fl:
                     log_txt2 = fl.read()
                 self.assertIn("TOI catalog loaded: 20 targets (source=live)", log_txt2)
 
-                # Step 3: Expired cache (>24h) + failed live curl logs exact rc and falls back
+                # Step 3: Expired cache (>24h, >=20 rows) + failed live curl logs rc=28 and loads cache
                 old_ts = time.time() - (25 * 3600)
                 os.utime(cache_p, (old_ts, old_ts))
                 with patch.object(
@@ -2216,12 +2214,23 @@ class TestXWorldsPipeline(unittest.TestCase):
                     return_value=FakeProc(28, b"", b"curl: (28) Operation timed out")
                 ):
                     fb_list = data_fetch.fetch_toi_target_catalog(limit=20, offline=False)
-                self.assertEqual(len(fb_list), 3)
-                self.assertEqual(fb_list[0]["source"], "offline_fallback")
+                self.assertEqual(len(fb_list), 20)
                 with open(log_p, "r", encoding="utf-8") as fl:
                     log_txt3 = fl.read()
                 self.assertIn("28", log_txt3)
-                self.assertIn("TOI catalog loaded: 3 targets (source=fallback)", log_txt3)
+                self.assertIn("TOI catalog loaded from local cache", log_txt3)
+
+                # Missing cache + failed live curl while offline=False stops cleanly without 3-TIC fallback
+                os.unlink(cache_p)
+                with patch.object(
+                    data_fetch,
+                    "run_curl_with_dns_fallback",
+                    return_value=FakeProc(28, b"", b"curl: (28) Operation timed out")
+                ):
+                    empty_live = data_fetch.fetch_toi_target_catalog(limit=20, offline=False)
+                self.assertEqual(empty_live, [])
+                with open(log_p, "r", encoding="utf-8") as fl_emp:
+                    self.assertIn("Error: Live TOI catalogs unreachable; scan stopped without fallback.", fl_emp.read())
             finally:
                 if orig_cache:
                     data_fetch.TOI_CACHE_FILE = orig_cache
@@ -2269,7 +2278,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                     fits_url = data_fetch.resolve_tic_fits_url("TIC_260647166", preferred_sector=37)
                 self.assertIn("s37-s_lc.fits", fits_url)
                 self.assertNotIn("fast-lc.fits", fits_url)
-                self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://1.1.1.1/dns-query")
+                self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://8.8.8.8/dns-query")
 
                 # Step 2: Verify exact curl exit code and HTTP status logged on failure
                 data_fetch._ACTIVE_DOH_URL = ""
@@ -3659,7 +3668,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertIn("TIC_900003", dd_csv)
             with open(out_dd["log_file"], "r", encoding="utf-8") as fl_dd:
                 dd_log = fl_dd.read()
-            self.assertIn("Skipped blended TESS pixel duplicate: TIC_900002", dd_csv + dd_log)
+            self.assertIn("Skipped blended TESS pixel duplicate (current run): TIC_900002", dd_csv + dd_log)
 
         # 4. rejected_variable with sde=9.91 maps strictly to "negative" and teff_k=-1 sanitizes in FITS reader
         rec_rv = {
@@ -3792,6 +3801,445 @@ class TestXWorldsPipeline(unittest.TestCase):
                 data_fetch._PERSIST_DOH_ENABLED = orig_df_persist
                 data_fetch._ACTIVE_DOH_URL = orig_active_doh
                 catalog_index._LAST_WORKING_DOH_URL = orig_cat_last
+
+
+    def test_worker_detach_watchdog_ui_persistence_and_strict_skip_scanned(self):
+        """Verify detached worker Popen, dead-PID watchdog, UI persistence/wake lock, and strict skip_scanned."""
+        import http.server
+        import io
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        # 1. Verify daemon watchdog resets dead PID running state and reports worker_alive in /api/status
+        with tempfile.TemporaryDirectory() as tmp_w:
+            orig_state = exo_daemon.STATE_JSON
+            orig_csv = exo_daemon.CANDIDATES_CSV
+            orig_ecsv = exo_daemon.ECSV_FILE
+            orig_cache = exo_daemon.CATALOG_CACHE_FILE
+            orig_prog = exo_daemon.SCAN_PROGRESS_JSON
+            orig_telem = exo_daemon.WORKER_TELEMETRY_LOG
+            orig_log = exo_daemon.LOG_FILE
+            try:
+                exo_daemon.STATE_JSON = os.path.join(tmp_w, "state.json")
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_w, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_w, "candidates_scientific.ecsv")
+                exo_daemon.CATALOG_CACHE_FILE = os.path.join(tmp_w, "catalog_index.json")
+                exo_daemon.SCAN_PROGRESS_JSON = os.path.join(tmp_w, "scan_progress.json")
+                exo_daemon.WORKER_TELEMETRY_LOG = os.path.join(tmp_w, "worker_telemetry.log")
+                exo_daemon.LOG_FILE = os.path.join(tmp_w, "exo_worker.log")
+
+                with open(exo_daemon.STATE_JSON, "w", encoding="utf-8") as fs:
+                    json.dump(
+                        {
+                            "status": "running",
+                            "pid": 999999,
+                            "current_target": "TIC_STALE_GHOST",
+                            "mode": "faint"
+                        },
+                        fs
+                    )
+
+                rec_st = exo_daemon._reconcile_worker_state()
+                self.assertEqual(rec_st["status"], "idle")
+                self.assertIsNone(rec_st["pid"])
+                self.assertEqual(rec_st["current_target"], "none")
+                self.assertFalse(rec_st["worker_alive"])
+
+                with open(exo_daemon.STATE_JSON, "r", encoding="utf-8") as fs_chk:
+                    saved_after = json.load(fs_chk)
+                self.assertEqual(saved_after["status"], "idle")
+                self.assertIsNone(saved_after["pid"])
+
+                with open(exo_daemon.WORKER_TELEMETRY_LOG, "r", encoding="utf-8") as ft:
+                    telem_txt = ft.read()
+                self.assertIn("Warning: Worker process exited unexpectedly; state reset to idle.", telem_txt)
+
+                # Test /api/status worker_alive=True for live PID and POST /api/scan start_new_session=True
+                with open(exo_daemon.STATE_JSON, "w", encoding="utf-8") as fs_live:
+                    json.dump({"status": "running", "pid": os.getpid(), "current_target": "TIC_LIVE", "mode": "faint"}, fs_live)
+
+                with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                    catalog_index.discover_live_catalog_options(exo_daemon.CATALOG_CACHE_FILE, force_refresh=True, ttl_hours=6)
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+                try:
+                    live_resp = json.loads(urllib.request.urlopen(base + "/api/status", timeout=5).read().decode("utf-8"))
+                    self.assertTrue(live_resp["worker_alive"])
+                    self.assertEqual(live_resp["status"], "running")
+
+                    # Switch to dead PID and check /api/status watchdog auto-recovery + POST /api/scan start_new_session=True
+                    with open(exo_daemon.STATE_JSON, "w", encoding="utf-8") as fs_dead2:
+                        json.dump({"status": "running", "pid": 999999, "current_target": "TIC_DEAD2", "mode": "faint"}, fs_dead2)
+                    dead_resp = json.loads(urllib.request.urlopen(base + "/api/status", timeout=5).read().decode("utf-8"))
+                    self.assertFalse(dead_resp["worker_alive"])
+                    self.assertEqual(dead_resp["status"], "idle")
+
+                    app_js_resp = urllib.request.urlopen(base + "/app.js", timeout=5)
+                    self.assertEqual(app_js_resp.status, 200)
+                    self.assertIn("application/javascript", str(app_js_resp.headers.get("Content-Type", "")))
+
+                    req_scan = urllib.request.Request(
+                        base + "/api/scan",
+                        data=json.dumps({
+                            "mode": "ogle", "sector": 2026, "offset": 0, "targets": 1,
+                            "order": "reverse", "skip_scanned": False, "offline": True
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                        scan_resp = urllib.request.urlopen(req_scan, timeout=5)
+                        self.assertEqual(scan_resp.status, 200)
+                        self.assertTrue(m_popen.call_args[1].get("start_new_session"))
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.CANDIDATES_CSV = orig_csv
+                exo_daemon.ECSV_FILE = orig_ecsv
+                exo_daemon.CATALOG_CACHE_FILE = orig_cache
+                exo_daemon.SCAN_PROGRESS_JSON = orig_prog
+                exo_daemon.WORKER_TELEMETRY_LOG = orig_telem
+                exo_daemon.LOG_FILE = orig_log
+
+        # 2. Verify web/app.js and web/index.html provide visibilitychange, localStorage persistence, and wakeLock
+        app_js_path = os.path.join(config.WEB_DIR, "app.js")
+        self.assertTrue(os.path.exists(app_js_path))
+        with open(app_js_path, "r", encoding="utf-8") as f_app:
+            app_js_src = f_app.read()
+        self.assertIn("visibilitychange", app_js_src)
+        self.assertIn("localStorage", app_js_src)
+        self.assertIn("scan-skip-scanned", app_js_src)
+        self.assertIn("scan-offset", app_js_src)
+        self.assertIn("wakeLock", app_js_src)
+        self.assertIn("fetchStatus", app_js_src)
+        self.assertIn("fetchLog", app_js_src)
+        self.assertIn("fetchCandidates", app_js_src)
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as f_idx:
+            idx_src = f_idx.read()
+        self.assertIn('<script src="/app.js"></script>', idx_src)
+
+        # 3. Verify skip_scanned=False re-scans TIC_2055742320 from CSV/ECSV and skips only same-run 1.5" neighbor TIC_2055742319
+        with tempfile.TemporaryDirectory() as tmp_s:
+            out_s = exo_worker.build_output_paths(tmp_s)
+            ra_base = 120.0
+            dec_base = -30.0
+            d_dec_1p5 = 1.5 / 3600.0
+            t_s, f_s = exo_worker.generate_simulated_star(3.10, 1.20, 0.015, 0.11, 0.0005)
+            e_s = np.full_like(f_s, 0.0005)
+
+            # Seed existing candidate TIC_2055742320 in candidates.csv and ECSV before skip_scanned=False run
+            pre_meta = {"ra": ra_base, "dec": dec_base, "teff": 5200.0, "rstar": 0.9, "sector": 55, "ticid": 2055742320, "hlsp_source": "QLP"}
+            exo_worker.evaluate_transit_signal(
+                "TIC_2055742320", pre_meta, np.copy(t_s), np.copy(f_s), np.copy(e_s),
+                out_s, primary_mask_list=None, scan_mode="faint", offline=True, hlsp_source="QLP"
+            )
+
+            # Reset log cleanly so we inspect only the skip_scanned=False batch logs
+            with open(out_s["log_file"], "w", encoding="utf-8") as f_rst:
+                f_rst.write("")
+
+            # Test manifest slice returns TIC_2055742320 first and blended neighbor TIC_2055742319 second plus a failed URL
+            fake_sh = (
+                "curl -s -L -o hlsp_qlp_tess_ffi_s0055-0000002055742320_tess_v01_llc.fits https://mast.stsci.edu/hlsp_qlp_2055742320.fits\n"
+                "curl -s -L -o hlsp_qlp_tess_ffi_s0055-0000002055742319_tess_v01_llc.fits https://mast.stsci.edu/hlsp_qlp_2055742319.fits\n"
+                "curl -s -L -o hlsp_qlp_tess_ffi_s0055-0000002055749999_tess_v01_llc.fits https://mast.stsci.edu/hlsp_qlp_2055749999.fits\n"
+            )
+
+            class FakeStream(io.BytesIO):
+                def __init__(self, idx):
+                    super().__init__(b"SIMPLE")
+                    self.idx = idx
+
+            def fake_ram_fetch(u):
+                if "2055742320" in u:
+                    return FakeStream(1), ""
+                if "2055742319" in u:
+                    return FakeStream(2), ""
+                return None, "rc=28, http=0"
+
+            def fake_parse(st_obj):
+                if st_obj.idx == 1:
+                    m_obj = {"ra": ra_base, "dec": dec_base, "teff": 5200.0, "rstar": 0.9, "sector": 55, "ticid": 2055742320, "hlsp_source": "QLP"}
+                else:
+                    m_obj = {"ra": ra_base, "dec": dec_base + d_dec_1p5, "teff": 5200.0, "rstar": 0.9, "sector": 55, "ticid": 2055742319, "hlsp_source": "QLP"}
+                return np.copy(t_s), np.copy(f_s), np.copy(e_s), m_obj
+
+            class FakeProcHtml:
+                def __init__(self, out_val):
+                    self.returncode = 0
+                    self.stdout = out_val
+                    self.stderr = "HTTP/2 200\r\n"
+
+            with patch.object(data_fetch, "run_curl_with_dns_fallback", return_value=FakeProcHtml(fake_sh)), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=fake_ram_fetch), \
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", side_effect=fake_parse):
+                exo_worker.scan_faint_hlsp_targets(
+                    55,
+                    0,
+                    3,
+                    "",
+                    False,
+                    out_s,
+                    dataset_url="https://archive.stsci.edu/hlsp/qlp/s0055.sh",
+                    order="forward",
+                    skip_targets={"TIC_2055742320"},
+                    skip_scanned=False
+                )
+
+            with open(out_s["log_file"], "r", encoding="utf-8") as fl_s:
+                batch_log = fl_s.read()
+            self.assertIn("Queued 3 fresh targets (skip_scanned=False, offset=0).", batch_log)
+            self.assertNotIn("already-scanned targets", batch_log)
+            self.assertIn("Streaming QLP URL: https://mast.stsci.edu/hlsp_qlp_2055742320.fits", batch_log)
+            self.assertIn("Skipped blended TESS pixel duplicate (current run): TIC_2055742319", batch_log)
+            self.assertIn("Fetch failed (rc=28, http=0) for TIC_2055749999", batch_log)
+
+    def test_ipv4_resilient_fetch_nasa_tap_toi_and_worker_timeout_stop(self):
+        """Verify IPv4-only transport, NASA TAP primary TOI loading, local cache rule, and 3-timeout stop."""
+        import json
+        import tempfile
+        import time
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        # 1. Verify no IPv6 DoH URLs or -6 remain in transport, catalog, daemon, or state.json
+        for f_rel in (
+            os.path.join("xworlds", "data_fetch.py"),
+            os.path.join("xworlds", "catalog_index.py"),
+            os.path.join("server", "exo_daemon.py"),
+        ):
+            with open(os.path.join(BASE_DIR, f_rel), "r", encoding="utf-8") as f_src:
+                src_txt = f_src.read()
+            self.assertNotIn("2001:4860", src_txt, f_rel)
+            self.assertNotIn("2606:4700", src_txt, f_rel)
+            self.assertNotIn('"-6"', src_txt, f_rel)
+            self.assertNotIn("'-6'", src_txt, f_rel)
+
+        with open(os.path.join(BASE_DIR, "data", "state.json"), "r", encoding="utf-8") as fst:
+            live_state_txt = fst.read()
+        self.assertNotIn("2001:4860", live_state_txt)
+        self.assertNotIn("2606:4700", live_state_txt)
+
+        # 2. Verify fetch_url_resilient passes -4 -L, fails over on rc=28, saves doh_url, and logs route once
+        class FakeProc:
+            def __init__(self, rc, out_val, err_val=b""):
+                self.returncode = rc
+                self.stdout = out_val
+                self.stderr = err_val
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_log = getattr(data_fetch, "_TELEMETRY_LOG_PATH", "")
+        orig_state = getattr(data_fetch, "_STATE_JSON_PATH", "")
+        orig_persist = getattr(data_fetch, "_PERSIST_DOH_ENABLED", False)
+        orig_toi_cache = getattr(data_fetch, "TOI_CACHE_FILE", "")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            st_p = os.path.join(tmp_d, "state.json")
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            cache_p = os.path.join(tmp_d, "toi_cache.csv")
+            with open(st_p, "w", encoding="utf-8") as fs:
+                json.dump({"status": "idle", "doh_url": "https://[2001:4860:4860::8888]/dns-query"}, fs)
+
+            try:
+                data_fetch.set_state_json_path(st_p)
+                data_fetch.set_telemetry_log_path(log_p)
+                data_fetch.TOI_CACHE_FILE = cache_p
+                data_fetch._ACTIVE_DOH_URL = ""
+                if hasattr(data_fetch, "reset_network_route_log"):
+                    data_fetch.reset_network_route_log()
+
+                # Reject stale IPv6 doh_url from state.json
+                self.assertEqual(data_fetch.get_persisted_doh_url(st_p), "")
+
+                seen_cmds = []
+
+                def fake_ipv4_failover(cmd, **kwargs):
+                    seen_cmds.append(list(cmd))
+                    if "--doh-url" in cmd:
+                        doh_val = cmd[cmd.index("--doh-url") + 1]
+                        if doh_val == "https://8.8.8.8/dns-query":
+                            return FakeProc(28, b"", b"curl: (28) timeout")
+                        if doh_val == "https://1.1.1.1/dns-query":
+                            return FakeProc(0, b"ok-cf", b"HTTP/2 200\r\n")
+                    return FakeProc(28, b"", b"curl: (28) timeout")
+
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_ipv4_failover):
+                    r1 = data_fetch.fetch_url_resilient(
+                        "https://exoplanetarchive.ipac.caltech.edu/TAP/sync",
+                        connect_timeout=6,
+                        max_time=15,
+                    )
+                    r2 = data_fetch.fetch_url_resilient(
+                        "https://mast.stsci.edu/api/v0.1/invoke",
+                        connect_timeout=5,
+                        max_time=8,
+                        head_only=True,
+                    )
+
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["doh_url"], "https://1.1.1.1/dns-query")
+                self.assertTrue(r2["ok"])
+                self.assertEqual(len(seen_cmds), 4)
+                for cmd_item in seen_cmds:
+                    self.assertIn("-4", cmd_item)
+                    self.assertIn("-L", cmd_item)
+                    self.assertNotIn("-6", cmd_item)
+                self.assertNotIn("--doh-url", seen_cmds[0])
+                self.assertIn("https://8.8.8.8/dns-query", seen_cmds[1])
+                self.assertIn("https://1.1.1.1/dns-query", seen_cmds[2])
+                self.assertIn("https://1.1.1.1/dns-query", seen_cmds[3])
+
+                with open(st_p, "r", encoding="utf-8") as fs_chk:
+                    saved_st = json.load(fs_chk)
+                self.assertEqual(saved_st["doh_url"], "https://1.1.1.1/dns-query")
+
+                with open(log_p, "r", encoding="utf-8") as fl_chk:
+                    route_log = fl_chk.read()
+                self.assertEqual(route_log.count("Network route selected:"), 1)
+
+                # 3. Verify fetch_toi_catalog queries NASA TAP first, writes cache, falls back to cache >=20, no 3 TIC fallback
+                tap_rows = ["tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,tfopwg_disp,ra,dec,st_teff,st_rad"]
+                for idx in range(25):
+                    tap_rows.append(
+                        f"{300000 + idx},\"{900 + idx}.01\",4.5,2459500.5,3.0,1500.0,\"PC\",120.5,-45.5,5700.0,1.0"
+                    )
+                tap_csv = "\n".join(tap_rows) + "\n"
+                called_urls = []
+
+                def fake_tap_primary(url, **kwargs):
+                    called_urls.append(url)
+                    if "exoplanetarchive.ipac.caltech.edu/TAP/sync" in url:
+                        return {
+                            "ok": True, "rc": 0, "http_code": 200, "text": tap_csv,
+                            "bytes": tap_csv.encode("utf-8"), "headers": "HTTP/2 200",
+                            "route": "System IPv4", "doh_url": "", "error": ""
+                        }
+                    raise AssertionError("ExoFOP must not be queried when NASA TAP succeeds: " + url)
+
+                with patch.object(data_fetch, "fetch_url_resilient", side_effect=fake_tap_primary):
+                    tap_list = data_fetch.fetch_toi_catalog(limit=10, offline=False, cache_path=cache_p)
+                self.assertEqual(len(tap_list), 10)
+                self.assertEqual(tap_list[0]["tic_id"], "TIC_300000")
+                self.assertAlmostEqual(tap_list[0]["period"], 4.5, places=4)
+                self.assertAlmostEqual(tap_list[0]["duration"], 3.0 / 24.0, places=4)
+                self.assertTrue(os.path.exists(cache_p))
+                self.assertTrue(any("exoplanetarchive.ipac.caltech.edu/TAP/sync" in u for u in called_urls))
+
+                # Expire cache (>24h) and fail both NASA TAP & ExoFOP -> load cache (>=20 rows)
+                old_ts = time.time() - (26 * 3600)
+                os.utime(cache_p, (old_ts, old_ts))
+                called_urls_fail = []
+
+                def fake_both_fail(url, **kwargs):
+                    called_urls_fail.append(url)
+                    return {
+                        "ok": False, "rc": 28, "http_code": 0, "text": "",
+                        "bytes": b"", "headers": "", "route": "", "doh_url": "",
+                        "error": "rc=28, http=0"
+                    }
+
+                with patch.object(data_fetch, "fetch_url_resilient", side_effect=fake_both_fail):
+                    cached_fb = data_fetch.fetch_toi_catalog(limit=15, offline=False, cache_path=cache_p)
+                self.assertEqual(len(cached_fb), 15)
+                self.assertTrue(any("exoplanetarchive.ipac.caltech.edu/TAP/sync" in u for u in called_urls_fail))
+                self.assertTrue(any("exofop.ipac.caltech.edu/tess/download_toi.php" in u for u in called_urls_fail))
+                with open(log_p, "r", encoding="utf-8") as fl_c:
+                    self.assertIn("TOI catalog loaded from local cache", fl_c.read())
+
+                # Too-small cache (<20 rows) + live fail + offline=False -> empty [], NO 3 hardcoded TICs
+                small_csv = "\n".join(tap_rows[:6]) + "\n"
+                with open(cache_p, "w", encoding="utf-8") as f_sm:
+                    f_sm.write(small_csv)
+                os.utime(cache_p, (old_ts, old_ts))
+                with patch.object(data_fetch, "fetch_url_resilient", side_effect=fake_both_fail):
+                    empty_live = data_fetch.fetch_toi_catalog(limit=10, offline=False, cache_path=cache_p)
+                self.assertEqual(empty_live, [])
+                with open(log_p, "r", encoding="utf-8") as fl_e:
+                    self.assertIn("Error: Live TOI catalogs unreachable; scan stopped without fallback.", fl_e.read())
+            finally:
+                data_fetch._ACTIVE_DOH_URL = orig_active
+                data_fetch.set_telemetry_log_path(orig_log)
+                data_fetch.set_state_json_path(orig_state if orig_state else "")
+                data_fetch._PERSIST_DOH_ENABLED = orig_persist
+                data_fetch.TOI_CACHE_FILE = orig_toi_cache
+
+        # 4. Verify exo_worker pre-flight probe and fast stop after 3 consecutive rc=28, http=0 failures
+        with tempfile.TemporaryDirectory() as tmp_w:
+            out_w = exo_worker.build_output_paths(tmp_w)
+            five_tois = []
+            for k in range(5):
+                five_tois.append({
+                    "tic_id": "TIC_" + str(800001 + k),
+                    "tid": 800001 + k,
+                    "toi": str(700 + k) + ".01",
+                    "period": 5.0,
+                    "epoch": 1500.0,
+                    "duration": 0.1,
+                    "depth": 0.001,
+                    "ra": 120.0 + k,
+                    "dec": -30.0,
+                    "source": "nasa_tap"
+                })
+            probe_calls = []
+
+            def fake_preflight_and_timeout(url, **kwargs):
+                probe_calls.append((url, kwargs))
+                if "api/v0.1/invoke" in url:
+                    return {
+                        "ok": False, "rc": 0, "http_code": 404, "text": "",
+                        "bytes": b"", "headers": "HTTP/2 404", "route": "System IPv4",
+                        "doh_url": "", "error": "rc=0, http=404"
+                    }
+                return {
+                    "ok": False, "rc": 28, "http_code": 0, "text": "",
+                    "bytes": b"", "headers": "", "route": "", "doh_url": "",
+                    "error": "rc=28, http=0"
+                }
+
+            with patch.object(data_fetch, "fetch_url_resilient", side_effect=fake_preflight_and_timeout), \
+                 patch.object(data_fetch, "fetch_toi_targets_for_dataset", return_value=five_tois):
+                exo_worker.run_live_preflight_probe("sibling", out_w["log_file"], offline=False)
+                n_res = exo_worker.scan_toi_siblings(5, "", False, out_w)
+
+            self.assertEqual(n_res, 0)
+            self.assertEqual(probe_calls[0][0], "https://mast.stsci.edu/api/v0.1/invoke")
+            self.assertEqual(probe_calls[0][1].get("connect_timeout"), 5)
+            self.assertEqual(probe_calls[0][1].get("max_time"), 8)
+            # 1 preflight + 3 target CAOM lookups before fast stop (targets 4 and 5 never queried)
+            self.assertEqual(len(probe_calls), 4)
+            with open(out_w["log_file"], "r", encoding="utf-8") as fl_w:
+                w_txt = fl_w.read()
+            self.assertIn("Error: Network unreachable (3 consecutive timeouts); stopping scan.", w_txt)
+
+            # Verify OGLE preflight probes ogle.astrouw.edu.pl
+            ogle_probe_calls = []
+
+            def fake_ogle_probe(url, **kwargs):
+                ogle_probe_calls.append((url, kwargs))
+                return {
+                    "ok": True, "rc": 0, "http_code": 200, "text": "",
+                    "bytes": b"", "headers": "HTTP/1.1 200 OK", "route": "System IPv4",
+                    "doh_url": "", "error": ""
+                }
+
+            with patch.object(data_fetch, "fetch_url_resilient", side_effect=fake_ogle_probe):
+                ogle_ok = exo_worker.run_live_preflight_probe("ogle", out_w["log_file"], offline=False)
+            self.assertTrue(ogle_ok)
+            self.assertEqual(ogle_probe_calls[0][0], "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html")
+            self.assertEqual(ogle_probe_calls[0][1].get("connect_timeout"), 5)
+            self.assertEqual(ogle_probe_calls[0][1].get("max_time"), 8)
 
 
 if __name__ == "__main__":

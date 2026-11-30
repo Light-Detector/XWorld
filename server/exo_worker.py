@@ -528,6 +528,77 @@ def _find_tess_pixel_duplicate(target_id, ra_val, dec_val, seen_stars, max_sep_a
 
 
 # ---------------------------------------------------------------------
+# NAME: TESS Pixel Dedup Seen-List Initializer
+# FORMULA: seen = _load_tess_pixel_seen_list(...) if skip_scanned else []
+# WHAT IT DOES: Seeds same-run blended-pixel list from catalog only when skipping
+# HOW IT HELPS: Ensures skip_scanned=False never drops stars present in CSV
+# QUANTITIES:
+#   seen_stars : List of (target_label, ra_deg, dec_deg) tuples (list)
+# ---------------------------------------------------------------------
+def _init_tess_pixel_seen_list(output_paths, scan_mode, active_sector=0, skip_scanned=True):
+    if not bool(skip_scanned):
+        return []
+    return _load_tess_pixel_seen_list(output_paths, scan_mode, active_sector=active_sector)
+
+
+# ---------------------------------------------------------------------
+# NAME: TESS Same-Run Blended Pixel Guard
+# FORMULA: sep_arcsec <= 21.0 -> log same-run duplicate and return True
+# WHAT IT DOES: Checks sky separation against seen targets and logs same-run blends
+# HOW IT HELPS: Prevents re-scanning blended aperture stars in one batch cleanly
+# QUANTITIES:
+#   is_dup : True when target blends within 21 arcsec of a seen star (bool)
+# ---------------------------------------------------------------------
+def _check_and_log_pixel_duplicate(log_path, target_label, meta, seen_stars):
+    ra_chk = float(meta.get("ra", 0.0))
+    dec_chk = float(meta.get("dec", 0.0))
+    dup_target, dup_sep = _find_tess_pixel_duplicate(target_label, ra_chk, dec_chk, seen_stars)
+    if dup_target is not None:
+        log_worker_event(
+            log_path,
+            "Skipped blended TESS pixel duplicate (current run): "
+            + target_label
+            + " (sep="
+            + format(dup_sep, ".2f")
+            + "\" from "
+            + dup_target
+            + ")"
+        )
+        return True
+    if _has_valid_sky_coords(ra_chk, dec_chk):
+        seen_stars.append((target_label, ra_chk, dec_chk))
+    return False
+
+
+# ---------------------------------------------------------------------
+# NAME: Scan Queue Summary Telemetry Logger
+# FORMULA: log skipped count when skip_scanned=True else log forced queue count
+# WHAT IT DOES: Logs distinct queue telemetry matching skip_scanned state
+# HOW IT HELPS: Stops confusing "Skipped 0 already-scanned" messages when unchecked
+# QUANTITIES:
+#   msg : Formatted telemetry summary string (string)
+# ---------------------------------------------------------------------
+def _log_queue_summary(log_path, skip_scanned, skipped_n, queued_n, offset=0):
+    if bool(skip_scanned):
+        msg = (
+            "Skipped "
+            + str(int(skipped_n))
+            + " already-scanned targets; queued "
+            + str(int(queued_n))
+            + " fresh targets."
+        )
+    else:
+        msg = (
+            "Queued "
+            + str(int(queued_n))
+            + " fresh targets (skip_scanned=False, offset="
+            + str(max(0, int(offset)))
+            + ")."
+        )
+    log_worker_event(log_path, msg)
+
+
+# ---------------------------------------------------------------------
 # NAME: Shared Transit Analysis & Vetting Runner
 # FORMULA: is_candidate = (sde >= 7.0) and (oe_ratio >= 0.65) and is_box and is_flat
 # WHAT IT DOES: Detrends per orbit, masks TOIs, vets v4.0 + Stage D, and exports
@@ -1213,6 +1284,81 @@ def scan_single_star(target_id, ra, dec):
 #   output_paths  : Resolved output directory paths (dict)
 #   found_count   : Number of candidate siblings detected (integer)
 # ---------------------------------------------------------------------
+def _has_exact_kv_token(text_val, token_val):
+    start_idx = 0
+    token_len = len(token_val)
+    text_len = len(text_val)
+    while True:
+        found_idx = text_val.find(token_val, start_idx)
+        if found_idx < 0:
+            return False
+        end_idx = found_idx + token_len
+        if end_idx >= text_len or (not text_val[end_idx].isdigit()):
+            return True
+        start_idx = found_idx + 1
+
+
+# Detect curl timeout failures with zero HTTP status.
+def _is_timeout_http0_error(err_text):
+    compact_txt = str(err_text or "").lower().replace(" ", "")
+    if not _has_exact_kv_token(compact_txt, "rc=28"):
+        return False
+    return _has_exact_kv_token(compact_txt, "http=0")
+
+
+# Increment consecutive timeout counter and stop after 3 timeouts.
+def _record_target_timeout_and_should_stop(err_text, consecutive_timeouts, log_path):
+    if _is_timeout_http0_error(err_text):
+        next_count = consecutive_timeouts + 1
+        if next_count >= 3:
+            log_worker_event(
+                log_path,
+                "Error: Network unreachable (3 consecutive timeouts); stopping scan."
+            )
+            return next_count, True
+        return next_count, False
+    return 0, False
+
+
+# Probe target host once before starting a live scan.
+def run_live_preflight_probe(mode, log_path, offline=False):
+    if offline:
+        return True
+
+    data_fetch.reset_network_route_log()
+    if str(mode).strip().lower() == "ogle":
+        probe_url = "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
+    else:
+        probe_url = "https://mast.stsci.edu/api/v0.1/invoke"
+
+    res = data_fetch.fetch_url_resilient(
+        probe_url,
+        connect_timeout=5,
+        max_time=8,
+        head_only=True
+    )
+    rc_val = int(res.get("rc", -1))
+    http_val = int(res.get("http_code", 0))
+    if rc_val == 0 and http_val > 0:
+        log_worker_event(
+            log_path,
+            "Pre-flight check passed (" + probe_url + " -> HTTP " + str(http_val) + ")."
+        )
+        return True
+
+    log_worker_event(
+        log_path,
+        "Warning: Pre-flight probe failed for "
+        + probe_url
+        + " (rc="
+        + str(rc_val)
+        + ", http="
+        + str(http_val)
+        + ")."
+    )
+    return False
+
+
 def _resolve_active_skip_set(output_paths, skip_scanned, skip_targets):
     if not skip_scanned:
         return set()
@@ -1260,15 +1406,18 @@ def scan_toi_siblings(
         )
 
     skipped_n = int(slice_meta.get("skipped_count", 0))
-    log_worker_event(
-        log_path,
-        "Skipped " + str(skipped_n) + " already-scanned targets; queued " + str(len(toi_list)) + " fresh targets."
-    )
+    _log_queue_summary(log_path, skip_scanned, skipped_n, len(toi_list), offset)
     if isinstance(scan_meta, dict):
         scan_meta.update(slice_meta)
 
     found_count = 0
-    seen_stars = _load_tess_pixel_seen_list(output_paths, "sibling", active_sector=sector)
+    seen_stars = _init_tess_pixel_seen_list(
+        output_paths,
+        "sibling",
+        active_sector=sector,
+        skip_scanned=skip_scanned
+    )
+    consecutive_timeouts = 0
     for entry in toi_list:
         tic_id = entry["tic_id"]
         toi_id = entry["toi"]
@@ -1308,7 +1457,14 @@ def scan_toi_siblings(
             if len(fits_url) == 0:
                 mast_err = data_fetch.get_last_mast_error()
                 if len(mast_err) == 0:
-                    log_worker_event(log_path, "MAST lookup failed for " + tic_id + " (no public _lc.fits URL); skipping.")
+                    log_worker_event(log_path, "Fetch failed (no public _lc.fits URL) for " + tic_id + ".")
+                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                    mast_err,
+                    consecutive_timeouts,
+                    log_path
+                )
+                if should_stop:
+                    break
                 continue
 
             log_worker_event(log_path, "Streaming FITS for " + label + ": " + fits_url)
@@ -1324,14 +1480,22 @@ def scan_toi_siblings(
             if stream is None:
                 log_worker_event(
                     log_path,
-                    "MAST download failed (" + fetch_err + ") for " + label + " | URL=" + fits_url + "; skipping target."
+                    "Fetch failed (" + fetch_err + ") for " + label + " | URL=" + fits_url + "."
                 )
+                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                    fetch_err,
+                    consecutive_timeouts,
+                    log_path
+                )
+                if should_stop:
+                    break
                 continue
+            consecutive_timeouts = 0
             t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
             stream.close()
             del stream
             if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "Insufficient FITS cadences for " + label + " | URL=" + fits_url + "; skipping.")
+                log_worker_event(log_path, "Insufficient FITS cadences for " + label + " | URL=" + fits_url + ".")
                 continue
 
             if meta.get("ra", 0.0) == 0.0:
@@ -1350,27 +1514,12 @@ def scan_toi_siblings(
             if len(mask_list) == 0:
                 mask_list = [entry]
 
-        ra_chk = float(meta.get("ra", 0.0))
-        dec_chk = float(meta.get("dec", 0.0))
-        dup_target, dup_sep = _find_tess_pixel_duplicate(label, ra_chk, dec_chk, seen_stars)
-        if dup_target is not None:
-            log_worker_event(
-                log_path,
-                "Skipped blended TESS pixel duplicate: "
-                + label
-                + " (sep="
-                + format(dup_sep, ".2f")
-                + "\" from "
-                + dup_target
-                + ")"
-            )
+        if _check_and_log_pixel_duplicate(log_path, label, meta, seen_stars):
             del t
             del f
             del err
             gc.collect()
             continue
-        if _has_valid_sky_coords(ra_chk, dec_chk):
-            seen_stars.append((label, ra_chk, dec_chk))
 
         # Step 3: Evaluate masked residual light curve for outer siblings
         decision = evaluate_transit_signal(
@@ -1436,7 +1585,7 @@ def scan_sector_targets(
                 "source": "custom_url"
             }
         )
-        log_worker_event(log_path, "Skipped 0 already-scanned targets; queued 1 fresh targets.")
+        _log_queue_summary(log_path, skip_scanned, 0, 1, offset)
     else:
         log_worker_event(
             log_path,
@@ -1454,10 +1603,7 @@ def scan_sector_targets(
             scan_meta=slice_meta
         )
         skipped_n = int(slice_meta.get("skipped_count", 0))
-        log_worker_event(
-            log_path,
-            "Skipped " + str(skipped_n) + " already-scanned targets; queued " + str(len(target_items)) + " fresh targets."
-        )
+        _log_queue_summary(log_path, skip_scanned, skipped_n, len(target_items), offset)
         if isinstance(scan_meta, dict):
             scan_meta.update(slice_meta)
         if not offline:
@@ -1476,7 +1622,13 @@ def scan_sector_targets(
 
     found_count = 0
     batch_mono_records = []
-    seen_stars = _load_tess_pixel_seen_list(output_paths, "sector", active_sector=sector)
+    seen_stars = _init_tess_pixel_seen_list(
+        output_paths,
+        "sector",
+        active_sector=sector,
+        skip_scanned=skip_scanned
+    )
+    consecutive_timeouts = 0
     for item in target_items:
         tic_id = item["tic_id"]
         update_pipeline_state(
@@ -1515,14 +1667,22 @@ def scan_sector_targets(
             if stream is None:
                 log_worker_event(
                     log_path,
-                    "MAST download failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "; skipping target."
+                    "Fetch failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "."
                 )
+                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                    fetch_err,
+                    consecutive_timeouts,
+                    log_path
+                )
+                if should_stop:
+                    break
                 continue
+            consecutive_timeouts = 0
             t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
             stream.close()
             del stream
             if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "FITS stream empty or invalid for " + tic_id + " | URL=" + item["url"] + "; skipping.")
+                log_worker_event(log_path, "FITS stream empty or invalid for " + tic_id + " | URL=" + item["url"] + ".")
                 continue
             if meta.get("sector", 0) == 0:
                 meta["sector"] = sector
@@ -1534,27 +1694,12 @@ def scan_sector_targets(
                 tic_id = "TIC_" + str(int(meta["ticid"]))
             active_mode = "sector"
 
-        ra_chk = float(meta.get("ra", 0.0))
-        dec_chk = float(meta.get("dec", 0.0))
-        dup_target, dup_sep = _find_tess_pixel_duplicate(tic_id, ra_chk, dec_chk, seen_stars)
-        if dup_target is not None:
-            log_worker_event(
-                log_path,
-                "Skipped blended TESS pixel duplicate: "
-                + tic_id
-                + " (sep="
-                + format(dup_sep, ".2f")
-                + "\" from "
-                + dup_target
-                + ")"
-            )
+        if _check_and_log_pixel_duplicate(log_path, tic_id, meta, seen_stars):
             del t
             del f
             del err
             gc.collect()
             continue
-        if _has_valid_sky_coords(ra_chk, dec_chk):
-            seen_stars.append((tic_id, ra_chk, dec_chk))
 
         # Step 3: Run full photometry and transit detection pipeline
         decision = evaluate_transit_signal(
@@ -1626,7 +1771,7 @@ def scan_faint_hlsp_targets(
                 "source": "custom_url"
             }
         )
-        log_worker_event(log_path, "Skipped 0 already-scanned targets; queued 1 fresh targets.")
+        _log_queue_summary(log_path, skip_scanned, 0, 1, offset)
     else:
         log_worker_event(
             log_path,
@@ -1650,10 +1795,7 @@ def scan_faint_hlsp_targets(
             scan_meta=slice_meta
         )
         skipped_n = int(slice_meta.get("skipped_count", 0))
-        log_worker_event(
-            log_path,
-            "Skipped " + str(skipped_n) + " already-scanned targets; queued " + str(len(target_items)) + " fresh targets."
-        )
+        _log_queue_summary(log_path, skip_scanned, skipped_n, len(target_items), offset)
         if isinstance(scan_meta, dict):
             scan_meta.update(slice_meta)
         if not offline:
@@ -1681,7 +1823,13 @@ def scan_faint_hlsp_targets(
             eff_faint_sec = int(target_items[0].get("sector", sector))
         except Exception:
             eff_faint_sec = sector
-    seen_stars = _load_tess_pixel_seen_list(output_paths, "faint", active_sector=eff_faint_sec)
+    seen_stars = _init_tess_pixel_seen_list(
+        output_paths,
+        "faint",
+        active_sector=eff_faint_sec,
+        skip_scanned=skip_scanned
+    )
+    consecutive_timeouts = 0
     for item in target_items:
         tic_id = str(item.get("tic_id", "TIC_UNKNOWN"))
         hlsp_src = str(item.get("hlsp_source", "QLP"))
@@ -1723,14 +1871,22 @@ def scan_faint_hlsp_targets(
             if stream is None:
                 log_worker_event(
                     log_path,
-                    "MAST HLSP download failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "; skipping target."
+                    "Fetch failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "."
                 )
+                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                    fetch_err,
+                    consecutive_timeouts,
+                    log_path
+                )
+                if should_stop:
+                    break
                 continue
+            consecutive_timeouts = 0
             t, f, err, meta = data_fetch.parse_hlsp_lightcurve(stream)
             stream.close()
             del stream
             if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + " | URL=" + item["url"] + "; skipping.")
+                log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + " | URL=" + item["url"] + ".")
                 continue
             if meta.get("sector", 0) == 0:
                 meta["sector"] = actual_sec
@@ -1743,27 +1899,12 @@ def scan_faint_hlsp_targets(
                 tic_id = "TIC_" + str(int(meta["ticid"]))
             active_mode = "faint"
 
-        ra_chk = float(meta.get("ra", 0.0))
-        dec_chk = float(meta.get("dec", 0.0))
-        dup_target, dup_sep = _find_tess_pixel_duplicate(tic_id, ra_chk, dec_chk, seen_stars)
-        if dup_target is not None:
-            log_worker_event(
-                log_path,
-                "Skipped blended TESS pixel duplicate: "
-                + tic_id
-                + " (sep="
-                + format(dup_sep, ".2f")
-                + "\" from "
-                + dup_target
-                + ")"
-            )
+        if _check_and_log_pixel_duplicate(log_path, tic_id, meta, seen_stars):
             del t
             del f
             del err
             gc.collect()
             continue
-        if _has_valid_sky_coords(ra_chk, dec_chk):
-            seen_stars.append((tic_id, ra_chk, dec_chk))
 
         # Step 3: Run shared transit physics and vetting stages
         decision = evaluate_transit_signal(
@@ -2067,7 +2208,7 @@ def scan_ogle_microlensing_targets(
 
     all_skipped = (not offline) and (len(alerts) == 0) and (skipped_n > 0)
     if all_skipped:
-        log_worker_event(log_path, "Skipped " + str(skipped_n) + " already-scanned targets; queued 0 fresh targets.")
+        _log_queue_summary(log_path, skip_scanned, skipped_n, 0, offset)
         return 0
 
     use_fallback = (len(alerts) == 0)
@@ -2098,13 +2239,11 @@ def scan_ogle_microlensing_targets(
                 log_worker_event(log_path, "OGLE EWS unreachable details: " + ogle_err)
             return 0
 
-    log_worker_event(
-        log_path,
-        "Skipped " + str(skipped_n) + " already-scanned targets; queued " + str(len(alerts)) + " fresh targets."
-    )
+    _log_queue_summary(log_path, skip_scanned, skipped_n, len(alerts), offset)
 
     # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
     live_phot_requests = 0
+    consecutive_timeouts = 0
     for idx, item in enumerate(alerts):
         if not config.check_ram_limit():
             gc.collect()
@@ -2162,12 +2301,24 @@ def scan_ogle_microlensing_targets(
                     offline=offline
                 )
             if t_in is None or len(t_in) < 20:
-                err_det = data_fetch.get_last_ogle_error()
+                err_det = str(data_fetch.get_last_ogle_error() or "").strip()
+                if len(err_det) == 0:
+                    err_det = "rc=-1, http=0, no phot.dat data"
                 log_worker_event(
                     log_path,
-                    "OGLE phot.dat fetch failed (" + err_det + ") for " + event_id + " | URL=" + active_url + "; skipping."
+                    "Fetch failed (" + err_det + ") for OGLE " + event_id + " | URL=" + active_url + "."
                 )
+                if not offline:
+                    consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                        err_det,
+                        consecutive_timeouts,
+                        log_path
+                    )
+                    if should_stop:
+                        break
                 continue
+            if not offline:
+                consecutive_timeouts = 0
             q_info = data_fetch.get_last_ogle_quality()
             see_in = q_info.get("seeing")
             sky_in = q_info.get("sky")
@@ -2473,6 +2624,9 @@ def run_worker_pipeline():
         "total_count": None,
         "latest_release_id": None
     }
+
+    if not args.offline:
+        run_live_preflight_probe(args.mode, log_path, offline=False)
 
     # Step 3: Dispatch selected science scan mode
     new_found = 0

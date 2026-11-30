@@ -30,32 +30,60 @@ LAST_OGLE_ERROR = ""
 LAST_MAST_ERROR = ""
 LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
 
-EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=id&output=csv"
+EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv"
+NASA_TAP_TOI_CSV_URL = (
+    "https://exoplanetarchive.ipac.caltech.edu/TAP/sync?"
+    "query=select+tid,toi,pl_orbper,pl_tranmid,pl_trandurh,pl_trandep,"
+    "tfopwg_disp,ra,dec,st_teff,st_rad+from+toi+where+pl_orbper+is+not+null+"
+    "order+by+toi+desc&format=csv"
+)
 _DEFAULT_DATA_DIR = config.DATA_DIR
 _DEFAULT_TOI_CACHE_FILE = os.path.join(_DEFAULT_DATA_DIR, "toi_cache.csv")
+_DEFAULT_STATE_JSON = config.STATE_JSON
 TOI_CACHE_FILE = _DEFAULT_TOI_CACHE_FILE
 TOI_CACHE_TTL_HOURS = 24.0
 
+IPV4_GOOGLE_DOH = "https://8.8.8.8/dns-query"
+IPV4_CLOUDFLARE_DOH = "https://1.1.1.1/dns-query"
+
 DOH_RESOLVER_CANDIDATES = [
     "",
-    "https://1.1.1.1/dns-query",
-    "https://8.8.8.8/dns-query",
-    "https://[2606:4700:4700::1111]/dns-query",
-    "https://[2001:4860:4860::8888]/dns-query",
+    IPV4_GOOGLE_DOH,
+    IPV4_CLOUDFLARE_DOH,
 ]
 
 DOH_RESOLVER_LABELS = {
-    "": "system DNS",
-    "https://1.1.1.1/dns-query": "Cloudflare IPv4 DoH (https://1.1.1.1/dns-query)",
-    "https://8.8.8.8/dns-query": "Google IPv4 DoH (https://8.8.8.8/dns-query)",
-    "https://[2606:4700:4700::1111]/dns-query": "Cloudflare IPv6 DoH (https://[2606:4700:4700::1111]/dns-query)",
-    "https://[2001:4860:4860::8888]/dns-query": "Google IPv6 DoH (https://[2001:4860:4860::8888]/dns-query)",
+    "": "System IPv4",
+    IPV4_GOOGLE_DOH: "Google IPv4 DoH (https://8.8.8.8/dns-query)",
+    IPV4_CLOUDFLARE_DOH: "Cloudflare IPv4 DoH (https://1.1.1.1/dns-query)",
 }
 
 _ACTIVE_DOH_URL = ""
 _TELEMETRY_LOG_PATH = ""
 _STATE_JSON_PATH = config.STATE_JSON
 _PERSIST_DOH_ENABLED = False
+_LOGGED_ROUTE_LABEL = ""
+
+
+def reset_network_route_log():
+    global _LOGGED_ROUTE_LABEL
+    _LOGGED_ROUTE_LABEL = ""
+
+
+def _is_valid_ipv4_doh_url(doh_url):
+    if doh_url is None:
+        return True
+    clean = str(doh_url).strip()
+    if len(clean) == 0:
+        return True
+    if not clean.startswith("https://"):
+        return False
+    if "[" in clean or "]" in clean:
+        return False
+    host_part = clean[len("https://"):].split("/", 1)[0]
+    if ":" in host_part:
+        return False
+    return True
 
 
 def set_state_json_path(state_path):
@@ -66,12 +94,15 @@ def set_state_json_path(state_path):
         _PERSIST_DOH_ENABLED = True
     else:
         _STATE_JSON_PATH = config.STATE_JSON
+        _PERSIST_DOH_ENABLED = False
 
 
 def get_persisted_doh_url(state_path=None):
     target_path = _STATE_JSON_PATH
     if state_path and len(str(state_path).strip()) > 0:
         target_path = str(state_path).strip()
+    elif _STATE_JSON_PATH == _DEFAULT_STATE_JSON and config.STATE_JSON != _DEFAULT_STATE_JSON:
+        target_path = config.STATE_JSON
     if not os.path.exists(target_path):
         return ""
     try:
@@ -80,7 +111,7 @@ def get_persisted_doh_url(state_path=None):
         f_st.close()
         if isinstance(st_obj, dict) and "doh_url" in st_obj:
             cand = str(st_obj.get("doh_url", "")).strip()
-            if len(cand) == 0 or cand.startswith("https://"):
+            if _is_valid_ipv4_doh_url(cand):
                 return cand
     except Exception:
         pass
@@ -90,17 +121,24 @@ def get_persisted_doh_url(state_path=None):
 def load_persisted_doh_url(state_path=None):
     global _ACTIVE_DOH_URL
     doh_val = get_persisted_doh_url(state_path=state_path)
-    if len(doh_val) > 0:
+    if len(doh_val) > 0 and _is_valid_ipv4_doh_url(doh_val):
         _ACTIVE_DOH_URL = doh_val
+    elif not _is_valid_ipv4_doh_url(_ACTIVE_DOH_URL):
+        _ACTIVE_DOH_URL = ""
     return str(_ACTIVE_DOH_URL)
 
 
 def _persist_working_doh_url(doh_url, state_path=None):
-    if (not _PERSIST_DOH_ENABLED) and (state_path is None):
-        return
     target_path = _STATE_JSON_PATH
     if state_path and len(str(state_path).strip()) > 0:
         target_path = str(state_path).strip()
+    elif (not _PERSIST_DOH_ENABLED) and (config.STATE_JSON != _DEFAULT_STATE_JSON):
+        target_path = config.STATE_JSON
+    elif not _PERSIST_DOH_ENABLED:
+        return
+    clean_doh = str(doh_url or "").strip()
+    if not _is_valid_ipv4_doh_url(clean_doh):
+        clean_doh = ""
     if not os.path.exists(target_path):
         return
     try:
@@ -109,7 +147,7 @@ def _persist_working_doh_url(doh_url, state_path=None):
         f_in.close()
         if not isinstance(st_obj, dict):
             return
-        st_obj["doh_url"] = str(doh_url).strip()
+        st_obj["doh_url"] = clean_doh
         tmp_path = target_path + ".doh.tmp"
         f_out = open(tmp_path, "w", encoding="utf-8")
         json.dump(st_obj, f_out, indent=2)
@@ -173,15 +211,26 @@ def _log_dns_switch(resolver_url):
     _log_telemetry("Network DNS switched to: " + label)
 
 
+def _log_selected_route(resolver_url):
+    global _LOGGED_ROUTE_LABEL
+    label = _get_resolver_label(resolver_url)
+    if _LOGGED_ROUTE_LABEL != label:
+        _LOGGED_ROUTE_LABEL = label
+        _log_telemetry("Network route selected: " + label)
+
+
 def _build_curl_cmd_for_resolver(cmd_args, doh_url, timeout_sec):
     base_args = list(cmd_args)
     if len(base_args) == 0 or base_args[0] != "curl":
         base_args.insert(0, "curl")
 
-    clean_args = ["curl"]
+    clean_args = ["curl", "-4", "-L"]
     idx = 1
     while idx < len(base_args):
         tok = str(base_args[idx])
+        if tok in ("-4", "--ipv4", "--ipv6", "-L", "--location"):
+            idx = (idx + 1)
+            continue
         if tok == "--doh-url":
             idx = (idx + 2)
             continue
@@ -197,8 +246,8 @@ def _build_curl_cmd_for_resolver(cmd_args, doh_url, timeout_sec):
             has_max_time = True
             break
 
-    insert_pos = 1
-    if doh_url and len(doh_url) > 0:
+    insert_pos = 3
+    if doh_url and len(doh_url) > 0 and _is_valid_ipv4_doh_url(doh_url):
         clean_args.insert(insert_pos, "--doh-url")
         clean_args.insert(insert_pos + 1, doh_url)
         insert_pos = (insert_pos + 2)
@@ -244,11 +293,33 @@ def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
         return subprocess.CompletedProcess(attempt_cmd, 28, empty_out, err_txt)
 
 
+def _extract_proc_http_code(proc_obj, check_stdout=False):
+    if proc_obj is None:
+        return 0
+    http_code = _extract_http_status_from_headers(getattr(proc_obj, "stderr", b""))
+    if http_code == 0 and check_stdout:
+        http_code = _extract_http_status_from_headers(getattr(proc_obj, "stdout", b""))
+    return http_code
+
+
+def _is_retryable_curl_failure(proc_obj, retry_http0=False, check_stdout=False):
+    if proc_obj is None:
+        return True
+    rc = int(proc_obj.returncode)
+    if rc in (6, 7, 28, 35, 56):
+        return True
+    if retry_http0:
+        http_code = _extract_proc_http_code(proc_obj, check_stdout=check_stdout)
+        if http_code == 0:
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------
-# NAME: Centralized Auto-DoH Curl Runner
-# FORMULA: try _ACTIVE_DOH_URL -> on rc in {6,7,28} iterate DOH_RESOLVER_CANDIDATES
-# WHAT IT DOES: Runs curl using cached resolver first and switches to DoH on failure
-# HOW IT HELPS: Keeps remote NASA, SIMBAD, VSX, and OGLE fetches online across networks
+# NAME: Centralized IPv4-Only Auto-DoH Curl Runner
+# FORMULA: try saved IPv4 -> system IPv4 -> 8.8.8.8 DoH -> 1.1.1.1 DoH
+# WHAT IT DOES: Runs curl with -4 -L using cached IPv4 route then DoH fallbacks
+# HOW IT HELPS: Eliminates IPv6 OOM errors and keeps NASA/MAST/OGLE online
 # QUANTITIES:
 #   cmd_args    : Base curl command argument list (list)
 #   timeout_sec : Request timeout bound in seconds (integer, s)
@@ -258,61 +329,245 @@ def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
 def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True, budget_sec=None):
     global _ACTIVE_DOH_URL
 
-    # Step 1: Build ordered resolver list starting with active cached resolver
+    # Step 1: Build ordered IPv4-only resolver list starting with saved valid IPv4 route
     t_budget_start = time.time()
-    current_active = str(_ACTIVE_DOH_URL)
+    current_active = str(_ACTIVE_DOH_URL).strip()
+    if not _is_valid_ipv4_doh_url(current_active):
+        current_active = ""
+        _ACTIVE_DOH_URL = ""
+
     candidates = [current_active]
     for cand in DOH_RESOLVER_CANDIDATES:
-        if cand != current_active:
+        if cand not in candidates:
             candidates.append(cand)
 
-    # Step 2: Execute first attempt using active resolver
-    eff_first_timeout = timeout_sec
-    if budget_sec is not None and timeout_sec is not None:
-        rem_first = float(budget_sec) - (time.time() - t_budget_start)
-        eff_first_timeout = max(2, min(int(timeout_sec), int(math.ceil(rem_first))))
-    first_cmd = _build_curl_cmd_for_resolver(cmd_args, current_active, eff_first_timeout)
-    first_proc = _execute_single_curl(first_cmd, eff_first_timeout, text_mode)
-    first_rc = int(first_proc.returncode)
-    if first_rc == 0:
-        return first_proc
+    has_header_dump = ("-D" in cmd_args) or ("-I" in cmd_args) or ("-sI" in cmd_args)
+    is_head_cmd = ("-I" in cmd_args) or ("-sI" in cmd_args)
 
-    # Step 3: Trigger fallback on DNS, connect, timeout, or connection-reset errors
-    should_fallback = (first_rc in (6, 7, 28, 56))
-
-    if not should_fallback:
-        return first_proc
-
-    # Step 4: Try remaining IP-literal DoH resolvers until one returns rc=0
-    last_proc = first_proc
-    for alt_doh in candidates[1:]:
+    # Step 2: Try each IPv4 profile until request succeeds or non-retryable error occurs
+    last_proc = None
+    best_rc0_proc = None
+    for idx_cand, cand_doh in enumerate(candidates):
         eff_timeout = timeout_sec
         if budget_sec is not None:
             rem_s = float(budget_sec) - (time.time() - t_budget_start)
-            if rem_s <= 1.0:
+            if idx_cand > 0 and rem_s <= 1.0:
                 break
             if timeout_sec is not None:
                 eff_timeout = max(2, min(int(timeout_sec), int(math.ceil(rem_s))))
             else:
                 eff_timeout = max(2, int(math.ceil(rem_s)))
-        alt_cmd = _build_curl_cmd_for_resolver(cmd_args, alt_doh, eff_timeout)
-        alt_proc = _execute_single_curl(alt_cmd, eff_timeout, text_mode)
-        alt_rc = int(alt_proc.returncode)
-        last_proc = alt_proc
 
-        if alt_rc == 0:
-            _ACTIVE_DOH_URL = alt_doh
-            _persist_working_doh_url(alt_doh)
-            _log_dns_switch(alt_doh)
-            return alt_proc
+        attempt_cmd = _build_curl_cmd_for_resolver(cmd_args, cand_doh, eff_timeout)
+        proc = _execute_single_curl(attempt_cmd, eff_timeout, text_mode)
+        last_proc = proc
+        rc = int(proc.returncode)
+        raw_out = getattr(proc, "stdout", None)
+        has_body = (raw_out is not None) and (len(raw_out) > 0)
+        if rc == 0 and has_body and best_rc0_proc is None:
+            best_rc0_proc = proc
 
-        if alt_rc not in (6, 7, 28, 56):
-            return alt_proc
+        retryable = _is_retryable_curl_failure(
+            proc,
+            retry_http0=has_header_dump,
+            check_stdout=is_head_cmd
+        )
+        if not retryable:
+            if rc == 0 and idx_cand > 0:
+                _ACTIVE_DOH_URL = cand_doh
+                _persist_working_doh_url(cand_doh)
+                _log_dns_switch(cand_doh)
+            return proc
+
+        is_retry_code = (rc in (6, 7, 28, 35, 56))
+        http_val = _extract_proc_http_code(proc, check_stdout=is_head_cmd)
+        if (not is_retry_code) and (not (has_header_dump and http_val == 0)):
+            return proc
+
+    if best_rc0_proc is not None:
+        return best_rc0_proc
 
     if len(current_active) > 0:
         _ACTIVE_DOH_URL = ""
 
     return last_proc
+
+
+# ---------------------------------------------------------------------
+# NAME: Unified IPv4-Only Resilient Curl Transport
+# FORMULA: fetch_url_resilient -> curl -4 -L [IPv4 DoH failover] -> dict
+# WHAT IT DOES: Executes GET, POST, HEAD, or range requests over IPv4-only routes
+# HOW IT HELPS: Prevents IPv6 exit 27/28 timeouts across MAST, ExoFOP, TAP, and OGLE
+# QUANTITIES:
+#   url             : Target HTTP or HTTPS URL (string)
+#   output_path     : Optional file path to save downloaded payload (string or None)
+#   connect_timeout : TCP/TLS connect timeout in seconds (integer, s)
+#   max_time        : Total transfer timeout in seconds (integer, s)
+#   head_only       : Perform HTTP HEAD request when True (boolean)
+#   post_data       : Optional POST request payload (str, bytes, dict, or None)
+#   headers         : Optional HTTP headers list or dict (list, dict, or None)
+#   result          : Dictionary with ok, rc, http_code, text, bytes, route, error
+# ---------------------------------------------------------------------
+def fetch_url_resilient(
+    url,
+    output_path=None,
+    connect_timeout=6,
+    max_time=15,
+    head_only=False,
+    post_data=None,
+    headers=None,
+    byte_range=None,
+    text_mode=True,
+    budget_sec=None
+):
+    global _ACTIVE_DOH_URL
+
+    target_url = str(url or "").strip()
+    if (not target_url.startswith("https://")) and (not target_url.startswith("http://")):
+        return {
+            "ok": False,
+            "rc": -1,
+            "http_code": 0,
+            "text": "",
+            "bytes": b"",
+            "headers": "",
+            "route": "",
+            "doh_url": "",
+            "error": "rc=-1, http=0, invalid URL scheme"
+        }
+
+    safe_conn = max(1, int(connect_timeout))
+    safe_max = max(safe_conn, int(max_time))
+    cmd = [
+        "curl",
+        "-4",
+        "-s",
+        "-L",
+        "--connect-timeout",
+        str(safe_conn),
+        "--max-time",
+        str(safe_max)
+    ]
+
+    if head_only:
+        cmd.append("-I")
+    else:
+        cmd.extend(["-D", "/dev/stderr"])
+
+    if byte_range and len(str(byte_range).strip()) > 0:
+        cmd.extend(["-r", str(byte_range).strip()])
+
+    if headers is not None:
+        if isinstance(headers, dict):
+            for hk, hv in headers.items():
+                cmd.extend(["-H", str(hk) + ": " + str(hv)])
+        elif isinstance(headers, (list, tuple)):
+            for h_line in headers:
+                cmd.extend(["-H", str(h_line)])
+
+    if post_data is not None:
+        if isinstance(post_data, dict):
+            post_str = urllib.parse.urlencode(post_data)
+        elif isinstance(post_data, bytes):
+            post_str = post_data.decode("utf-8", errors="replace")
+        else:
+            post_str = str(post_data)
+        cmd.extend(["-X", "POST", "-d", post_str])
+
+    if output_path and len(str(output_path).strip()) > 0:
+        out_p = str(output_path).strip()
+        out_dir = os.path.dirname(os.path.abspath(out_p))
+        if len(out_dir) > 0:
+            os.makedirs(out_dir, exist_ok=True)
+        cmd.extend(["-o", out_p])
+    else:
+        out_p = ""
+
+    cmd.append(target_url)
+
+    try:
+        proc = run_curl_with_dns_fallback(cmd, safe_max, text_mode=text_mode, budget_sec=budget_sec)
+    except Exception as exc_curl:
+        return {
+            "ok": False,
+            "rc": -1,
+            "http_code": 0,
+            "text": "",
+            "bytes": b"",
+            "headers": "",
+            "route": "",
+            "doh_url": "",
+            "error": "rc=-1, http=0, exception=" + str(exc_curl)
+        }
+
+    rc = int(proc.returncode)
+    hdr_text = _decode_proc_text(getattr(proc, "stderr", b""))
+    http_code = _extract_http_status_from_headers(hdr_text)
+
+    raw_out = getattr(proc, "stdout", b"")
+    if raw_out is None:
+        raw_bytes = b""
+    elif isinstance(raw_out, bytes):
+        raw_bytes = raw_out
+    else:
+        raw_bytes = str(raw_out).encode("latin1", errors="replace")
+
+    if isinstance(raw_out, str):
+        out_text = raw_out
+    else:
+        out_text = raw_bytes.decode("utf-8", errors="replace")
+
+    if head_only and http_code == 0:
+        http_code = _extract_http_status_from_headers(out_text)
+        if len(hdr_text.strip()) == 0:
+            hdr_text = out_text
+
+    used_doh = str(_ACTIVE_DOH_URL).strip()
+    if not _is_valid_ipv4_doh_url(used_doh):
+        used_doh = ""
+    used_args = getattr(proc, "args", None)
+    if isinstance(used_args, (list, tuple)):
+        if "--doh-url" in used_args:
+            d_idx = used_args.index("--doh-url")
+            if (d_idx + 1) < len(used_args):
+                cand_used = str(used_args[d_idx + 1]).strip()
+                if _is_valid_ipv4_doh_url(cand_used):
+                    used_doh = cand_used
+        else:
+            used_doh = ""
+
+    profile_label = _get_resolver_label(used_doh)
+    has_file_out = (len(out_p) > 0) and os.path.exists(out_p) and (os.path.getsize(out_p) > 0)
+    has_payload = has_file_out or (len(raw_bytes) > 0)
+
+    route_reached = (rc == 0) and (http_code > 0 or has_payload)
+    if route_reached:
+        _ACTIVE_DOH_URL = used_doh
+        _persist_working_doh_url(used_doh)
+        _log_selected_route(used_doh)
+
+    if len(out_p) > 0:
+        ok = (rc == 0) and (http_code == 0 or http_code < 400) and has_file_out
+    elif head_only:
+        ok = (rc == 0) and (0 < http_code < 400)
+    else:
+        ok = (rc == 0) and ((0 < http_code < 400) or (http_code == 0 and len(raw_bytes) > 0))
+
+    err_msg = ""
+    if not ok:
+        err_msg = "rc=" + str(rc) + ", http=" + str(http_code)
+
+    return {
+        "ok": ok,
+        "rc": rc,
+        "http_code": http_code,
+        "text": out_text,
+        "bytes": raw_bytes,
+        "headers": hdr_text,
+        "route": profile_label,
+        "doh_url": used_doh,
+        "error": err_msg
+    }
 
 
 def get_last_ogle_error():
@@ -381,28 +636,18 @@ def slice_manifest_range(url, start_byte, end_byte):
     # Step 2: Format byte range argument for curl
     range_str = str(start_byte) + "-" + str(end_byte)
 
-    # Step 3: Execute range request with redirect follow and mobile timeouts
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "20",
-        "-r",
-        range_str,
-        url
-    ]
-    try:
-        proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
-        if proc.returncode == 0 and proc.stdout is not None:
-            output = _decode_proc_text(proc.stdout)
-        else:
-            _log_telemetry("Failed to slice manifest via curl: rc=" + str(proc.returncode))
-            output = ""
-    except Exception as err:
-        _log_telemetry("Failed to slice manifest via curl: " + str(err))
+    # Step 3: Execute range request via IPv4 resilient transport
+    res = fetch_url_resilient(
+        url,
+        connect_timeout=6,
+        max_time=20,
+        byte_range=range_str,
+        text_mode=True
+    )
+    if res["ok"]:
+        output = res["text"]
+    else:
+        _log_telemetry("Failed to slice manifest via curl: " + str(res.get("error", "")))
         output = ""
 
     return output
@@ -427,33 +672,20 @@ def query_exoplanet_archive(table_name, select_str, where_str):
 
     encoded_q = urllib.parse.quote(adql, safe="")
     full_url = config.NASA_TAP_URL + "?query=" + encoded_q + "&format=csv"
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "-D",
-        "/dev/stderr",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "20",
-        full_url
-    ]
 
-    # Step 2: Execute via DoH-capable curl wrapper and parse CSV as Astropy Table
+    # Step 2: Execute via IPv4 resilient curl helper and parse CSV as Astropy Table
     try:
-        proc = run_curl_with_dns_fallback(cmd, 20, text_mode=True)
-        http_code = _extract_http_status_from_headers(proc.stderr)
-        out_txt = _decode_proc_text(proc.stdout).strip()
-        if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt) > 0:
+        res = fetch_url_resilient(full_url, connect_timeout=6, max_time=15, text_mode=True)
+        out_txt = str(res.get("text", "")).strip()
+        if res["ok"] and len(out_txt) > 0:
             result_tab = Table.read(io.BytesIO(out_txt.encode("utf-8")), format="ascii.csv")
             return result_tab
         snippet = out_txt.replace("\r", " ").replace("\n", " ")[:160]
         _log_telemetry(
             "NASA Archive TAP failed (rc="
-            + str(proc.returncode)
+            + str(res.get("rc", -1))
             + ", http="
-            + str(http_code)
+            + str(res.get("http_code", 0))
             + "): "
             + snippet
         )
@@ -512,45 +744,27 @@ def check_nasa_tap_novelty(tic_id):
 #   err_info    : Empty string on success or HTTP/curl diagnostic text
 # ---------------------------------------------------------------------
 def fetch_fits_to_ram_with_status(url_or_path):
-    # Step 1: Read bytes from local path or HTTPS endpoint via curl -L
+    # Step 1: Read bytes from local path or HTTPS endpoint via IPv4 resilient curl
     raw_bytes = b""
     err_info = ""
+    http_code = 0
     if os.path.exists(url_or_path):
         f = open(url_or_path, "rb")
         raw_bytes = f.read()
         f.close()
     elif url_or_path.startswith("http://") or url_or_path.startswith("https://"):
-        cmd = [
-            "curl",
-            "-s",
-            "-L",
-            "-D",
-            "/dev/stderr",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            url_or_path
-        ]
-        try:
-            proc = run_curl_with_dns_fallback(cmd, 30, text_mode=False)
-            http_code = _extract_http_status_from_headers(proc.stderr)
-            raw_bytes = proc.stdout
-            if raw_bytes is None:
-                raw_bytes = b""
-            elif isinstance(raw_bytes, str):
-                raw_bytes = raw_bytes.encode("latin1", errors="replace")
-            if proc.returncode != 0:
-                err_info = "curl exit " + str(proc.returncode)
-                if http_code > 0:
-                    err_info = err_info + " (HTTP " + str(http_code) + ")"
-            elif http_code >= 400:
-                err_info = "HTTP " + str(http_code)
-        except Exception as err:
-            err_info = "curl exception: " + str(err)
-            raw_bytes = b""
+        res = fetch_url_resilient(
+            url_or_path,
+            connect_timeout=6,
+            max_time=30,
+            text_mode=False
+        )
+        http_code = int(res.get("http_code", 0))
+        raw_bytes = res.get("bytes", b"")
+        if not res["ok"]:
+            err_info = str(res.get("error", ""))
     else:
-        err_info = "invalid URL scheme"
+        err_info = "rc=-1, http=0, invalid URL scheme"
 
     # Step 2: Verify standard FITS header magic before wrapping in BytesIO
     buf_size = len(raw_bytes)
@@ -558,7 +772,7 @@ def fetch_fits_to_ram_with_status(url_or_path):
         return io.BytesIO(raw_bytes), ""
 
     if len(err_info) == 0:
-        err_info = "invalid FITS payload (" + str(buf_size) + " bytes)"
+        err_info = "rc=0, http=" + str(http_code) + ", invalid FITS payload (" + str(buf_size) + " bytes)"
     return None, err_info
 
 
@@ -1050,35 +1264,28 @@ def _head_content_length(url_str, timeout_sec=8):
     if (not clean_u.startswith("https://")) and (not clean_u.startswith("http://")):
         return 0
 
-    t_str = str(max(2, int(timeout_sec)))
-    cmd = [
-        "curl",
-        "-sI",
-        "-L",
-        "--connect-timeout",
-        t_str,
-        "--max-time",
-        t_str,
-        clean_u
-    ]
-    try:
-        proc = run_curl_with_dns_fallback(cmd, int(timeout_sec), text_mode=True)
-        if proc.returncode != 0:
-            return 0
-        hdr_txt = _decode_proc_text(proc.stdout)
-        if len(hdr_txt.strip()) == 0:
-            hdr_txt = _decode_proc_text(proc.stderr)
-        cl_val = 0
-        for h_line in hdr_txt.splitlines():
-            if ":" in h_line:
-                h_k, h_v = h_line.split(":", 1)
-                if h_k.strip().lower() == "content-length":
-                    raw_num = h_v.strip()
-                    if raw_num.isdigit():
-                        cl_val = int(raw_num)
-        return cl_val
-    except Exception:
+    safe_t = max(2, int(timeout_sec))
+    res = fetch_url_resilient(
+        clean_u,
+        connect_timeout=min(6, safe_t),
+        max_time=safe_t,
+        head_only=True,
+        text_mode=True
+    )
+    if int(res.get("rc", -1)) != 0:
         return 0
+    hdr_txt = str(res.get("headers", ""))
+    if len(hdr_txt.strip()) == 0:
+        hdr_txt = str(res.get("text", ""))
+    cl_val = 0
+    for h_line in hdr_txt.splitlines():
+        if ":" in h_line:
+            h_k, h_v = h_line.split(":", 1)
+            if h_k.strip().lower() == "content-length":
+                raw_num = h_v.strip()
+                if raw_num.isdigit():
+                    cl_val = int(raw_num)
+    return cl_val
 
 
 def _save_toi_cache_atomic(cache_file, csv_text):
@@ -1098,22 +1305,27 @@ def _save_toi_cache_atomic(cache_file, csv_text):
         return False
 
 
-def _load_fresh_toi_cache(cache_file, limit, ttl_hours=TOI_CACHE_TTL_HOURS):
+def _load_toi_cache_rows(cache_file, limit=None, max_age_hours=TOI_CACHE_TTL_HOURS):
     if not cache_file or (not os.path.isfile(cache_file)):
         return []
     try:
-        age_sec = time.time() - os.path.getmtime(cache_file)
-        ttl_sec = max(0.0, float(ttl_hours) * 3600.0)
-        if age_sec >= ttl_sec:
-            return []
+        if max_age_hours is not None:
+            age_sec = time.time() - os.path.getmtime(cache_file)
+            ttl_sec = max(0.0, float(max_age_hours) * 3600.0)
+            if age_sec >= ttl_sec:
+                return []
         f_in = open(cache_file, "r", encoding="utf-8", errors="replace")
         csv_text = f_in.read()
         f_in.close()
-        parsed = _parse_exofop_toi_csv_rows(csv_text, limit=limit)
+        parsed = _parse_exofop_toi_csv_rows(csv_text, limit=limit, source_tag="cache")
         return parsed
     except Exception as read_err:
         _log_telemetry("Failed to read TOI cache (" + str(cache_file) + "): " + str(read_err))
         return []
+
+
+def _load_fresh_toi_cache(cache_file, limit, ttl_hours=TOI_CACHE_TTL_HOURS):
+    return _load_toi_cache_rows(cache_file, limit=limit, max_age_hours=ttl_hours)
 
 
 def _select_toi_rows_with_order(all_rows, safe_limit, offset=0, order="forward", skip_targets=None, scan_meta=None):
@@ -1171,137 +1383,31 @@ def _select_toi_rows_with_order(all_rows, safe_limit, offset=0, order="forward",
     return selected
 
 
-def _fetch_exofop_toi_catalog(
-    limit=20,
-    source_url="",
-    cache_path=None,
-    ttl_hours=TOI_CACHE_TTL_HOURS,
-    offset=0,
-    order="forward",
-    skip_targets=None,
-    scan_meta=None
-):
-    safe_limit = max(1, int(limit))
-    cache_file = _resolve_toi_cache_path(cache_path)
-    need_full = (
-        int(offset) > 0
-        or str(order).strip().lower() == "reverse"
-        or (skip_targets is not None and len(skip_targets) > 0)
-        or (scan_meta is not None)
-    )
-    if need_full:
-        cache_read_limit = None
-    else:
-        cache_read_limit = safe_limit
-
-    # Step 1: Return cached TOIs immediately when cache exists within 24-hour TTL
-    cached_rows = _load_fresh_toi_cache(cache_file, cache_read_limit, ttl_hours=ttl_hours)
-    if len(cached_rows) > 0:
-        selected = _select_toi_rows_with_order(
-            cached_rows,
-            safe_limit,
-            offset=offset,
-            order=order,
-            skip_targets=skip_targets,
-            scan_meta=scan_meta
-        )
-        _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=cache)")
-        return selected
-
-    # Step 2: Download ExoFOP-TESS TOI CSV via centralized DoH curl runner
-    target_url = str(source_url).strip()
-    if (not target_url.startswith("https://")) and (not target_url.startswith("http://")):
-        target_url = EXOFOP_TOI_CSV_URL
-
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "-D",
-        "/dev/stderr",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "20",
-        target_url
-    ]
-    try:
-        proc = run_curl_with_dns_fallback(cmd, 20, text_mode=False)
-        rc = int(proc.returncode)
-        http_code = _extract_http_status_from_headers(proc.stderr)
-        csv_text = _decode_proc_text(proc.stdout)
-        if rc == 0 and (http_code == 0 or http_code < 400) and len(csv_text.strip()) > 0:
-            live_rows = _parse_exofop_toi_csv_rows(csv_text, limit=cache_read_limit)
-            if len(live_rows) > 0:
-                _save_toi_cache_atomic(cache_file, csv_text)
-                selected = _select_toi_rows_with_order(
-                    live_rows,
-                    safe_limit,
-                    offset=offset,
-                    order=order,
-                    skip_targets=skip_targets,
-                    scan_meta=scan_meta
-                )
-                _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=live)")
-                return selected
-            _log_telemetry(
-                "ExoFOP TOI fetch failed (curl exit "
-                + str(rc)
-                + ", http="
-                + str(http_code)
-                + ", empty or invalid CSV)"
-            )
-        else:
-            _log_telemetry(
-                "ExoFOP TOI fetch failed (curl exit "
-                + str(rc)
-                + ", http="
-                + str(http_code)
-                + ")"
-            )
-    except Exception as err:
-        _log_telemetry("ExoFOP TOI fetch failed (exception: " + str(err) + ")")
-
-    # Step 3: Fall back to verified offline catalog when live fetch fails
-    fallback_all = get_verified_toi_fallback()
-    selected_fb = _select_toi_rows_with_order(
-        fallback_all,
-        safe_limit,
-        offset=offset,
-        order=order,
-        skip_targets=skip_targets,
-        scan_meta=scan_meta
-    )
-    _log_telemetry("TOI catalog loaded: " + str(len(selected_fb)) + " targets (source=fallback)")
-    return selected_fb
-
-
 # ---------------------------------------------------------------------
-# NAME: ExoFOP TOI Target Catalog Loader
-# FORMULA: cache_age < 24h -> cache; else curl(20s, DoH) -> atomic tmp+replace
-# WHAT IT DOES: Loads TOI host targets from 24h CSV cache, live ExoFOP, or fallback
-# HOW IT HELPS: Eliminates 52-second TOI waits on mobile data and logs curl errors
+# NAME: Primary NASA TAP + Secondary ExoFOP TOI Catalog Loader
+# FORMULA: fresh cache (>=20) -> NASA TAP (6s/15s) -> ExoFOP (5s/10s) -> local cache (>=20) -> []
+# WHAT IT DOES: Loads live TOI host targets from NASA TAP first, ExoFOP second, or local cache
+# HOW IT HELPS: Fixes ExoFOP exit 28 timeouts and blocks fake 3-TIC fallback on live scans
 # QUANTITIES:
 #   limit      : Maximum number of TOI rows to return (integer)
-#   offline    : Use vetted fallback catalog when True (boolean)
+#   offline    : Use vetted 3-TIC benchmark catalog ONLY when True (boolean)
 #   cache_path : Optional override path for TOI CSV cache (string or None)
-#   targets    : List of TOI dictionaries with consistent TIC and orbit values
+#   targets    : List of TOI dictionaries or empty list when live sources and cache fail
 # ---------------------------------------------------------------------
-def fetch_toi_target_catalog(
+def fetch_toi_catalog(
     limit=20,
     offline=False,
     cache_path=None,
     offset=0,
     order="forward",
     skip_targets=None,
-    scan_meta=None
+    scan_meta=None,
+    exofop_url=""
 ):
-    # Step 1: Validate target limit count
     safe_limit = int(limit)
     if safe_limit <= 0:
         safe_limit = 1
 
-    # Step 2: Return verified fallback catalog immediately when offline
     if offline:
         fallback_catalog = get_verified_toi_fallback()
         targets = _select_toi_rows_with_order(
@@ -1315,10 +1421,130 @@ def fetch_toi_target_catalog(
         _log_telemetry("TOI catalog loaded: " + str(len(targets)) + " targets (source=fallback)")
         return targets
 
-    # Step 3: Load from fresh 24-hour CSV cache or live ExoFOP download
-    return _fetch_exofop_toi_catalog(
-        limit=safe_limit,
-        source_url=EXOFOP_TOI_CSV_URL,
+    cache_file = _resolve_toi_cache_path(cache_path)
+
+    # Step 1: Use fresh (<24h) local cache when it contains >= 20 valid TOIs
+    fresh_rows = _load_toi_cache_rows(cache_file, limit=None, max_age_hours=TOI_CACHE_TTL_HOURS)
+    if len(fresh_rows) >= 20:
+        selected = _select_toi_rows_with_order(
+            fresh_rows,
+            safe_limit,
+            offset=offset,
+            order=order,
+            skip_targets=skip_targets,
+            scan_meta=scan_meta
+        )
+        _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=cache)")
+        return selected
+
+    # Step 2: Query NASA Exoplanet Archive TAP FIRST using IPv4 resilient transport
+    res_tap = fetch_url_resilient(
+        NASA_TAP_TOI_CSV_URL,
+        connect_timeout=6,
+        max_time=15,
+        text_mode=True
+    )
+    if res_tap.get("ok"):
+        tap_csv = str(res_tap.get("text", ""))
+        tap_rows = _parse_exofop_toi_csv_rows(tap_csv, limit=None, source_tag="nasa_tap")
+        if len(tap_rows) > 0:
+            _save_toi_cache_atomic(cache_file, tap_csv)
+            selected = _select_toi_rows_with_order(
+                tap_rows,
+                safe_limit,
+                offset=offset,
+                order=order,
+                skip_targets=skip_targets,
+                scan_meta=scan_meta
+            )
+            _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=live)")
+            return selected
+        _log_telemetry("NASA TAP TOI fetch failed (empty or invalid CSV)")
+    else:
+        _log_telemetry("NASA TAP TOI fetch failed (" + str(res_tap.get("error", "")) + ")")
+
+    # Step 3: Try ExoFOP ONLY when NASA TAP fails
+    target_exo = str(exofop_url or "").strip()
+    if (not target_exo.startswith("https://")) and (not target_exo.startswith("http://")):
+        target_exo = EXOFOP_TOI_CSV_URL
+    res_exo = fetch_url_resilient(
+        target_exo,
+        connect_timeout=5,
+        max_time=10,
+        text_mode=True
+    )
+    if res_exo.get("ok"):
+        exo_csv = str(res_exo.get("text", ""))
+        exo_rows = _parse_exofop_toi_csv_rows(exo_csv, limit=None, source_tag="exofop_csv")
+        if len(exo_rows) > 0:
+            _save_toi_cache_atomic(cache_file, exo_csv)
+            selected = _select_toi_rows_with_order(
+                exo_rows,
+                safe_limit,
+                offset=offset,
+                order=order,
+                skip_targets=skip_targets,
+                scan_meta=scan_meta
+            )
+            _log_telemetry("TOI catalog loaded: " + str(len(selected)) + " targets (source=live)")
+            return selected
+        _log_telemetry("ExoFOP TOI fetch failed (empty or invalid CSV)")
+    else:
+        _log_telemetry("ExoFOP TOI fetch failed (" + str(res_exo.get("error", "")) + ")")
+
+    # Step 4: If both live sources fail, load local cache regardless of age if >= 20 targets
+    local_rows = _load_toi_cache_rows(cache_file, limit=None, max_age_hours=None)
+    if len(local_rows) >= 20:
+        selected = _select_toi_rows_with_order(
+            local_rows,
+            safe_limit,
+            offset=offset,
+            order=order,
+            skip_targets=skip_targets,
+            scan_meta=scan_meta
+        )
+        _log_telemetry("TOI catalog loaded from local cache (" + str(len(selected)) + " targets)")
+        return selected
+
+    # Step 5: Never use the 3 hardcoded fallback TICs when offline=False
+    _log_telemetry("Error: Live TOI catalogs unreachable; scan stopped without fallback.")
+    return []
+
+
+def _fetch_exofop_toi_catalog(
+    limit=20,
+    source_url="",
+    cache_path=None,
+    ttl_hours=TOI_CACHE_TTL_HOURS,
+    offset=0,
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
+    return fetch_toi_catalog(
+        limit=limit,
+        offline=False,
+        cache_path=cache_path,
+        offset=offset,
+        order=order,
+        skip_targets=skip_targets,
+        scan_meta=scan_meta,
+        exofop_url=source_url
+    )
+
+
+def fetch_toi_target_catalog(
+    limit=20,
+    offline=False,
+    cache_path=None,
+    offset=0,
+    order="forward",
+    skip_targets=None,
+    scan_meta=None
+):
+    return fetch_toi_catalog(
+        limit=limit,
+        offline=offline,
         cache_path=cache_path,
         offset=offset,
         order=order,
@@ -1532,24 +1758,17 @@ def fetch_sector_manifest_slice(
             }
         }
         post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
-        cmd_caom = [
-            "curl",
-            "-s",
-            "-L",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "12",
-            "-X",
-            "POST",
-            "-d",
-            post_body,
-            "https://mast.stsci.edu/api/v0/invoke"
-        ]
         try:
-            proc_caom = run_curl_with_dns_fallback(cmd_caom, 12, text_mode=True)
-            if proc_caom.returncode == 0 and proc_caom.stdout and len(proc_caom.stdout.strip()) > 0:
-                payload = json.loads(proc_caom.stdout)
+            res_caom = fetch_url_resilient(
+                "https://mast.stsci.edu/api/v0/invoke",
+                connect_timeout=6,
+                max_time=12,
+                post_data=post_body,
+                text_mode=True
+            )
+            caom_txt = str(res_caom.get("text", "")).strip()
+            if res_caom.get("ok") and len(caom_txt) > 0:
+                payload = json.loads(caom_txt)
                 caom_rows = payload.get("data", [])
                 caom_parsed = []
                 seen_tics = set()
@@ -1674,34 +1893,17 @@ def _query_mast_caom_tess_lc_rows(tic_num, timeout_sec=15):
     }
     post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
     safe_t = max(2, int(timeout_sec))
-    timeout_str = str(safe_t)
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "-D",
-        "/dev/stderr",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        timeout_str,
-        "-X",
-        "POST",
-        "-d",
-        post_body,
-        "https://mast.stsci.edu/api/v0/invoke"
-    ]
 
-    try:
-        proc = run_curl_with_dns_fallback(cmd, safe_t, text_mode=False)
-        rc = int(proc.returncode)
-        http_code = _extract_http_status_from_headers(proc.stderr)
-        raw_txt = _decode_proc_text(proc.stdout).strip()
-    except Exception as err:
-        err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (exception: " + str(err) + ")"
-        LAST_MAST_ERROR = err_msg
-        _log_telemetry(err_msg)
-        return None
+    res = fetch_url_resilient(
+        "https://mast.stsci.edu/api/v0/invoke",
+        connect_timeout=min(6, safe_t),
+        max_time=safe_t,
+        post_data=post_body,
+        text_mode=False
+    )
+    rc = int(res.get("rc", -1))
+    http_code = int(res.get("http_code", 0))
+    raw_txt = str(res.get("text", "")).strip()
 
     if rc != 0 or http_code >= 400:
         err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (rc=" + str(rc) + ", http=" + str(http_code) + ")"
@@ -1814,7 +2016,16 @@ def resolve_tic_fits_url(tic_id, preferred_sector=0):
     return best_url
 
 
-def _parse_exofop_toi_csv_rows(csv_text, limit=20):
+def _first_nonempty_csv_cell(row, keys):
+    for key_name in keys:
+        if key_name in row:
+            val = row.get(key_name)
+            if val is not None and len(str(val).strip()) > 0:
+                return val
+    return None
+
+
+def _parse_exofop_toi_csv_rows(csv_text, limit=20, source_tag="exofop_csv"):
     targets = []
     if not csv_text or len(csv_text.strip()) == 0:
         return targets
@@ -1831,12 +2042,17 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
     for row in reader:
         if not isinstance(row, dict):
             continue
-        tid_raw = str(row.get("TIC ID", row.get("tid", ""))).strip()
+        tid_cell = _first_nonempty_csv_cell(row, ("TIC ID", "tid", "tic_id"))
+        if tid_cell is None:
+            continue
+        tid_raw = str(tid_cell).strip().replace("TIC", "").replace("_", "").strip()
+        if tid_raw.endswith(".0"):
+            tid_raw = tid_raw[:-2]
         if not tid_raw.isdigit():
             continue
-        period_val = safe_float_cell(row.get("Period (days)", row.get("pl_orbper")), -1.0)
-        mid_val = safe_float_cell(row.get("Epoch (BJD)", row.get("pl_tranmid")), -1.0)
-        durh_val = safe_float_cell(row.get("Duration (hours)", row.get("pl_trandurh")), -1.0)
+        period_val = safe_float_cell(_first_nonempty_csv_cell(row, ("Period (days)", "pl_orbper")), -1.0)
+        mid_val = safe_float_cell(_first_nonempty_csv_cell(row, ("Epoch (BJD)", "pl_tranmid")), -1.0)
+        durh_val = safe_float_cell(_first_nonempty_csv_cell(row, ("Duration (hours)", "pl_trandurh")), -1.0)
         if period_val <= config.TOLERANCE_ZERO or durh_val <= config.TOLERANCE_ZERO or mid_val < 0.0:
             continue
         if mid_val > 2450000.0:
@@ -1844,9 +2060,9 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
         else:
             epoch_btjd = mid_val
 
-        dep_ppm = safe_float_cell(row.get("Depth (ppm)", row.get("pl_trandep")), 1000.0)
-        raw_ra = row.get("RA", row.get("ra"))
-        raw_dec = row.get("Dec", row.get("dec"))
+        dep_ppm = safe_float_cell(_first_nonempty_csv_cell(row, ("Depth (ppm)", "pl_trandep")), 1000.0)
+        raw_ra = _first_nonempty_csv_cell(row, ("RA", "ra"))
+        raw_dec = _first_nonempty_csv_cell(row, ("Dec", "dec"))
         if raw_ra is not None and ":" in str(raw_ra):
             ra_deg = _hms_to_deg(raw_ra)
         else:
@@ -1855,12 +2071,23 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
             dec_deg = _dms_to_deg(raw_dec)
         else:
             dec_deg = safe_float_cell(raw_dec, 0.0)
-        teff_k = vetting.sanitize_teff_k(safe_float_cell(row.get("Stellar Eff Temp (K)", row.get("st_teff")), 0.0))
-        rstar_sun = vetting.sanitize_stellar_radius(safe_float_cell(row.get("Stellar Radius (R_Sun)", row.get("st_rad")), 0.0))
-        disp_str = str(row.get("TFOPWG Disposition", row.get("tfopwg_disp", "PC"))).strip()
+        teff_k = vetting.sanitize_teff_k(
+            safe_float_cell(_first_nonempty_csv_cell(row, ("Stellar Eff Temp (K)", "st_teff")), 0.0)
+        )
+        rstar_sun = vetting.sanitize_stellar_radius(
+            safe_float_cell(_first_nonempty_csv_cell(row, ("Stellar Radius (R_Sun)", "st_rad")), 0.0)
+        )
+        disp_cell = _first_nonempty_csv_cell(row, ("TFOPWG Disposition", "tfopwg_disp"))
+        if disp_cell is not None:
+            disp_str = str(disp_cell).strip()
+        else:
+            disp_str = "PC"
         if len(disp_str) == 0:
             disp_str = "PC"
-        toi_val = str(row.get("TOI", row.get("toi", ""))).strip()
+        toi_cell = _first_nonempty_csv_cell(row, ("TOI", "toi"))
+        if toi_cell is None:
+            continue
+        toi_val = str(toi_cell).strip()
         if len(toi_val) == 0:
             continue
 
@@ -1878,7 +2105,7 @@ def _parse_exofop_toi_csv_rows(csv_text, limit=20):
                 "teff": teff_k,
                 "rstar": rstar_sun,
                 "disposition": disp_str,
-                "source": "exofop_csv"
+                "source": source_tag
             }
         )
         if (limit is not None) and (len(targets) >= int(limit)):
@@ -1996,20 +2223,21 @@ def fetch_toi_targets_for_dataset(
                     _log_telemetry("TOI catalog loaded: " + str(len(matched)) + " targets (source=live)")
                     return matched
 
-    # Step 2: Query attached ExoFOP-TESS live TOI CSV URL with 24h local cache
+    # Step 2: Query NASA TAP first with ExoFOP fallback and 24h local cache
     if "exofop.ipac.caltech.edu" in clean_ds and "download_toi.php" in clean_ds:
-        return _fetch_exofop_toi_catalog(
+        return fetch_toi_catalog(
             limit=safe_limit,
-            source_url=clean_ds,
+            offline=False,
             cache_path=cache_path,
             offset=offset,
             order=order,
             skip_targets=skip_targets,
-            scan_meta=scan_meta
+            scan_meta=scan_meta,
+            exofop_url=clean_ds
         )
 
-    # Step 3: Fall back to cached or live ExoFOP-TESS TOI catalog
-    return fetch_toi_target_catalog(
+    # Step 3: Fall back to NASA TAP primary -> ExoFOP -> local TOI cache
+    return fetch_toi_catalog(
         limit=safe_limit,
         offline=False,
         cache_path=cache_path,
@@ -2040,37 +2268,31 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
         + "?request=doQuery&lang=adql&format=json&query="
         + encoded_q
     )
-    timeout_str = str(int(timeout_s))
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "-D",
-        "/dev/stderr",
-        "--connect-timeout",
-        timeout_str,
-        "--max-time",
-        timeout_str,
-        full_url
-    ]
+    safe_t = max(2, int(timeout_s))
 
-    # Step 2: Execute bounded curl call with bounded retries on network timeout
+    # Step 2: Execute bounded resilient curl call with retries on network timeout
     attempts = max(1, int(max_retries))
     last_err = ""
     body_snippet = ""
     for _ in range(attempts):
         try:
-            proc = run_curl_with_dns_fallback(cmd, int(timeout_s), text_mode=True)
-            http_code = _extract_http_status_from_headers(proc.stderr)
-            out_txt = _decode_proc_text(proc.stdout).strip()
+            res = fetch_url_resilient(
+                full_url,
+                connect_timeout=min(6, safe_t),
+                max_time=safe_t,
+                text_mode=True
+            )
+            rc = int(res.get("rc", -1))
+            http_code = int(res.get("http_code", 0))
+            out_txt = str(res.get("text", "")).strip()
             body_snippet = out_txt.replace("\r", " ").replace("\n", " ")[:160]
-            if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt) > 0:
+            if res.get("ok") and len(out_txt) > 0:
                 payload = json.loads(out_txt)
                 if isinstance(payload, dict) and "data" in payload:
                     return payload
-                last_err = "missing data key (rc=" + str(proc.returncode) + ", http=" + str(http_code) + ")"
+                last_err = "missing data key (rc=" + str(rc) + ", http=" + str(http_code) + ")"
             else:
-                last_err = "rc=" + str(proc.returncode) + ", http=" + str(http_code)
+                last_err = "rc=" + str(rc) + ", http=" + str(http_code)
                 if http_code >= 400 and http_code < 500:
                     break
         except Exception as tap_err:
@@ -2346,31 +2568,23 @@ def query_exofop_tess(tic_id, period_d=0.0):
 
     cand_p = _parse_pos_float(period_d)
     url = "https://exofop.ipac.caltech.edu/tess/target.php?id=" + str(tic_num)
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "-D",
-        "/dev/stderr",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "10",
-        url
-    ]
 
-    # Step 2: Fetch ExoFOP target page via curl with two bounded attempts
+    # Step 2: Fetch ExoFOP target page via resilient IPv4 transport
     raw_text = ""
     last_exo_err = ""
     for _ in range(2):
         try:
-            proc = run_curl_with_dns_fallback(cmd, 10, text_mode=True)
-            http_code = _extract_http_status_from_headers(proc.stderr)
-            out_txt = _decode_proc_text(proc.stdout)
-            if proc.returncode == 0 and (http_code == 0 or http_code < 400) and len(out_txt.strip()) > 0:
+            res_exo = fetch_url_resilient(
+                url,
+                connect_timeout=6,
+                max_time=10,
+                text_mode=True
+            )
+            out_txt = str(res_exo.get("text", ""))
+            if res_exo.get("ok") and len(out_txt.strip()) > 0:
                 raw_text = out_txt
                 break
-            last_exo_err = "rc=" + str(proc.returncode) + ", http=" + str(http_code)
+            last_exo_err = "rc=" + str(res_exo.get("rc", -1)) + ", http=" + str(res_exo.get("http_code", 0))
         except Exception as exo_err:
             last_exo_err = str(exo_err)
 
@@ -2651,33 +2865,22 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count, provenance_list=N
         }
     }
     post_body = "request=" + urllib.parse.quote(json.dumps(req_obj))
-    cmd = [
-        "curl",
-        "-s",
-        "-L",
-        "-D",
-        "/dev/stderr",
-        "--connect-timeout",
-        "6",
-        "--max-time",
-        "6",
-        "-X",
-        "POST",
-        "-d",
-        post_body,
-        "https://mast.stsci.edu/api/v0/invoke"
-    ]
     rows_out = []
     try:
-        proc = run_curl_with_dns_fallback(cmd, 6, text_mode=True)
-        http_code = _extract_http_status_from_headers(proc.stderr)
-        out_txt = _decode_proc_text(proc.stdout).strip()
-        if proc.returncode != 0 or http_code >= 400:
+        res_hlsp = fetch_url_resilient(
+            "https://mast.stsci.edu/api/v0/invoke",
+            connect_timeout=6,
+            max_time=12,
+            post_data=post_body,
+            text_mode=True
+        )
+        out_txt = str(res_hlsp.get("text", "")).strip()
+        if not res_hlsp.get("ok"):
             _log_telemetry(
                 "MAST HLSP CAOM query failed (rc="
-                + str(proc.returncode)
+                + str(res_hlsp.get("rc", -1))
                 + ", http="
-                + str(http_code)
+                + str(res_hlsp.get("http_code", 0))
                 + ")"
             )
             return []
@@ -3403,33 +3606,22 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
     used_ews_url = candidate_urls[0]
     err_msgs = []
     for cand_url in candidate_urls:
-        cmd = [
-            "curl",
-            "-s",
-            "-L",
-            "-D",
-            "/dev/stderr",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "15",
-            cand_url
-        ]
         try:
-            proc = run_curl_with_dns_fallback(cmd, 15, text_mode=False)
-            http_code = _extract_http_status_from_headers(proc.stderr)
-            raw_out = proc.stdout
-            if isinstance(raw_out, bytes):
-                out_str = raw_out.decode("latin1", errors="replace")
-            elif raw_out is not None:
-                out_str = str(raw_out)
-            else:
-                out_str = ""
-            if proc.returncode == 0 and len(out_str) > 0 and ("-BLG-" in out_str or "-blg-" in out_str):
+            res_ews = fetch_url_resilient(
+                cand_url,
+                connect_timeout=6,
+                max_time=15,
+                text_mode=False
+            )
+            rc_ews = int(res_ews.get("rc", -1))
+            http_code = int(res_ews.get("http_code", 0))
+            raw_bytes = res_ews.get("bytes", b"")
+            out_str = raw_bytes.decode("latin1", errors="replace")
+            if rc_ews == 0 and len(out_str) > 0 and ("-BLG-" in out_str or "-blg-" in out_str):
                 raw_html = out_str
                 used_ews_url = cand_url
                 break
-            err_tag = cand_url + " -> rc=" + str(proc.returncode)
+            err_tag = cand_url + " -> rc=" + str(rc_ews)
             if http_code > 0:
                 err_tag = err_tag + ", HTTP " + str(http_code)
             err_msgs.append(err_tag)
@@ -3765,37 +3957,25 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
         rem_budget = max(2.0, max_total_s - elapsed_s)
         req_max = min(12, max(2, int(rem_budget)))
         req_conn = min(6, req_max)
-        cmd = [
-            "curl",
-            "-s",
-            "-L",
-            "-D",
-            "/dev/stderr",
-            "--connect-timeout",
-            str(req_conn),
-            "--max-time",
-            str(req_max),
-            url
-        ]
         try:
-            proc = run_curl_with_dns_fallback(cmd, req_max, text_mode=False, budget_sec=rem_budget)
-            http_code = _extract_http_status_from_headers(proc.stderr)
-            raw_out = proc.stdout
-            if isinstance(raw_out, bytes):
-                out_txt = raw_out.decode("latin1", errors="replace")
-            elif raw_out is not None:
-                out_txt = str(raw_out)
-            else:
-                out_txt = ""
-            if proc.returncode == 0 and len(out_txt.strip()) > 0:
+            res_phot = fetch_url_resilient(
+                url,
+                connect_timeout=req_conn,
+                max_time=req_max,
+                text_mode=False,
+                budget_sec=rem_budget
+            )
+            rc_phot = int(res_phot.get("rc", -1))
+            http_code = int(res_phot.get("http_code", 0))
+            raw_bytes = res_phot.get("bytes", b"")
+            out_txt = raw_bytes.decode("latin1", errors="replace")
+            if rc_phot == 0 and len(out_txt.strip()) > 0:
                 hjd, flx, ferr, see_arr, sky_arr = parse_ogle_photometry_with_quality(out_txt)
                 if hjd is not None:
                     LAST_OGLE_ERROR = ""
                     LAST_OGLE_QUALITY = {"seeing": see_arr, "sky": sky_arr}
                     return hjd, flx, ferr, see_arr, sky_arr
-            err_msg = url + " -> rc=" + str(proc.returncode)
-            if http_code > 0:
-                err_msg = err_msg + ", HTTP " + str(http_code)
+            err_msg = "rc=" + str(rc_phot) + ", http=" + str(http_code) + " | " + url
             err_list.append(err_msg)
         except Exception as err_p:
             err_list.append(url + " -> " + str(err_p))

@@ -107,12 +107,110 @@ def _reap_finished_workers():
     _ACTIVE_WORKER_PROCS[:] = kept
 
 
-def is_worker_scan_active():
+# ---------------------------------------------------------------------
+# NAME: Worker Telemetry Log Path Resolver
+# FORMULA: paths = [WORKER_TELEMETRY_LOG, LOG_FILE]
+# WHAT IT DOES: Resolves telemetry log file paths with test directory isolation
+# HOW IT HELPS: Keeps watchdog warnings in the active log without test leaks
+# QUANTITIES:
+#   targets : Deduplicated telemetry file path list (list of strings)
+# ---------------------------------------------------------------------
+def _resolve_worker_telemetry_log_paths():
+    default_telem = os.path.abspath(os.path.join(config.DATA_DIR, "worker_telemetry.log"))
+    cur_telem = os.path.abspath(WORKER_TELEMETRY_LOG)
+    cur_state = os.path.abspath(STATE_JSON)
+    default_state = os.path.abspath(config.STATE_JSON)
+    targets = []
+    if cur_state != default_state:
+        if cur_telem != default_telem:
+            targets.append(cur_telem)
+        else:
+            state_dir = os.path.dirname(cur_state)
+            targets.append(os.path.join(state_dir, "worker_telemetry.log"))
+        cur_log = os.path.abspath(LOG_FILE)
+        default_log = os.path.abspath(config.LOG_FILE)
+        if cur_log != default_log and cur_log not in targets:
+            targets.append(cur_log)
+    else:
+        targets.append(cur_telem)
+        if LOG_FILE and len(str(LOG_FILE).strip()) > 0:
+            cur_log = os.path.abspath(LOG_FILE)
+            if cur_log not in targets:
+                targets.append(cur_log)
+    return targets
+
+
+# ---------------------------------------------------------------------
+# NAME: Dead Worker Telemetry Warning Writer
+# FORMULA: append("[HH:MM:SS IST] Warning: Worker process exited unexpectedly; state reset to idle.")
+# WHAT IT DOES: Appends an IST warning line when a crashed worker PID resets
+# HOW IT HELPS: Explains automatic idle recovery in the dashboard telemetry log
+# QUANTITIES:
+#   warn_line : Formatted IST warning log string (string)
+# ---------------------------------------------------------------------
+def _append_watchdog_warning():
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist_tz)
+    warn_line = (
+        "["
+        + now_ist.strftime("%H:%M:%S IST")
+        + "] Warning: Worker process exited unexpectedly; state reset to idle.\n"
+    )
+    for out_path in _resolve_worker_telemetry_log_paths():
+        try:
+            parent_dir = os.path.dirname(out_path)
+            if len(parent_dir) > 0:
+                os.makedirs(parent_dir, exist_ok=True)
+            f_out = open(out_path, "a", encoding="utf-8")
+            f_out.write(warn_line)
+            f_out.flush()
+            f_out.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------
+# NAME: Live Dead-PID Worker State Reconciler
+# FORMULA: if status == "running" and not is_pid_alive(pid): status = "idle"
+# WHAT IT DOES: Checks active worker PID liveness and resets stale running state
+# HOW IT HELPS: Prevents ghost running state when a worker dies unexpectedly
+# QUANTITIES:
+#   st           : Synchronized state dictionary with worker_alive (dict)
+#   worker_alive : True when worker status is running and PID is alive (bool)
+# ---------------------------------------------------------------------
+def _reconcile_worker_state():
     _reap_finished_workers()
     st = load_synchronized_state()
+    raw_status = str(st.get("status", "")).strip()
+    pid_val = st.get("pid")
+    worker_alive = False
+    if raw_status == "running" and pid_val is not None and (not isinstance(pid_val, bool)):
+        worker_alive = is_pid_alive(pid_val)
+        if not worker_alive:
+            st["status"] = "idle"
+            st["pid"] = None
+            st["current_target"] = "none"
+            st["last_update"] = get_ist_iso_timestamp()
+            state_dir = os.path.dirname(os.path.abspath(STATE_JSON))
+            if len(state_dir) > 0:
+                os.makedirs(state_dir, exist_ok=True)
+            tmp_path = STATE_JSON + ".watchdog.tmp"
+            f_out = open(tmp_path, "w", encoding="utf-8")
+            json.dump(st, f_out, indent=2)
+            f_out.close()
+            os.replace(tmp_path, STATE_JSON)
+            _append_watchdog_warning()
+
+    is_running_now = str(st.get("status", "")).strip() == "running"
+    st["worker_alive"] = bool(is_running_now and worker_alive)
+    return st
+
+
+def is_worker_scan_active():
+    st = _reconcile_worker_state()
     if str(st.get("status", "")).strip() != "running":
         return False
-    return is_pid_alive(st.get("pid"))
+    return bool(st.get("worker_alive", False))
 
 
 # ---------------------------------------------------------------------
@@ -465,6 +563,10 @@ def load_synchronized_state():
         st["skip_scanned"] = True
     if "doh_url" not in st:
         st["doh_url"] = ""
+    else:
+        raw_doh = str(st.get("doh_url", "")).strip()
+        if "[" in raw_doh or "]" in raw_doh or (len(raw_doh) > 0 and not raw_doh.startswith("https://")):
+            st["doh_url"] = ""
 
     iso_ist = get_ist_iso_timestamp()
     if "last_update" not in st or str(st["last_update"]).endswith("Z"):
@@ -619,6 +721,10 @@ def reconcile_startup_state():
             changed = True
 
     pref_doh = str(st.get("doh_url", "")).strip()
+    if "[" in pref_doh or "]" in pref_doh or (len(pref_doh) > 0 and not pref_doh.startswith("https://")):
+        st["doh_url"] = ""
+        pref_doh = ""
+        changed = True
     catalog_index.set_preferred_doh_url(pref_doh)
 
     if changed:
@@ -636,7 +742,7 @@ def reconcile_startup_state():
 
 # ---------------------------------------------------------------------
 # NAME: Concurrent Release Index Prefetcher
-# FORMULA: Executor(max_workers=4).submit(fetch_text_with_doh, url, 8)
+# FORMULA: Executor(max_workers=5).submit(fetch_text_with_doh, url, 8)
 # WHAT IT DOES: Probes SPOC, QLP, TGLC, OGLE, and TOI release URLs concurrently
 # HOW IT HELPS: Completes Sync Releases in under 15s and persists working doh_url
 # QUANTITIES:
@@ -652,10 +758,11 @@ def prefetch_sync_catalog_texts():
         catalog_index.QLP_INDEX_URL,
         catalog_index.TGLC_INDEX_URL,
         catalog_index.OGLE_EWS_URL,
+        catalog_index.NASA_TAP_TOI_CSV_URL,
         catalog_index.EXOFOP_TOI_CSV_URL
     )
     prefetched = {}
-    executor = ThreadPoolExecutor(max_workers=4)
+    executor = ThreadPoolExecutor(max_workers=5)
     try:
         future_map = {}
         for probe_url in sync_urls:
@@ -1053,7 +1160,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
         if resolved["offline"]:
             cmd.append("--offline")
 
-        proc = subprocess.Popen(cmd)
+        proc = subprocess.Popen(cmd, start_new_session=True)
         worker_pid = getattr(proc, "pid", None)
         if isinstance(worker_pid, int) and (not isinstance(worker_pid, bool)) and worker_pid > 1:
             _ACTIVE_WORKER_PROCS.append(proc)
@@ -1134,7 +1241,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
         # Route 2: Synchronized State and Status JSON endpoint
         elif p in ("/api/state", "/api/status"):
-            st = load_synchronized_state()
+            st = _reconcile_worker_state()
             state_bytes = json.dumps(st, indent=2).encode("utf-8")
             send_bytes_response(self, "application/json", state_bytes)
 
@@ -1353,6 +1460,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
                     ctype = "text/csv"
                 elif filename.endswith(".html"):
                     ctype = "text/html; charset=utf-8"
+                elif filename.endswith(".js"):
+                    ctype = "application/javascript; charset=utf-8"
+                elif filename.endswith(".json"):
+                    ctype = "application/json; charset=utf-8"
+                elif filename.endswith(".svg"):
+                    ctype = "image/svg+xml"
                 else:
                     ctype = "application/octet-stream"
                 self.send_response(200)

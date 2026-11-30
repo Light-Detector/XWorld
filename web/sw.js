@@ -1,7 +1,8 @@
-const CACHE_NAME = "xworlds-shell-v1";
+const CACHE_NAME = "xworlds-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
+  "/app.js",
   "/manifest.json",
   "/icon.svg"
 ];

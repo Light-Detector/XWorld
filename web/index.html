@@ -471,6 +471,10 @@
       var ordEl = document.getElementById("scan-order");
       var offEl = document.getElementById("scan-offset");
       if (!modeEl || !ordEl || !offEl) { return; }
+      var skipEl = document.getElementById("scan-skip-scanned");
+      if (skipEl && !skipEl.checked) {
+        return;
+      }
       var dsId = resolveCurrentDatasetId();
       var savedOff = getSavedOffsetForSelection(modeEl.value, dsId, ordEl.value);
       offEl.value = savedOff;
@@ -577,6 +581,10 @@
     }
 
     function applyInitialServerStateOnce(st) {
+      if (window._localFormRestored) {
+        formSyncedOnce = true;
+        return;
+      }
       if (!st || formSyncedOnce || userChangedMode || userChangedDataset) {
         return;
       }
@@ -659,11 +667,28 @@
             }
           }
 
+          if (!forceRefresh && window._pendingDatasetIdRestore) {
+            var wantDsId = window._pendingDatasetIdRestore;
+            var optsSaved = catalogOptions[curMode] || [];
+            for (var si = 0; si < optsSaved.length; si++) {
+              if (String(optsSaved[si].id) === String(wantDsId)) {
+                prefUrl = optsSaved[si].url || "";
+                prefSec = optsSaved[si].sector;
+                preserveSel = false;
+                break;
+              }
+            }
+            window._pendingDatasetIdRestore = "";
+          }
+
           if (!forceRefresh && initialServerState && !formSyncedOnce && !userChangedMode && !userChangedDataset) {
             applyInitialServerStateOnce(initialServerState);
           } else {
             populateDatasetDropdown(preserveSel, prefUrl, prefSec);
-            applySavedOffsetForSelection();
+            if (!window._suppressInitialOffsetSync) {
+              applySavedOffsetForSelection();
+            }
+            window._suppressInitialOffsetSync = false;
             renderSyncStatusBanner(catalogOptions);
           }
           if (btn) {
@@ -723,6 +748,12 @@
       userChangedMode = true;
       userChangedDataset = true;
       formSyncedOnce = true;
+      if (typeof window.saveScanFormToStorage === "function") {
+        window.saveScanFormToStorage();
+      }
+      if (typeof window.syncWakeLockForStatus === "function") {
+        window.syncWakeLockForStatus("running");
+      }
       var runBtn = document.getElementById("run-scan-btn");
       if (runBtn) {
         runBtn.disabled = true;
@@ -832,8 +863,8 @@
     }
 
     function refreshState() {
-      if (!serverAlive) { return; }
-      fetch("/api/status")
+      if (!serverAlive) { return Promise.resolve(); }
+      return fetch("/api/status")
         .then(function(r) { return r.json(); })
         .then(function(st) {
           var badge = document.getElementById("status-badge");
@@ -888,13 +919,16 @@
               .catch(function() {});
           }
           lastKnownWorkerStatus = newStatusStr;
+          if (typeof window.onWorkerStatusUpdated === "function") {
+            window.onWorkerStatusUpdated(st);
+          }
         })
         .catch(function() {});
     }
 
     function refreshLogs() {
-      if (!serverAlive) { return; }
-      fetch("/api/logs")
+      if (!serverAlive) { return Promise.resolve(); }
+      return fetch("/api/logs")
         .then(function(r) { return r.text(); })
         .then(function(txt) {
           var box = document.getElementById("worker-log");
@@ -1120,8 +1154,8 @@
     }
 
     function refreshCandidates() {
-      if (!serverAlive) { return; }
-      fetch("/api/candidates_json")
+      if (!serverAlive) { return Promise.resolve(); }
+      return fetch("/api/candidates_json")
         .then(function(r) { return r.json(); })
         .then(function(records) {
           cachedCandidateRecords = records || [];
@@ -1136,13 +1170,10 @@
       refreshCandidates();
     }
 
-    loadCatalogOptions(false);
-    refreshAll();
-    setInterval(refreshAll, 4000);
-
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(function() {});
     }
   </script>
+  <script src="/app.js"></script>
 </body>
 </html>
