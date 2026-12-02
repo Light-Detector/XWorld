@@ -442,6 +442,7 @@
     var latestReleasesSummary = null;
     var initialServerState = null;
     var lastKnownWorkerStatus = "idle";
+    var autoCheckedOfflineForMicro = false;
 
     function resolveCurrentDatasetId() {
       var entry = getSelectedDatasetEntry();
@@ -716,9 +717,23 @@
           userChangedMode = true;
           userChangedDataset = false;
           formSyncedOnce = true;
+          var offCheck = document.getElementById("scan-offline");
+          if (modeEl.value !== "microlensing" && autoCheckedOfflineForMicro && offCheck) {
+            offCheck.checked = false;
+            autoCheckedOfflineForMicro = false;
+            if (typeof window.saveScanFormToStorage === "function") {
+              window.saveScanFormToStorage();
+            }
+          }
           populateDatasetDropdown(false, "", null);
           applySavedOffsetForSelection();
           renderSyncStatusBanner(catalogOptions);
+        });
+      }
+      var offEl = document.getElementById("scan-offline");
+      if (offEl) {
+        offEl.addEventListener("change", function() {
+          autoCheckedOfflineForMicro = false;
         });
       }
       var dsEl = document.getElementById("datasetSelect");
@@ -751,9 +766,6 @@
       userChangedMode = true;
       userChangedDataset = true;
       formSyncedOnce = true;
-      if (typeof window.saveScanFormToStorage === "function") {
-        window.saveScanFormToStorage();
-      }
       if (typeof window.syncWakeLockForStatus === "function") {
         window.syncWakeLockForStatus("running");
       }
@@ -772,10 +784,19 @@
       var orderVal = document.getElementById("scan-order") ? document.getElementById("scan-order").value : "reverse";
       var skipScanned = document.getElementById("scan-skip-scanned") ? document.getElementById("scan-skip-scanned").checked : true;
       var customUrl = document.getElementById("custom-url").value.trim();
-      var offline = document.getElementById("scan-offline").checked;
+      var offEl = document.getElementById("scan-offline");
+      var offline = offEl ? offEl.checked : false;
       if (mode === "microlensing") {
+        if (offEl && !offEl.checked) {
+          autoCheckedOfflineForMicro = true;
+        }
         offline = true;
-        document.getElementById("scan-offline").checked = true;
+        if (offEl) {
+          offEl.checked = true;
+        }
+      }
+      if (typeof window.saveScanFormToStorage === "function") {
+        window.saveScanFormToStorage();
       }
 
       var payload = {
@@ -820,6 +841,9 @@
         .catch(function(err) {
           if (runBtn) {
             runBtn.disabled = false;
+          }
+          if (typeof window.syncWakeLockForStatus === "function") {
+            window.syncWakeLockForStatus("idle");
           }
           alert("Scan start failed: " + err);
         });
@@ -872,7 +896,10 @@
     function refreshState() {
       if (!serverAlive) { return Promise.resolve(); }
       return fetch("/api/status")
-        .then(function(r) { return r.json(); })
+        .then(function(r) {
+          if (!r.ok) { throw new Error("HTTP " + r.status); }
+          return r.json();
+        })
         .then(function(st) {
           var badge = document.getElementById("status-badge");
           var detail = document.getElementById("status-detail");
@@ -936,11 +963,16 @@
     function refreshLogs() {
       if (!serverAlive) { return Promise.resolve(); }
       return fetch("/api/logs")
-        .then(function(r) { return r.text(); })
+        .then(function(r) {
+          if (!r.ok) { throw new Error("HTTP " + r.status); }
+          return r.text();
+        })
         .then(function(txt) {
           var box = document.getElementById("worker-log");
-          box.textContent = txt;
-          box.scrollTop = box.scrollHeight;
+          if (box && box.textContent !== txt) {
+            box.textContent = txt;
+            box.scrollTop = box.scrollHeight;
+          }
         })
         .catch(function() {});
     }
@@ -1163,7 +1195,10 @@
     function refreshCandidates() {
       if (!serverAlive) { return Promise.resolve(); }
       return fetch("/api/candidates_json")
-        .then(function(r) { return r.json(); })
+        .then(function(r) {
+          if (!r.ok) { throw new Error("HTTP " + r.status); }
+          return r.json();
+        })
         .then(function(records) {
           cachedCandidateRecords = records || [];
           renderCandidateCards(cachedCandidateRecords);

@@ -316,12 +316,17 @@ def log_daemon_message(message):
         sys.stderr.flush()
     except Exception:
         pass
+    base_abs = os.path.abspath(BASE_DIR)
+    base_mounted = os.path.isdir(base_abs)
     for out_path in _resolve_worker_telemetry_log_paths():
         try:
-            parent_dir = os.path.dirname(out_path)
+            abs_out = os.path.abspath(out_path)
+            if (not base_mounted) and (abs_out == base_abs or abs_out.startswith(base_abs + os.sep)):
+                continue
+            parent_dir = os.path.dirname(abs_out)
             if len(parent_dir) > 0:
                 os.makedirs(parent_dir, exist_ok=True)
-            f_out = open(out_path, "a", encoding="utf-8")
+            f_out = open(abs_out, "a", encoding="utf-8")
             f_out.write(log_line + "\n")
             f_out.flush()
             f_out.close()
@@ -467,6 +472,7 @@ def start_idle_watchdog(httpd):
         return None
 
     stop_event = threading.Event()
+    base_dir_existed = os.path.isdir(BASE_DIR)
     if idle_timeout_sec >= _IDLE_WATCHDOG_CHECK_SEC:
         poll_sec = _IDLE_WATCHDOG_CHECK_SEC
     else:
@@ -475,6 +481,19 @@ def start_idle_watchdog(httpd):
     def _watchdog_loop():
         while not stop_event.is_set():
             if stop_event.wait(poll_sec):
+                return
+            # Stop orphaned daemon outside PRoot if project directory vanished.
+            if base_dir_existed and (not os.path.isdir(BASE_DIR)):
+                with _SHUTDOWN_LOCK:
+                    if stop_event.is_set():
+                        return
+                    log_daemon_message("Project directory vanished; shutting down orphaned exo_daemon.")
+                    remove_daemon_pid_files()
+                    stop_event.set()
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
                 return
             current_timeout = get_idle_timeout_seconds()
             if current_timeout <= 0.0:
@@ -1527,8 +1546,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
         # Route 1b: Android PWA Web Manifest, Service Worker, and App Icon
         elif p == "/manifest.json":
-            man_path = os.path.join(config.WEB_DIR, "manifest.json")
-            if os.path.exists(man_path):
+            man_path = None
+            for cand in (os.path.join(config.WEB_DIR, "manifest.json"), os.path.join(BASE_DIR, "web", "manifest.json")):
+                if cand and os.path.isfile(cand):
+                    man_path = cand
+                    break
+            if man_path:
                 f = open(man_path, "rb")
                 man_bytes = f.read()
                 f.close()
@@ -1537,8 +1560,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
             send_bytes_response(self, "application/manifest+json; charset=utf-8", man_bytes)
 
         elif p == "/sw.js":
-            sw_path = os.path.join(config.WEB_DIR, "sw.js")
-            if os.path.exists(sw_path):
+            sw_path = None
+            for cand in (os.path.join(config.WEB_DIR, "sw.js"), os.path.join(BASE_DIR, "web", "sw.js")):
+                if cand and os.path.isfile(cand):
+                    sw_path = cand
+                    break
+            if sw_path:
                 f = open(sw_path, "rb")
                 sw_bytes = f.read()
                 f.close()
@@ -1547,8 +1574,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
             send_bytes_response(self, "application/javascript; charset=utf-8", sw_bytes)
 
         elif p == "/icon.svg":
-            icon_path = os.path.join(config.WEB_DIR, "icon.svg")
-            if os.path.exists(icon_path):
+            icon_path = None
+            for cand in (os.path.join(config.WEB_DIR, "icon.svg"), os.path.join(BASE_DIR, "web", "icon.svg")):
+                if cand and os.path.isfile(cand):
+                    icon_path = cand
+                    break
+            if icon_path:
                 f = open(icon_path, "rb")
                 icon_bytes = f.read()
                 f.close()
@@ -1726,16 +1757,14 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 filename = "index.html"
             if filename.startswith("exports/"):
                 filename = filename[len("exports/"):]
-            export_path = os.path.join(config.EXPORTS_DIR, filename)
-            data_path = os.path.join(config.DATA_DIR, filename)
-            web_path = os.path.join(config.WEB_DIR, filename)
+
             target_path = None
-            if os.path.exists(export_path) and os.path.isfile(export_path):
-                target_path = export_path
-            elif os.path.exists(data_path) and os.path.isfile(data_path):
-                target_path = data_path
-            elif os.path.exists(web_path) and os.path.isfile(web_path):
-                target_path = web_path
+            for base_dir_cand in (config.EXPORTS_DIR, config.DATA_DIR, config.WEB_DIR):
+                root_abs = os.path.abspath(base_dir_cand)
+                cand_abs = os.path.abspath(os.path.join(root_abs, filename))
+                if cand_abs.startswith(root_abs + os.sep) and os.path.isfile(cand_abs):
+                    target_path = cand_abs
+                    break
 
             if target_path:
                 if filename.endswith(".png"):
@@ -1797,9 +1826,16 @@ def run_daemon_server():
     server = HTTPServer(("127.0.0.1", port_val), ExoHandler)
     touch_activity_timestamp()
     stop_event = start_idle_watchdog(server)
+
+    def _handle_sigterm(signum, frame):
+        raise SystemExit(0)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         server.serve_forever()
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         if stop_event is not None:
             stop_event.set()
         try:

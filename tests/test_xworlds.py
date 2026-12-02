@@ -4659,6 +4659,301 @@ class TestXWorldsPipeline(unittest.TestCase):
                 exo_daemon.LOCAL_PID_WORKER = orig_local_wpid
                 exo_daemon.PID_WORKER = orig_tmp_wpid
 
+    def test_watchdog_shuts_down_when_base_dir_vanishes(self):
+        """Verify orphaned daemon exits when BASE_DIR disappears even while activity stays fresh."""
+        import threading
+        import time
+        from http.server import HTTPServer
+
+        orig_base = exo_daemon.BASE_DIR
+        orig_state = exo_daemon.STATE_JSON
+        orig_log = exo_daemon.LOG_FILE
+        orig_telem = exo_daemon.WORKER_TELEMETRY_LOG
+        orig_local_pid = exo_daemon.LOCAL_PID_DAEMON
+        orig_tmp_pid = exo_daemon.PID_DAEMON
+        orig_env_timeout = os.environ.get("EXO_IDLE_TIMEOUT_SEC")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            vanishing_base = os.path.join(tmp_d, "mounted_repo")
+            os.makedirs(vanishing_base, exist_ok=True)
+            local_pid_p = os.path.join(tmp_d, ".exo_daemon.pid")
+            tmp_pid_p = os.path.join(tmp_d, "tmp_exo_daemon.pid")
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            telem_p = os.path.join(tmp_d, "worker_telemetry.log")
+            with open(local_pid_p, "w", encoding="utf-8") as fp:
+                fp.write(str(os.getpid()))
+
+            exo_daemon.BASE_DIR = vanishing_base
+            exo_daemon.STATE_JSON = os.path.join(tmp_d, "state.json")
+            exo_daemon.LOG_FILE = log_p
+            exo_daemon.WORKER_TELEMETRY_LOG = telem_p
+            exo_daemon.LOCAL_PID_DAEMON = local_pid_p
+            exo_daemon.PID_DAEMON = tmp_pid_p
+            os.environ["EXO_IDLE_TIMEOUT_SEC"] = "1"
+            exo_daemon.LAST_ACTIVITY_TIME = time.monotonic() + 300.0
+
+            httpd = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            stop_evt = None
+            try:
+                stop_evt = exo_daemon.start_idle_watchdog(httpd)
+                self.assertIsNotNone(stop_evt)
+                os.rmdir(vanishing_base)
+                t_srv.join(timeout=4.0)
+                self.assertFalse(t_srv.is_alive(), "Orphaned daemon did not shut down after BASE_DIR vanished.")
+                self.assertFalse(os.path.exists(local_pid_p))
+                with open(telem_p, "r", encoding="utf-8") as ft:
+                    self.assertIn("Project directory vanished; shutting down orphaned exo_daemon.", ft.read())
+            finally:
+                if stop_evt is not None:
+                    stop_evt.set()
+                if t_srv.is_alive():
+                    httpd.shutdown()
+                    t_srv.join(timeout=3)
+                httpd.server_close()
+                exo_daemon.BASE_DIR = orig_base
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.LOG_FILE = orig_log
+                exo_daemon.WORKER_TELEMETRY_LOG = orig_telem
+                exo_daemon.LOCAL_PID_DAEMON = orig_local_pid
+                exo_daemon.PID_DAEMON = orig_tmp_pid
+                if orig_env_timeout is None:
+                    os.environ.pop("EXO_IDLE_TIMEOUT_SEC", None)
+                else:
+                    os.environ["EXO_IDLE_TIMEOUT_SEC"] = orig_env_timeout
+
+    def test_daemon_static_route_confinement_and_scripts_audit(self):
+        """Verify static routes, path traversal protection, and lifecycle script checks."""
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+
+        httpd = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+        port = httpd.server_address[1]
+        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        base = "http://127.0.0.1:" + str(port)
+        try:
+            for path_item, min_len in (("/", 40000), ("/index.html", 40000), ("/app.js", 1000), ("/sw.js", 500)):
+                resp = urllib.request.urlopen(base + path_item, timeout=5)
+                self.assertEqual(resp.status, 200)
+                body = resp.read()
+                self.assertGreater(len(body), min_len, path_item)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                urllib.request.urlopen(base + "/../../etc/passwd", timeout=5)
+            self.assertEqual(ctx_trav.exception.code, 404)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        with open(os.path.join(BASE_DIR, "run_exo.sh"), "r", encoding="utf-8") as fr:
+            run_txt = fr.read()
+        self.assertIn("--foreground", run_txt)
+        self.assertIn("stop_exo.sh", run_txt)
+
+        with open(os.path.join(BASE_DIR, "start_exo.sh"), "r", encoding="utf-8") as fs:
+            start_txt = fs.read()
+        self.assertIn("size_download", start_txt)
+        self.assertIn("1024", start_txt)
+        self.assertIn("stop_exo.sh", start_txt)
+
+        with open(os.path.join(BASE_DIR, "stop_exo.sh"), "r", encoding="utf-8") as fst:
+            stop_txt = fst.read()
+        self.assertIn("/tmp/exo_daemon.pid", stop_txt)
+        self.assertIn("/tmp/exo_worker.pid", stop_txt)
+        self.assertIn(".exo_worker.pid", stop_txt)
+        self.assertNotIn('"/workspace/swift-curie/data/.exo_daemon.pid"', stop_txt)
+
+    def test_frontend_idle_polling_microlensing_and_sw_guard(self):
+        """Verify idle log polling, microlensing offline toggle without breaking OGLE, and sw.js guard."""
+        import json
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime unavailable")
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        with open(os.path.join(config.WEB_DIR, "sw.js"), "r", encoding="utf-8") as fsw:
+            sw_src = fsw.read()
+
+        script_start = html_src.find("<script>") + len("<script>")
+        script_end = html_src.find("</script>", script_start)
+        inline_js = html_src[script_start:script_end]
+
+        node_script = (
+            "const vm = require('vm');\n"
+            "(async () => {\n"
+            "  const store = {};\n"
+            "  function makeEl(init) {\n"
+            "    const listeners = {};\n"
+            "    return Object.assign({\n"
+            "      value: '', checked: false, textContent: '', innerHTML: '', scrollTop: 0, scrollHeight: 100,\n"
+            "      disabled: false, className: '', options: [], appendChild: () => {},\n"
+            "      addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },\n"
+            "      trigger: (ev) => { (listeners[ev] || []).forEach(fn => fn({ target: this })); }\n"
+            "    }, init || {});\n"
+            "  }\n"
+            "  const elems = {\n"
+            "    'scan-mode': makeEl({ value: 'sibling', options: [{ value: 'sibling' }, { value: 'ogle' }, { value: 'microlensing' }] }),\n"
+            "    'datasetSelect': makeEl({ value: 'exofop_all_tois', options: [{ value: 'exofop_all_tois' }] }),\n"
+            "    'scan-offset': makeEl({ value: '0' }),\n"
+            "    'scan-targets': makeEl({ value: '15' }),\n"
+            "    'scan-order': makeEl({ value: 'reverse' }),\n"
+            "    'scan-offline': makeEl({ checked: false }),\n"
+            "    'scan-skip-scanned': makeEl({ checked: true }),\n"
+            "    'custom-url': makeEl({ value: '' }),\n"
+            "    'run-scan-btn': makeEl({}),\n"
+            "    'worker-log': makeEl({}),\n"
+            "    'status-badge': makeEl({}),\n"
+            "    'status-detail': makeEl({}),\n"
+            "    'active-mast-url': makeEl({}),\n"
+            "    'cand-count': makeEl({}),\n"
+            "    'cards-container': makeEl({}),\n"
+            "    'sync-status': makeEl({}),\n"
+            "    'attached-url': makeEl({})\n"
+            "  };\n"
+            "  let pollFn = null;\n"
+            "  let currentStatus = 'idle';\n"
+            "  let fetchCounts = {};\n"
+            "  let lastScanBody = null;\n"
+            "  const resetCounts = () => { fetchCounts = {}; };\n"
+            "  const flush = () => new Promise(r => setTimeout(r, 15));\n"
+            "  const ctx = {\n"
+            "    window: null, addEventListener: () => {},\n"
+            "    document: {\n"
+            "      getElementById: (id) => elems[id] || null,\n"
+            "      addEventListener: () => {}, visibilityState: 'visible',\n"
+            "      createElement: () => makeEl({}), querySelector: () => null, querySelectorAll: () => []\n"
+            "    },\n"
+            "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+            "    navigator: {}, alert: () => {},\n"
+            "    setInterval: (fn) => { pollFn = fn; return 1; }, clearInterval: () => {}, setTimeout,\n"
+            "    fetch: (url, opts) => {\n"
+            "      fetchCounts[url] = (fetchCounts[url] || 0) + 1;\n"
+            "      if (url === '/api/scan' && opts && opts.body) { lastScanBody = JSON.parse(opts.body); return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('OK') }); }\n"
+            "      if (url === '/api/status') { return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ status: currentStatus, active_url: '' }) }); }\n"
+            "      if (url === '/api/logs') { return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('log line') }); }\n"
+            "      if (url === '/api/candidates_json' || url === '/api/catalog') { return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) }); }\n"
+            "      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) });\n"
+            "    },\n"
+            "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error\n"
+            "  };\n"
+            "  ctx.window = ctx;\n"
+            "  vm.createContext(ctx);\n"
+            "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+            "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+            "  await flush();\n"
+            "  if ((fetchCounts['/api/logs'] || 0) !== 1) throw new Error('expected initial log fetch');\n"
+            "  if ((fetchCounts['/api/candidates_json'] || 0) !== 1) throw new Error('expected initial candidates fetch');\n"
+            "  resetCounts();\n"
+            "  pollFn(); pollFn(); await flush();\n"
+            "  if ((fetchCounts['/api/status'] || 0) !== 2) throw new Error('expected 2 idle status polls');\n"
+            "  if ((fetchCounts['/api/logs'] || 0) !== 0) throw new Error('idle poll must skip /api/logs');\n"
+            "  if ((fetchCounts['/api/candidates_json'] || 0) !== 0) throw new Error('idle poll must skip /api/candidates_json');\n"
+            "  resetCounts();\n"
+            "  currentStatus = 'running';\n"
+            "  pollFn(); await flush();\n"
+            "  if ((fetchCounts['/api/logs'] || 0) < 1 || (fetchCounts['/api/candidates_json'] || 0) < 1) throw new Error('transition to running must fetch logs and candidates');\n"
+            "  resetCounts();\n"
+            "  pollFn(); await flush();\n"
+            "  if ((fetchCounts['/api/logs'] || 0) !== 1 || (fetchCounts['/api/candidates_json'] || 0) !== 1) throw new Error('active poll must fetch logs and candidates');\n"
+            "  resetCounts();\n"
+            "  currentStatus = 'idle';\n"
+            "  pollFn(); await flush();\n"
+            "  if ((fetchCounts['/api/logs'] || 0) < 1 || (fetchCounts['/api/candidates_json'] || 0) < 1) throw new Error('transition to idle must fetch logs and candidates');\n"
+            "  resetCounts();\n"
+            "  pollFn(); await flush();\n"
+            "  if ((fetchCounts['/api/logs'] || 0) !== 0 || (fetchCounts['/api/candidates_json'] || 0) !== 0) throw new Error('back to idle must stop log/candidate polling');\n"
+            "  elems['scan-mode'].value = 'microlensing'; elems['scan-mode'].trigger('change');\n"
+            "  elems['scan-offline'].checked = false;\n"
+            "  ctx.launchScan(); await flush();\n"
+            "  if (!lastScanBody || lastScanBody.mode !== 'microlensing' || lastScanBody.offline !== true) throw new Error('microlensing must force offline=true');\n"
+            "  if (elems['scan-offline'].checked !== true || store['xworlds_form_scan-offline'] !== 'true') throw new Error('microlensing must check and persist #scan-offline');\n"
+            "  elems['scan-mode'].value = 'ogle'; elems['scan-mode'].trigger('change');\n"
+            "  if (elems['scan-offline'].checked !== false) throw new Error('switching to ogle must clear auto-checked offline');\n"
+            "  ctx.launchScan(); await flush();\n"
+            "  if (lastScanBody.mode !== 'ogle' || lastScanBody.offline !== false) throw new Error('live ogle scan must stay offline=false');\n"
+            "  elems['scan-offline'].checked = true; elems['scan-offline'].trigger('change');\n"
+            "  ctx.launchScan(); await flush();\n"
+            "  if (lastScanBody.offline !== true) throw new Error('manual offline on ogle must still work');\n"
+            "\n"
+            "  // Verify sw.js install/fetch cache size guard and offline fallback\n"
+            "  const cacheStore = {};\n"
+            "  const openCache = (name) => Promise.resolve({\n"
+            "    put: (k, v) => { const key = typeof k === 'string' ? k : k.url; (cacheStore[name] = cacheStore[name] || {})[key] = v; return Promise.resolve(); }\n"
+            "  });\n"
+            "  function makeRes(body, status) {\n"
+            "    return {\n"
+            "      ok: (status || 200) >= 200 && (status || 200) < 300, status: status || 200, body,\n"
+            "      headers: { get: (h) => h.toLowerCase() === 'content-length' ? String(body.length) : null },\n"
+            "      clone: function() { return makeRes(body, status); },\n"
+            "      text: () => Promise.resolve(body)\n"
+            "    };\n"
+            "  }\n"
+            "  let htmlPayload = '<html><body><h2>XWorlds</h2></body></html>';\n"
+            "  let offlineMode = false;\n"
+            "  const swListeners = {};\n"
+            "  const swCtx = {\n"
+            "    self: null, URL, Promise, parseInt, console,\n"
+            "    Request: function(u) { this.url = u; },\n"
+            "    Response: function(body, init) { return makeRes(body || '', (init && init.status) || 200); },\n"
+            "    caches: {\n"
+            "      open: openCache,\n"
+            "      keys: () => Promise.resolve(Object.keys(cacheStore)),\n"
+            "      delete: (k) => { delete cacheStore[k]; return Promise.resolve(true); },\n"
+            "      match: (req) => {\n"
+            "        const rawKey = typeof req === 'string' ? req : req.url;\n"
+            "        const pathKey = rawKey.startsWith('http') ? new URL(rawKey).pathname : rawKey;\n"
+            "        const c = cacheStore['xworlds-shell-v3'] || {};\n"
+            "        return Promise.resolve(c[rawKey] || c[pathKey] || undefined);\n"
+            "      }\n"
+            "    },\n"
+            "    fetch: (req) => {\n"
+            "      if (offlineMode) return Promise.reject(new Error('offline'));\n"
+            "      const u = typeof req === 'string' ? req : req.url;\n"
+            "      if (u.endsWith('/') || u.endsWith('/index.html')) return Promise.resolve(makeRes(htmlPayload, 200));\n"
+            "      return Promise.resolve(makeRes('asset-ok', 200));\n"
+            "    }\n"
+            "  };\n"
+            "  swCtx.self = {\n"
+            "    location: { origin: 'http://127.0.0.1:8080' },\n"
+            "    skipWaiting: () => Promise.resolve(),\n"
+            "    clients: { claim: () => Promise.resolve() },\n"
+            "    addEventListener: (k, fn) => { swListeners[k] = fn; }\n"
+            "  };\n"
+            "  vm.createContext(swCtx);\n"
+            "  vm.runInContext(" + json.dumps(sw_src) + ", swCtx);\n"
+            "  let installDone = null;\n"
+            "  swListeners.install({ waitUntil: (p) => { installDone = p; } });\n"
+            "  await installDone;\n"
+            "  const c3 = cacheStore['xworlds-shell-v3'] || {};\n"
+            "  if (c3['/'] || c3['/index.html']) throw new Error('sw install cached 42-byte fallback HTML');\n"
+            "  if (!c3['/app.js']) throw new Error('sw install missed /app.js');\n"
+            "  let fetchResP = null;\n"
+            "  swListeners.fetch({ request: { method: 'GET', url: 'http://127.0.0.1:8080/' }, respondWith: (p) => { fetchResP = p; } });\n"
+            "  await fetchResP; await flush();\n"
+            "  if (c3['http://127.0.0.1:8080/']) throw new Error('sw fetch cached 42-byte fallback HTML');\n"
+            "  htmlPayload = 'X'.repeat(2048);\n"
+            "  swListeners.fetch({ request: { method: 'GET', url: 'http://127.0.0.1:8080/' }, respondWith: (p) => { fetchResP = p; } });\n"
+            "  await fetchResP; await flush();\n"
+            "  if (!c3['http://127.0.0.1:8080/']) throw new Error('sw fetch failed to cache valid >1024 HTML');\n"
+            "  offlineMode = true;\n"
+            "  swListeners.fetch({ request: { method: 'GET', url: 'http://127.0.0.1:8080/index.html' }, respondWith: (p) => { fetchResP = p; } });\n"
+            "  const offResp = await fetchResP;\n"
+            "  if (!offResp || offResp.status !== 503) throw new Error('sw offline uncached route must return 503 Response, not undefined');\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+        res = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
