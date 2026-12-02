@@ -1,4 +1,4 @@
-const CACHE_NAME = "xworlds-shell-v2";
+const CACHE_NAME = "xworlds-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -50,10 +50,14 @@ self.addEventListener("fetch", function(event) {
   event.respondWith(
     fetch(event.request).then(function(response) {
       if (response && response.ok) {
-        const clone = response.clone();
-        caches.open(CACHE_NAME).then(function(cache) {
-          cache.put(event.request, clone);
-        });
+        const isHtml = (url.pathname === "/" || url.pathname === "/index.html");
+        const contentLen = parseInt(response.headers.get("content-length") || "0", 10);
+        if (!isHtml || contentLen === 0 || contentLen > 1024) {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then(function(cache) {
+            cache.put(event.request, clone);
+          });
+        }
       }
       return response;
     }).catch(function() {

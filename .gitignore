@@ -16,3 +16,11 @@ backup_compressed_code/
 
 .superpowers/
 attachments/
+shared-manager
+shared-graph
+graphify-out/
+data/exports/
+data/candidates_backup.csv
+data/catalog_index.json
+data/scan_progress.json
+data/toi_cache.csv

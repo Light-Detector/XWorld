@@ -1747,7 +1747,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         stdlib_mods = {
             "os", "sys", "json", "time", "signal", "secrets", "io",
             "zipfile", "csv", "base64", "html", "shutil", "datetime",
-            "subprocess", "http", "urllib", "concurrent", "xworlds"
+            "subprocess", "http", "urllib", "concurrent", "threading", "xworlds"
         }
         catalog_stdlib_mods = {"json", "os", "re", "subprocess", "time", "datetime"}
         core_files = [
@@ -4423,6 +4423,241 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertEqual(after_toi, before_toi)
         self.assertNotIn("TIC_111222", after_log)
         self.assertNotIn("111222", after_toi)
+
+    def test_daemon_idle_timeout_exits_and_cleans_pid(self):
+        """Verify exo_daemon.py exits automatically when idle timeout is reached."""
+        import socket
+        import subprocess
+        import time
+        import urllib.request
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            env = dict(os.environ)
+            env["EXO_IDLE_TIMEOUT_SEC"] = "2"
+            env["EXO_PORT"] = str(port)
+            env["EXO_FOREGROUND"] = "1"
+            env["EXO_DATA_DIR"] = tmp_d
+
+            daemon_script = os.path.join(config.SERVER_DIR, "exo_daemon.py")
+            proc = subprocess.Popen(
+                [sys.executable, daemon_script],
+                cwd=BASE_DIR,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True
+            )
+            pid_file = os.path.join(tmp_d, ".exo_daemon.pid")
+            log_file = os.path.join(tmp_d, "pipeline.log")
+            base_url = "http://127.0.0.1:" + str(port)
+            ready = False
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        resp = urllib.request.urlopen(base_url + "/api/status", timeout=1)
+                        if resp.status == 200:
+                            ready = True
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+
+                self.assertTrue(ready, "Daemon failed to become ready on test port.")
+                self.assertTrue(os.path.exists(pid_file), "Daemon PID file was not created.")
+                with open(pid_file, "r", encoding="utf-8") as fp:
+                    self.assertEqual(fp.read().strip(), str(proc.pid))
+
+                exit_code = proc.wait(timeout=12)
+                out_text = proc.stdout.read()
+                self.assertEqual(exit_code, 0)
+                self.assertFalse(os.path.exists(pid_file), "Daemon PID file remained after idle shutdown.")
+                log_text = out_text
+                if os.path.exists(log_file):
+                    with open(log_file, "r", encoding="utf-8", errors="replace") as fl:
+                        log_text = log_text + "\n" + fl.read()
+                self.assertIn("Idle timeout reached; shutting down exo_daemon.", log_text)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+
+    def test_daemon_idle_watchdog_activity_and_active_worker_guard(self):
+        """Verify watchdog updates activity on requests and ignores idle exit during active worker scans."""
+        import json
+        import subprocess
+        import threading
+        import time
+        import urllib.request
+        from http.server import HTTPServer
+
+        orig_state = exo_daemon.STATE_JSON
+        orig_log = exo_daemon.LOG_FILE
+        orig_telem = exo_daemon.WORKER_TELEMETRY_LOG
+        orig_local_pid = exo_daemon.LOCAL_PID_DAEMON
+        orig_tmp_pid = exo_daemon.PID_DAEMON
+        orig_env_timeout = os.environ.get("EXO_IDLE_TIMEOUT_SEC")
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            state_p = os.path.join(tmp_d, "state.json")
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            telem_p = os.path.join(tmp_d, "worker_telemetry.log")
+            local_pid_p = os.path.join(tmp_d, ".exo_daemon.pid")
+            tmp_pid_p = os.path.join(tmp_d, "tmp_exo_daemon.pid")
+            with open(local_pid_p, "w", encoding="utf-8") as fp:
+                fp.write(str(os.getpid()))
+
+            worker_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            with open(state_p, "w", encoding="utf-8") as fs:
+                json.dump({"status": "running", "pid": worker_proc.pid, "current_target": "TIC_GUARD"}, fs)
+
+            exo_daemon.STATE_JSON = state_p
+            exo_daemon.LOG_FILE = log_p
+            exo_daemon.WORKER_TELEMETRY_LOG = telem_p
+            exo_daemon.LOCAL_PID_DAEMON = local_pid_p
+            exo_daemon.PID_DAEMON = tmp_pid_p
+
+            httpd = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            stop_evt = None
+            try:
+                os.environ["EXO_IDLE_TIMEOUT_SEC"] = "0"
+                disabled_res = exo_daemon.start_idle_watchdog(httpd)
+                self.assertIsNone(disabled_res)
+
+                prev_activity = exo_daemon.LAST_ACTIVITY_TIME
+                time.sleep(0.05)
+                st_resp = json.loads(urllib.request.urlopen(base_url + "/api/status", timeout=5).read().decode("utf-8"))
+                self.assertTrue(st_resp["worker_alive"])
+                self.assertGreater(exo_daemon.LAST_ACTIVITY_TIME, prev_activity)
+
+                os.environ["EXO_IDLE_TIMEOUT_SEC"] = "1"
+                exo_daemon.LAST_ACTIVITY_TIME = time.monotonic() - 5.0
+                stop_evt = exo_daemon.start_idle_watchdog(httpd)
+                time.sleep(1.2)
+                self.assertTrue(t_srv.is_alive(), "Daemon shut down while worker process was active.")
+
+                worker_proc.terminate()
+                worker_proc.wait(timeout=3)
+                with open(state_p, "w", encoding="utf-8") as fs_idle:
+                    json.dump({"status": "idle", "pid": None, "current_target": "none"}, fs_idle)
+                exo_daemon.LAST_ACTIVITY_TIME = time.monotonic() - 5.0
+
+                t_srv.join(timeout=5.0)
+                self.assertFalse(t_srv.is_alive(), "Daemon stayed alive after worker ended and idle timeout elapsed.")
+                self.assertFalse(os.path.exists(local_pid_p))
+            finally:
+                if stop_evt is not None:
+                    stop_evt.set()
+                if worker_proc.poll() is None:
+                    worker_proc.terminate()
+                    worker_proc.wait(timeout=3)
+                if t_srv.is_alive():
+                    httpd.shutdown()
+                    t_srv.join(timeout=3)
+                httpd.server_close()
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.LOG_FILE = orig_log
+                exo_daemon.WORKER_TELEMETRY_LOG = orig_telem
+                exo_daemon.LOCAL_PID_DAEMON = orig_local_pid
+                exo_daemon.PID_DAEMON = orig_tmp_pid
+                if orig_env_timeout is None:
+                    os.environ.pop("EXO_IDLE_TIMEOUT_SEC", None)
+                else:
+                    os.environ["EXO_IDLE_TIMEOUT_SEC"] = orig_env_timeout
+
+    def test_post_api_shutdown_terminates_worker_and_stops_server(self):
+        """Verify POST /api/shutdown stops active workers, returns 200 JSON, and shuts down server."""
+        import json
+        import subprocess
+        import threading
+        import urllib.request
+        from http.server import HTTPServer
+
+        orig_state = exo_daemon.STATE_JSON
+        orig_log = exo_daemon.LOG_FILE
+        orig_telem = exo_daemon.WORKER_TELEMETRY_LOG
+        orig_local_pid = exo_daemon.LOCAL_PID_DAEMON
+        orig_tmp_pid = exo_daemon.PID_DAEMON
+        orig_local_wpid = exo_daemon.LOCAL_PID_WORKER
+        orig_tmp_wpid = exo_daemon.PID_WORKER
+        orig_procs = list(exo_daemon._ACTIVE_WORKER_PROCS)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            state_p = os.path.join(tmp_d, "state.json")
+            log_p = os.path.join(tmp_d, "pipeline.log")
+            telem_p = os.path.join(tmp_d, "worker_telemetry.log")
+            local_pid_p = os.path.join(tmp_d, ".exo_daemon.pid")
+            tmp_pid_p = os.path.join(tmp_d, "tmp_exo_daemon.pid")
+            local_wpid_p = os.path.join(tmp_d, ".exo_worker.pid")
+            tmp_wpid_p = os.path.join(tmp_d, "tmp_exo_worker.pid")
+
+            worker_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            with open(local_wpid_p, "w", encoding="utf-8") as fw:
+                fw.write(str(worker_proc.pid))
+            with open(local_pid_p, "w", encoding="utf-8") as fd:
+                fd.write(str(os.getpid()))
+            with open(state_p, "w", encoding="utf-8") as fs:
+                json.dump({"status": "running", "pid": worker_proc.pid, "current_target": "TIC_SHUTDOWN"}, fs)
+
+            exo_daemon.STATE_JSON = state_p
+            exo_daemon.LOG_FILE = log_p
+            exo_daemon.WORKER_TELEMETRY_LOG = telem_p
+            exo_daemon.LOCAL_PID_DAEMON = local_pid_p
+            exo_daemon.PID_DAEMON = tmp_pid_p
+            exo_daemon.LOCAL_PID_WORKER = local_wpid_p
+            exo_daemon.PID_WORKER = tmp_wpid_p
+            exo_daemon._ACTIVE_WORKER_PROCS.append(worker_proc)
+
+            httpd = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            try:
+                req = urllib.request.Request(base_url + "/api/shutdown", data=b"", method="POST")
+                resp = urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body, {"status": "shutting_down"})
+
+                rc = worker_proc.wait(timeout=5)
+                self.assertIsNotNone(rc)
+                self.assertFalse(os.path.exists(local_wpid_p))
+
+                with open(state_p, "r", encoding="utf-8") as fs_after:
+                    saved = json.load(fs_after)
+                self.assertEqual(saved["status"], "idle")
+                self.assertIsNone(saved["pid"])
+
+                t_srv.join(timeout=5.0)
+                self.assertFalse(t_srv.is_alive(), "Server did not shut down after POST /api/shutdown.")
+                self.assertFalse(os.path.exists(local_pid_p))
+            finally:
+                if worker_proc.poll() is None:
+                    worker_proc.terminate()
+                    worker_proc.wait(timeout=3)
+                if t_srv.is_alive():
+                    httpd.shutdown()
+                    t_srv.join(timeout=3)
+                httpd.server_close()
+                exo_daemon._ACTIVE_WORKER_PROCS[:] = orig_procs
+                exo_daemon.STATE_JSON = orig_state
+                exo_daemon.LOG_FILE = orig_log
+                exo_daemon.WORKER_TELEMETRY_LOG = orig_telem
+                exo_daemon.LOCAL_PID_DAEMON = orig_local_pid
+                exo_daemon.PID_DAEMON = orig_tmp_pid
+                exo_daemon.LOCAL_PID_WORKER = orig_local_wpid
+                exo_daemon.PID_WORKER = orig_tmp_wpid
 
 
 if __name__ == "__main__":

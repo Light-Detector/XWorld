@@ -773,6 +773,10 @@
       var skipScanned = document.getElementById("scan-skip-scanned") ? document.getElementById("scan-skip-scanned").checked : true;
       var customUrl = document.getElementById("custom-url").value.trim();
       var offline = document.getElementById("scan-offline").checked;
+      if (mode === "microlensing") {
+        offline = true;
+        document.getElementById("scan-offline").checked = true;
+      }
 
       var payload = {
         mode: mode,

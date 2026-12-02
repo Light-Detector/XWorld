@@ -165,10 +165,20 @@
     return Promise.resolve();
   }
 
+  var didInitialSync = false;
+
   function runPollCycle() {
     fetchStatus();
-    fetchLog();
-    fetchCandidates();
+    var isActive = (
+      lastKnownWorkerStatus === "running" ||
+      lastKnownWorkerStatus === "starting" ||
+      lastKnownWorkerStatus === "stopping"
+    );
+    if (!didInitialSync || isActive) {
+      didInitialSync = true;
+      fetchLog();
+      fetchCandidates();
+    }
   }
 
   function restartPolling() {
@@ -180,8 +190,13 @@
   }
 
   function syncWakeLockForStatus(statusText) {
+    var prevStatus = lastKnownWorkerStatus;
     var normStatus = String(statusText || "idle").toLowerCase();
     lastKnownWorkerStatus = normStatus;
+    if (prevStatus && prevStatus !== normStatus) {
+      fetchLog();
+      fetchCandidates();
+    }
     if (!("wakeLock" in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== "function") {
       return;
     }

@@ -11,6 +11,7 @@ import json
 import time
 import signal
 import secrets
+import threading
 import io
 import zipfile
 import csv
@@ -48,7 +49,31 @@ LOCAL_PID_DAEMON = config.LOCAL_PID_DAEMON
 PID_WORKER = config.PID_WORKER
 LOCAL_PID_WORKER = config.LOCAL_PID_WORKER
 AUTH_TOKEN_FILE = os.path.join(config.DATA_DIR, ".exo_daemon.token")
+
+_CUSTOM_DATA_DIR = os.environ.get("EXO_DATA_DIR", "").strip()
+if len(_CUSTOM_DATA_DIR) > 0:
+    _ACTIVE_DATA_DIR = os.path.abspath(_CUSTOM_DATA_DIR)
+    os.makedirs(_ACTIVE_DATA_DIR, exist_ok=True)
+    CANDIDATES_CSV = os.path.join(_ACTIVE_DATA_DIR, "candidates.csv")
+    CANDIDATES_BACKUP_CSV = os.path.join(_ACTIVE_DATA_DIR, "candidates_backup.csv")
+    STATE_JSON = os.path.join(_ACTIVE_DATA_DIR, "state.json")
+    ECSV_FILE = os.path.join(_ACTIVE_DATA_DIR, "candidates_scientific.ecsv")
+    LOG_FILE = os.path.join(_ACTIVE_DATA_DIR, "pipeline.log")
+    WORKER_TELEMETRY_LOG = os.path.join(_ACTIVE_DATA_DIR, "worker_telemetry.log")
+    CATALOG_CACHE_FILE = os.path.join(_ACTIVE_DATA_DIR, "catalog_index.json")
+    SCAN_PROGRESS_JSON = os.path.join(_ACTIVE_DATA_DIR, "scan_progress.json")
+    TOI_CACHE_CSV = os.path.join(_ACTIVE_DATA_DIR, "toi_cache.csv")
+    PID_DAEMON = os.path.join(_ACTIVE_DATA_DIR, "tmp_exo_daemon.pid")
+    LOCAL_PID_DAEMON = os.path.join(_ACTIVE_DATA_DIR, ".exo_daemon.pid")
+    PID_WORKER = os.path.join(_ACTIVE_DATA_DIR, "tmp_exo_worker.pid")
+    LOCAL_PID_WORKER = os.path.join(_ACTIVE_DATA_DIR, ".exo_worker.pid")
+    AUTH_TOKEN_FILE = os.path.join(_ACTIVE_DATA_DIR, ".exo_daemon.token")
+
 _ACTIVE_WORKER_PROCS = []
+LAST_ACTIVITY_TIME = time.monotonic()
+_ACTIVITY_LOCK = threading.Lock()
+_SHUTDOWN_LOCK = threading.Lock()
+_IDLE_WATCHDOG_CHECK_SEC = 10.0
 
 
 # ---------------------------------------------------------------------
@@ -211,6 +236,268 @@ def is_worker_scan_active():
     if str(st.get("status", "")).strip() != "running":
         return False
     return bool(st.get("worker_alive", False))
+
+
+# ---------------------------------------------------------------------
+# NAME: Daemon Activity Timestamp Helpers
+# FORMULA: elapsed = time.monotonic() - LAST_ACTIVITY_TIME
+# WHAT IT DOES: Updates and reads the latest HTTP request monotonic timestamp
+# HOW IT HELPS: Tracks idle duration accurately without system clock jumps
+# QUANTITIES:
+#   LAST_ACTIVITY_TIME : Monotonic timestamp of latest HTTP request (seconds)
+# ---------------------------------------------------------------------
+def touch_activity_timestamp():
+    global LAST_ACTIVITY_TIME
+    with _ACTIVITY_LOCK:
+        LAST_ACTIVITY_TIME = time.monotonic()
+
+
+def get_last_activity_time():
+    with _ACTIVITY_LOCK:
+        return LAST_ACTIVITY_TIME
+
+
+# ---------------------------------------------------------------------
+# NAME: Idle Timeout Environment Reader
+# FORMULA: timeout_sec = float(EXO_IDLE_TIMEOUT_SEC or 120)
+# WHAT IT DOES: Parses idle shutdown timeout from EXO_IDLE_TIMEOUT_SEC
+# HOW IT HELPS: Defaults to 120s in production and disables when set to 0
+# QUANTITIES:
+#   timeout_val : Configured idle timeout in seconds (float)
+# ---------------------------------------------------------------------
+def get_idle_timeout_seconds():
+    raw_val = os.environ.get("EXO_IDLE_TIMEOUT_SEC", "120").strip()
+    if len(raw_val) == 0:
+        return 120.0
+    try:
+        timeout_val = float(raw_val)
+    except Exception:
+        return 120.0
+    if timeout_val <= 0.0:
+        return 0.0
+    return timeout_val
+
+
+# ---------------------------------------------------------------------
+# NAME: Daemon Port Environment Reader
+# FORMULA: port = int(EXO_PORT or 8080)
+# WHAT IT DOES: Parses TCP port from EXO_PORT with fallback to 8080
+# HOW IT HELPS: Keeps port 8080 in production and isolates test processes
+# QUANTITIES:
+#   port_val : Validated local TCP port integer (integer)
+# ---------------------------------------------------------------------
+def get_daemon_port():
+    raw_port = os.environ.get("EXO_PORT", "8080").strip()
+    if len(raw_port) == 0:
+        return 8080
+    try:
+        port_val = int(raw_port)
+    except Exception:
+        return 8080
+    if port_val < 1 or port_val > 65535:
+        return 8080
+    return port_val
+
+
+# ---------------------------------------------------------------------
+# NAME: Daemon Event Log Writer
+# FORMULA: log_line = "[HH:MM:SS IST] " + message
+# WHAT IT DOES: Writes an IST event line to stderr and active daemon logs
+# HOW IT HELPS: Records watchdog shutdowns in /tmp/exo_daemon.log and test logs
+# QUANTITIES:
+#   message : Plain text event string (string)
+# ---------------------------------------------------------------------
+def log_daemon_message(message):
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    now_ist = datetime.datetime.now(ist_tz)
+    log_line = "[" + now_ist.strftime("%H:%M:%S IST") + "] " + str(message)
+    try:
+        sys.stderr.write(log_line + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+    for out_path in _resolve_worker_telemetry_log_paths():
+        try:
+            parent_dir = os.path.dirname(out_path)
+            if len(parent_dir) > 0:
+                os.makedirs(parent_dir, exist_ok=True)
+            f_out = open(out_path, "a", encoding="utf-8")
+            f_out.write(log_line + "\n")
+            f_out.flush()
+            f_out.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------
+# NAME: Daemon PID File Cleanup Helper
+# FORMULA: unlink(PID_DAEMON), unlink(LOCAL_PID_DAEMON)
+# WHAT IT DOES: Removes active daemon PID files safely on shutdown
+# HOW IT HELPS: Prevents stale PID references after idle or API shutdown
+# QUANTITIES:
+#   pf : Daemon PID file path (string)
+# ---------------------------------------------------------------------
+def remove_daemon_pid_files():
+    for pf in (PID_DAEMON, LOCAL_PID_DAEMON):
+        if os.path.exists(pf):
+            try:
+                os.unlink(pf)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------
+# NAME: Active Worker Guard Check
+# FORMULA: active = is_worker_scan_active() or live_proc or live_worker_pid
+# WHAT IT DOES: Checks whether any exo_worker.py scan process is alive
+# HOW IT HELPS: Prevents idle watchdog from stopping an active science scan
+# QUANTITIES:
+#   active : True when a worker scan is currently running (boolean)
+# ---------------------------------------------------------------------
+def has_active_worker():
+    if is_worker_scan_active():
+        return True
+    if len(_ACTIVE_WORKER_PROCS) > 0:
+        return True
+    for pf in (PID_WORKER, LOCAL_PID_WORKER):
+        if os.path.exists(pf):
+            try:
+                f_p = open(pf, "r", encoding="utf-8")
+                raw_val = f_p.read().strip()
+                f_p.close()
+                if is_pid_alive(raw_val):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+# ---------------------------------------------------------------------
+# NAME: Worker Process Stop Helper
+# FORMULA: terminate(worker_procs + worker_pids) + save_state(idle)
+# WHAT IT DOES: Stops active worker scan processes and resets state to idle
+# HOW IT HELPS: Shares clean worker termination across stop_scan and shutdown
+# QUANTITIES:
+#   killed_count : Number of worker processes signaled (integer)
+# ---------------------------------------------------------------------
+def stop_active_worker_processes():
+    killed_count = 0
+    cur_daemon_pid = os.getpid()
+    signaled_pids = []
+
+    for proc_obj in list(_ACTIVE_WORKER_PROCS):
+        try:
+            if proc_obj.poll() is None:
+                proc_obj.terminate()
+                try:
+                    proc_obj.wait(timeout=2.0)
+                except Exception:
+                    proc_obj.kill()
+                    proc_obj.wait(timeout=1.0)
+                killed_count = (killed_count + 1)
+                proc_pid = getattr(proc_obj, "pid", None)
+                if isinstance(proc_pid, int):
+                    signaled_pids.append(proc_pid)
+        except Exception:
+            pass
+
+    _reap_finished_workers()
+
+    pids_to_stop = []
+    for pf in (PID_WORKER, LOCAL_PID_WORKER):
+        if os.path.exists(pf):
+            try:
+                f_p = open(pf, "r", encoding="utf-8")
+                val = int(f_p.read().strip())
+                f_p.close()
+                if val > 1 and val not in pids_to_stop:
+                    pids_to_stop.append(val)
+                os.unlink(pf)
+            except Exception:
+                pass
+
+    st = load_synchronized_state()
+    state_pid = st.get("pid")
+    if isinstance(state_pid, int) and state_pid > 1 and state_pid not in pids_to_stop:
+        pids_to_stop.append(state_pid)
+
+    for wpid in pids_to_stop:
+        if wpid != cur_daemon_pid and wpid not in signaled_pids:
+            if is_pid_alive(wpid):
+                try:
+                    os.kill(wpid, signal.SIGTERM)
+                    killed_count = (killed_count + 1)
+                except Exception:
+                    pass
+
+    save_state_updates({"status": "idle", "pid": None, "current_target": "none"})
+    return killed_count
+
+
+# ---------------------------------------------------------------------
+# NAME: Deferred Server Shutdown Callback
+# FORMULA: remove_daemon_pid_files() + httpd.shutdown()
+# WHAT IT DOES: Cleans PID files and shuts down HTTPServer from timer thread
+# HOW IT HELPS: Lets POST /api/shutdown finish its HTTP 200 write cleanly
+# QUANTITIES:
+#   httpd : Active HTTPServer instance
+# ---------------------------------------------------------------------
+def trigger_server_shutdown(httpd):
+    with _SHUTDOWN_LOCK:
+        remove_daemon_pid_files()
+    if httpd is not None:
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------
+# NAME: Idle Shutdown Watchdog Starter
+# FORMULA: idle_elapsed >= EXO_IDLE_TIMEOUT_SEC and not worker_alive
+# WHAT IT DOES: Runs a daemon thread that shuts down idle servers cleanly
+# HOW IT HELPS: Frees PRoot RAM automatically when XWorlds is inactive
+# QUANTITIES:
+#   httpd      : Active HTTPServer instance
+#   stop_event : Threading event to cancel watchdog on shutdown (Event or None)
+# ---------------------------------------------------------------------
+def start_idle_watchdog(httpd):
+    idle_timeout_sec = get_idle_timeout_seconds()
+    if idle_timeout_sec <= 0.0:
+        return None
+
+    stop_event = threading.Event()
+    if idle_timeout_sec >= _IDLE_WATCHDOG_CHECK_SEC:
+        poll_sec = _IDLE_WATCHDOG_CHECK_SEC
+    else:
+        poll_sec = max(0.25, idle_timeout_sec / 2.0)
+
+    def _watchdog_loop():
+        while not stop_event.is_set():
+            if stop_event.wait(poll_sec):
+                return
+            current_timeout = get_idle_timeout_seconds()
+            if current_timeout <= 0.0:
+                return
+            if has_active_worker():
+                continue
+            elapsed = (time.monotonic() - get_last_activity_time())
+            if elapsed >= current_timeout:
+                with _SHUTDOWN_LOCK:
+                    if stop_event.is_set():
+                        return
+                    log_daemon_message("Idle timeout reached; shutting down exo_daemon.")
+                    remove_daemon_pid_files()
+                    stop_event.set()
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
+                return
+
+    watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True)
+    watchdog_thread.start()
+    return stop_event
 
 
 # ---------------------------------------------------------------------
@@ -915,6 +1202,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok:
+            touch_activity_timestamp()
+        return ok
+
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -1170,6 +1463,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
         send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
 
     def do_POST(self):
+        touch_activity_timestamp()
         u = urlparse(self.path)
         p = u.path
         if p == "/api/scan":
@@ -1191,17 +1485,40 @@ class ExoHandler(SimpleHTTPRequestHandler):
             clear_msg = clear_telemetry_log()
             payload = json.dumps({"ok": True, "message": clear_msg}).encode("utf-8")
             send_bytes_response(self, "application/json", payload)
+        elif p == "/api/shutdown":
+            if has_active_worker():
+                stop_active_worker_processes()
+            payload = json.dumps({"status": "shutting_down"}).encode("utf-8")
+            send_bytes_response(self, "application/json", payload)
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            timer = threading.Timer(0.15, trigger_server_shutdown, args=(self.server,))
+            timer.daemon = True
+            timer.start()
         else:
             send_bytes_response(self, "text/plain; charset=utf-8", b"Not Found\n", status_code=404)
 
     def do_GET(self):
+        touch_activity_timestamp()
         u = urlparse(self.path)
         p = u.path
 
         # Route 1: Live Web Dashboard HTML
         if p in ("/", "/index.html"):
-            if os.path.exists(INDEX_HTML):
-                f = open(INDEX_HTML, "rb")
+            repo_web_index = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "web",
+                "index.html",
+            )
+            index_path = None
+            for cand in (INDEX_HTML, os.path.join(config.WEB_DIR, "index.html"), repo_web_index):
+                if cand and os.path.isfile(cand):
+                    index_path = cand
+                    break
+            if index_path:
+                f = open(index_path, "rb")
                 html_bytes = f.read()
                 f.close()
             else:
@@ -1335,35 +1652,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
         # Route 9: Stop Active Worker Scan Only (Daemon Remains Running)
         elif p == "/api/stop_scan":
-            killed_count = 0
-            pids_to_stop = []
-            for pf in (PID_WORKER, LOCAL_PID_WORKER):
-                if os.path.exists(pf):
-                    try:
-                        f_p = open(pf, "r")
-                        val = int(f_p.read().strip())
-                        f_p.close()
-                        if val > 1 and val not in pids_to_stop:
-                            pids_to_stop.append(val)
-                        os.unlink(pf)
-                    except Exception:
-                        pass
-
-            st = load_synchronized_state()
-            state_pid = st.get("pid")
-            if isinstance(state_pid, int) and state_pid > 1 and state_pid not in pids_to_stop:
-                pids_to_stop.append(state_pid)
-
-            cur_daemon_pid = os.getpid()
-            for wpid in pids_to_stop:
-                if wpid != cur_daemon_pid:
-                    try:
-                        os.kill(wpid, signal.SIGTERM)
-                        killed_count = (killed_count + 1)
-                    except Exception:
-                        pass
-
-            save_state_updates({"status": "idle", "pid": None, "current_target": "none"})
+            killed_count = stop_active_worker_processes()
             msg = "OK: Stopped active worker scan processes (" + str(killed_count) + ")\n"
             send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
 
@@ -1427,17 +1716,14 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 return
 
             send_bytes_response(self, "text/plain", b"OK: Daemon shutting down cleanly\n")
-            for pf in (PID_DAEMON, LOCAL_PID_DAEMON):
-                if os.path.exists(pf):
-                    try:
-                        os.unlink(pf)
-                    except Exception:
-                        pass
+            remove_daemon_pid_files()
             os.kill(os.getpid(), signal.SIGTERM)
 
         # Route 14: Serve Static Plots, FITS Files, and Web Assets Safely
         else:
             filename = p.lstrip("/")
+            if filename == "":
+                filename = "index.html"
             if filename.startswith("exports/"):
                 filename = filename[len("exports/"):]
             export_path = os.path.join(config.EXPORTS_DIR, filename)
@@ -1480,17 +1766,68 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------
+# NAME: Daemon HTTP Server Runner
+# FORMULA: write_pids() + start_idle_watchdog(server) + server.serve_forever()
+# WHAT IT DOES: Writes PID files, starts idle watchdog, and runs HTTP loop
+# HOW IT HELPS: Shares clean lifecycle and shutdown cleanup across modes
+# QUANTITIES:
+#   port_val : Local TCP port integer for HTTPServer (integer)
+# ---------------------------------------------------------------------
+def run_daemon_server():
+    pid_str = str(os.getpid())
+    try:
+        f = open(PID_DAEMON, "w")
+        f.write(pid_str)
+        f.close()
+    except Exception:
+        pass
+
+    try:
+        local_dir = os.path.dirname(os.path.abspath(LOCAL_PID_DAEMON))
+        if len(local_dir) > 0:
+            os.makedirs(local_dir, exist_ok=True)
+        f = open(LOCAL_PID_DAEMON, "w")
+        f.write(pid_str)
+        f.close()
+        os.chmod(LOCAL_PID_DAEMON, 0o600)
+    except Exception:
+        pass
+
+    port_val = get_daemon_port()
+    server = HTTPServer(("127.0.0.1", port_val), ExoHandler)
+    touch_activity_timestamp()
+    stop_event = start_idle_watchdog(server)
+    try:
+        server.serve_forever()
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        remove_daemon_pid_files()
+    sys.exit(0)
+
+
+# ---------------------------------------------------------------------
 # NAME: POSIX Double-Fork Process Detachment
 # FORMULA: child_pid = os.fork()
-# WHAT IT DOES: Double-forks current process and redirects stdio to /dev/null
+# WHAT IT DOES: Double-forks current process and runs daemon HTTP server
 # HOW IT HELPS: Runs HTTP server independently in mobile PRoot background
 # QUANTITIES:
-#   pid_str : Process ID of active daemon (string)
+#   run_fg : True when foreground test mode is requested (boolean)
 # ---------------------------------------------------------------------
 def run_double_fork_daemon():
     get_or_create_token()
     stop_previous_daemon_instances()
     reconcile_startup_state()
+
+    fg_flag = os.environ.get("EXO_FOREGROUND", "0").strip().lower()
+    run_fg = (fg_flag in ("1", "true", "yes")) or ("--foreground" in sys.argv)
+    if run_fg:
+        run_daemon_server()
+        return
 
     first_pid = os.fork()
     if first_pid > 0:
@@ -1504,27 +1841,21 @@ def run_double_fork_daemon():
 
     devnull_fd = os.open(os.devnull, os.O_RDWR)
     os.dup2(devnull_fd, 0)
-    os.dup2(devnull_fd, 1)
-    os.dup2(devnull_fd, 2)
+    for fd_num in (1, 2):
+        keep_file = False
+        try:
+            fd_mode = os.fstat(fd_num).st_mode
+            # Keep standard file redirections (S_IFREG 0o100000), such as /tmp/exo_daemon.log.
+            if (fd_mode & 0o170000) == 0o100000:
+                keep_file = True
+        except Exception:
+            keep_file = False
+        if not keep_file:
+            os.dup2(devnull_fd, fd_num)
+    if devnull_fd > 2:
+        os.close(devnull_fd)
 
-    pid_str = str(os.getpid())
-    try:
-        f = open(PID_DAEMON, "w")
-        f.write(pid_str)
-        f.close()
-    except Exception:
-        pass
-
-    try:
-        f = open(LOCAL_PID_DAEMON, "w")
-        f.write(pid_str)
-        f.close()
-        os.chmod(LOCAL_PID_DAEMON, 0o600)
-    except Exception:
-        pass
-
-    server = HTTPServer(("127.0.0.1", 8080), ExoHandler)
-    server.serve_forever()
+    run_daemon_server()
 
 
 if __name__ == "__main__":
