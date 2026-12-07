@@ -55,6 +55,36 @@ COMPANION_RJUP_MAX = 2.5
 SHARPNESS_MIN = 1.05
 MIN_POINTS_REQUIRED = 100
 
+# Positive candidate dispositions allowed to write PNG and FITS exports
+CANDIDATE_EXPORT_DECISIONS = (
+    "planet_candidate",
+    "sibling_candidate",
+    "monotransit_candidate",
+    "anomaly_candidate",
+    "known_ctoi_match",
+    "microlensing_anomaly",
+    "microlensing_wing_anomaly",
+    "ffp_candidate",
+)
+
+# Dispositions routed to UI Positives and Unsure tabs (saved permanently with PNG and FITS)
+PERMANENT_EXPORT_DECISIONS = (
+    "planet_candidate",
+    "sibling_candidate",
+    "monotransit_candidate",
+    "anomaly_candidate",
+    "microlensing_anomaly",
+    "microlensing_wing_anomaly",
+    "microlensing_ffp_candidate",
+    "ffp_candidate",
+    "unsure",
+    "marginal_candidate",
+    "mono_transit_candidate",
+    "uncertain",
+    "marginal",
+    "manual_review",
+)
+
 # Network and scanning defaults
 SECTOR_DEFAULT = 108
 BATCH_LIMIT = 15

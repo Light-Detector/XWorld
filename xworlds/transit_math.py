@@ -847,6 +847,56 @@ def detrend_tess_orbit_segments(
 
 
 # ---------------------------------------------------------------------
+# NAME: Pre-BLS Edge and Gap Cadence Filter
+# FORMULA: keep = within > trim_days of ends and > gap_days borders when span >= min_span_days
+# WHAT IT DOES: Masks sector edge and gap-border cadences before BLS search
+# HOW IT HELPS: Blocks scattered-light edge cliffs while keeping short synthetic curves intact
+# QUANTITIES:
+#   t             : Sorted light-curve time array (NumPy 1D array of float64, d)
+#   trim_days     : Exclusion margin around sector ends and gap borders (float64, d)
+#   gap_days      : Minimum time step defining a gap boundary (float64, d)
+#   min_span_days : Minimum total baseline required to apply trimming (float64, d)
+#   min_points    : Minimum surviving cadence count required to keep mask (int)
+#   keep_mask     : Boolean mask array selecting retained cadences (NumPy bool array)
+# ---------------------------------------------------------------------
+def trim_pre_bls_edges_and_gaps(
+    t,
+    trim_days=0.15,
+    gap_days=0.25,
+    min_span_days=10.0,
+    min_points=None
+):
+    t_arr = np.asarray(t, dtype=np.float64)
+    n_pts = len(t_arr)
+    if min_points is None:
+        safe_min_pts = int(config.MIN_POINTS_REQUIRED)
+    else:
+        safe_min_pts = int(min_points)
+
+    keep_all = np.ones(n_pts, dtype=bool)
+    if n_pts <= safe_min_pts or n_pts < 2:
+        return keep_all
+
+    span_days = float(t_arr[-1] - t_arr[0])
+    if span_days < float(min_span_days):
+        return keep_all
+
+    trim_w = float(trim_days)
+    keep = (t_arr > (float(t_arr[0]) + trim_w)) & (t_arr < (float(t_arr[-1]) - trim_w))
+    dt = np.diff(t_arr)
+    gap_indices = np.where(dt > float(gap_days))[0]
+    for g_idx in gap_indices:
+        t_left = float(t_arr[g_idx])
+        t_right = float(t_arr[g_idx + 1])
+        keep = keep & ((t_arr < (t_left - trim_w)) | (t_arr > (t_left + trim_w)))
+        keep = keep & ((t_arr < (t_right - trim_w)) | (t_arr > (t_right + trim_w)))
+
+    if int(np.sum(keep)) > safe_min_pts:
+        return keep
+    return keep_all
+
+
+# ---------------------------------------------------------------------
 # NAME: Gap-Proximity Epoch and Wing-Asymmetry Veto
 # FORMULA: frac_near_gap > 0.50 or (max(n_left, n_right) >= 10 and min/max < 0.35)
 # WHAT IT DOES: Vetoes periodic BLS detections locked to orbit boundaries or asymmetric wings

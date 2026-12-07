@@ -32,28 +32,282 @@ ROMAN_BENCH_URL = "local://MulensModel/VBBL_Roman"
 
 DOH_FALLBACK_URLS = [
     "",
-    "https://8.8.8.8/dns-query",
     "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
+    "https://[2001:4860:4860::8888]/dns-query",
 ]
+DIRECT_IPV4_DNS_SERVERS = "1.1.1.1,8.8.8.8"
+_CF_IPV4_DOH = "https://1.1.1.1/dns-query"
+_GOOGLE_IPV4_DOH = "https://8.8.8.8/dns-query"
+_CF_IPV6_DOH = "https://[2606:4700:4700::1111]/dns-query"
+_GOOGLE_IPV6_DOH = "https://[2001:4860:4860::8888]/dns-query"
 
 _PREFERRED_DOH_URL = ""
 _LAST_WORKING_DOH_URL = ""
+_LAST_FETCH_ERROR = ""
+_HOST_IPV4_CACHE = {}
+_HOST_IPV4_CACHE_TTL_SEC = 900.0
+
+
+def clear_host_ipv4_cache():
+    # Clear cached IPv4 host addresses.
+    _HOST_IPV4_CACHE.clear()
+
+
+def _is_valid_ipv4_addr(ip_str):
+    if not ip_str:
+        return False
+    clean = str(ip_str).strip()
+    parts = clean.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit():
+            return False
+        val = int(part)
+        if val < 0 or val > 255:
+            return False
+    return True
+
+
+def _is_safe_hostname(host):
+    if not host:
+        return False
+    clean = str(host).strip()
+    if len(clean) == 0 or len(clean) > 253:
+        return False
+    for ch in clean:
+        if not (ch.isalnum() or ch in (".", "-")):
+            return False
+    return True
+
+
+def _extract_host_port_from_url(url_str):
+    clean = str(url_str or "").strip()
+    m = re.match(r"^(https?)://([^/:?#]+)(?::(\d+))?", clean, re.IGNORECASE)
+    if not m:
+        return "", 0
+    scheme = str(m.group(1)).lower()
+    host = str(m.group(2)).strip().lower()
+    if len(host) == 0 or host == "localhost" or _is_valid_ipv4_addr(host) or ("[" in host) or ("]" in host):
+        return "", 0
+    if m.group(3):
+        port = int(m.group(3))
+    elif scheme == "https":
+        port = 443
+    else:
+        port = 80
+    return host, port
+
+
+def _get_cached_host_ipv4(host):
+    clean = str(host or "").strip().lower()
+    if len(clean) == 0:
+        return ""
+    entry = _HOST_IPV4_CACHE.get(clean)
+    if entry is None:
+        return ""
+    ip_val, ts_val = entry
+    if (time.time() - float(ts_val)) >= _HOST_IPV4_CACHE_TTL_SEC:
+        _HOST_IPV4_CACHE.pop(clean, None)
+        return ""
+    return ip_val
+
+
+def _cache_host_ipv4(host, ip_str):
+    clean = str(host or "").strip().lower()
+    if len(clean) == 0 or clean == "localhost" or _is_valid_ipv4_addr(clean):
+        return
+    if _is_valid_ipv4_addr(ip_str):
+        _HOST_IPV4_CACHE[clean] = (str(ip_str).strip(), time.time())
+
+
+def _evict_cached_host_ipv4(host):
+    clean = str(host or "").strip().lower()
+    if len(clean) > 0:
+        _HOST_IPV4_CACHE.pop(clean, None)
+
+
+def _extract_ipv4_from_doh_json(raw_bytes):
+    if not raw_bytes:
+        return ""
+    if isinstance(raw_bytes, bytes):
+        txt = raw_bytes.decode("utf-8", errors="replace").strip()
+    else:
+        txt = str(raw_bytes).strip()
+    if len(txt) == 0:
+        return ""
+    try:
+        payload = json.loads(txt)
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    answers = payload.get("Answer", [])
+    if not isinstance(answers, list):
+        return ""
+    for ans in answers:
+        if not isinstance(ans, dict):
+            continue
+        try:
+            rec_type = int(ans.get("type", 0))
+        except Exception:
+            rec_type = 0
+        if rec_type == 1:
+            cand_ip = str(ans.get("data", "")).strip()
+            if _is_valid_ipv4_addr(cand_ip):
+                return cand_ip
+    return ""
+
+
+def _resolve_host_ipv4_a_only(host):
+    clean = str(host or "").strip().lower()
+    if (not _is_safe_hostname(clean)) or clean == "localhost" or _is_valid_ipv4_addr(clean):
+        return ""
+    cached = _get_cached_host_ipv4(clean)
+    if len(cached) > 0:
+        return cached
+    doh_queries = [
+        [
+            "curl", "-4", "-s", "-S", "--connect-timeout", "4", "--max-time", "5",
+            "https://8.8.8.8/resolve?name=" + clean + "&type=A"
+        ],
+        [
+            "curl", "-4", "-s", "-S", "--connect-timeout", "4", "--max-time", "5",
+            "-H", "accept: application/dns-json",
+            "https://1.1.1.1/dns-query?name=" + clean + "&type=A"
+        ],
+    ]
+    for q_cmd in doh_queries:
+        try:
+            proc_q = subprocess.run(
+                q_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=7.0
+            )
+            if int(proc_q.returncode) == 0:
+                ip_found = _extract_ipv4_from_doh_json(getattr(proc_q, "stdout", b""))
+                if len(ip_found) > 0:
+                    _cache_host_ipv4(clean, ip_found)
+                    return ip_found
+        except Exception:
+            pass
+    return ""
+
+
+def _is_valid_ipv6_literal(addr):
+    if not addr:
+        return False
+    clean = str(addr).strip()
+    if ":" not in clean or ":::" in clean:
+        return False
+    for ch in clean:
+        if ch not in "0123456789abcdefABCDEF:":
+            return False
+    if "::" in clean:
+        parts = clean.split("::")
+        if len(parts) != 2:
+            return False
+        left_groups = []
+        if len(parts[0]) > 0:
+            left_groups = parts[0].split(":")
+        right_groups = []
+        if len(parts[1]) > 0:
+            right_groups = parts[1].split(":")
+        all_groups = left_groups + right_groups
+        if len(all_groups) > 7:
+            return False
+        for grp in all_groups:
+            if len(grp) < 1 or len(grp) > 4:
+                return False
+        return True
+    groups = clean.split(":")
+    if len(groups) != 8:
+        return False
+    for grp in groups:
+        if len(grp) < 1 or len(grp) > 4:
+            return False
+    return True
+
+
+def is_valid_doh_url(doh_url):
+    # Validate empty string or strict HTTPS URL with hostname, IPv4, or IPv6 literal.
+    if doh_url is None:
+        return True
+    raw_str = str(doh_url)
+    clean = raw_str.strip()
+    if len(clean) == 0:
+        return True
+    if clean != raw_str:
+        return False
+    for ch in clean:
+        if ch.isspace():
+            return False
+        if ch in ";|&$`<>(){}\\'\"!*?@":
+            return False
+    if not clean.startswith("https://"):
+        return False
+    rest = clean[len("https://"):]
+    if len(rest) == 0:
+        return False
+    if "/" in rest:
+        authority, path_part = rest.split("/", 1)
+        if not re.match(r"^[A-Za-z0-9._~/%+=-]*$", path_part):
+            return False
+    else:
+        authority = rest
+    if len(authority) == 0:
+        return False
+    if authority.startswith("["):
+        m_v6 = re.match(r"^\[([^\[\]]+)\](?::(\d{1,5}))?$", authority)
+        if not m_v6:
+            return False
+        if not _is_valid_ipv6_literal(m_v6.group(1)):
+            return False
+        if m_v6.group(2):
+            port_v6 = int(m_v6.group(2))
+            if port_v6 < 1 or port_v6 > 65535:
+                return False
+        return True
+    if "[" in clean or "]" in clean:
+        return False
+    if ":" in authority:
+        host_parts = authority.split(":")
+        if len(host_parts) != 2:
+            return False
+        host_part = host_parts[0]
+        port_str = host_parts[1]
+        if (not port_str.isdigit()) or int(port_str) < 1 or int(port_str) > 65535:
+            return False
+    else:
+        host_part = authority
+    if _is_valid_ipv4_addr(host_part):
+        return True
+    if len(host_part) == 0 or len(host_part) > 253:
+        return False
+    if host_part.startswith(".") or host_part.endswith("."):
+        return False
+    has_alpha = False
+    for ch in host_part:
+        if ch.isalpha():
+            has_alpha = True
+            break
+    if not has_alpha:
+        return False
+    labels = host_part.split(".")
+    for lbl in labels:
+        if len(lbl) < 1 or len(lbl) > 63:
+            return False
+        if not re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$", lbl):
+            return False
+    return True
 
 
 def _is_valid_ipv4_doh_url(doh_url):
-    if doh_url is None:
-        return True
-    clean = str(doh_url).strip()
-    if len(clean) == 0:
-        return True
-    if not clean.startswith("https://"):
-        return False
-    if "[" in clean or "]" in clean:
-        return False
-    host_part = clean[len("https://"):].split("/", 1)[0]
-    if ":" in host_part:
-        return False
-    return True
+    return is_valid_doh_url(doh_url)
 
 
 def set_preferred_doh_url(doh_url):
@@ -62,7 +316,7 @@ def set_preferred_doh_url(doh_url):
         _PREFERRED_DOH_URL = ""
         return
     clean = str(doh_url).strip()
-    if _is_valid_ipv4_doh_url(clean):
+    if is_valid_doh_url(clean):
         _PREFERRED_DOH_URL = clean
     else:
         _PREFERRED_DOH_URL = ""
@@ -70,6 +324,37 @@ def set_preferred_doh_url(doh_url):
 
 def get_last_working_doh_url():
     return str(_LAST_WORKING_DOH_URL)
+
+
+def get_last_fetch_error():
+    return str(_LAST_FETCH_ERROR)
+
+
+def _extract_short_curl_stderr(stderr_val, max_len=160):
+    # Return concise curl stderr lines for non-zero exit codes.
+    if stderr_val is None:
+        return ""
+    if isinstance(stderr_val, bytes):
+        raw_txt = stderr_val.decode("utf-8", errors="replace")
+    else:
+        raw_txt = str(stderr_val)
+    if len(raw_txt.strip()) == 0:
+        return ""
+    kept = []
+    for raw_line in raw_txt.splitlines():
+        ln = raw_line.strip()
+        if len(ln) == 0:
+            continue
+        if ln.lower().startswith("curl: try "):
+            continue
+        if ln not in kept:
+            kept.append(ln)
+    if len(kept) == 0:
+        return ""
+    clean = " ".join(" | ".join(kept).split())
+    if len(clean) > int(max_len):
+        return clean[:int(max_len)]
+    return clean
 
 
 # ---------------------------------------------------------------------
@@ -88,70 +373,204 @@ def get_ist_sync_timestamp():
 
 
 # ---------------------------------------------------------------------
-# NAME: Stdlib Curl Text Fetcher With DoH Fallback
-# FORMULA: try system DNS -> on rc in {6,7,28} retry 1.1.1.1 and 8.8.8.8 DoH
-# WHAT IT DOES: Downloads HTML index text via curl -fsSL with DNS fallback
-# HOW IT HELPS: Keeps release index sync functional across roaming mobile DNS
+# NAME: Stdlib Curl Text Fetcher With Dual-Stack Happy Eyeballs & Multi-DoH
+# FORMULA: try system DNS (dual-stack) -> 1.1.1.1 -> 8.8.8.8 -> [2606:4700:4700::1111] -> [2001:4860:4860::8888] -> -4/-6 fallbacks
+# WHAT IT DOES: Downloads HTML index text via dual-stack curl with multi-DoH failover
+# HOW IT HELPS: Keeps release index sync working across Wi-Fi, 5G, and mobile hotspots
 # QUANTITIES:
 #   url         : Target HTTP or HTTPS page URL (string)
 #   timeout_sec : Maximum curl request timeout in seconds (integer, s)
 #   out_text    : Decoded HTML text on success or empty string on failure
 # ---------------------------------------------------------------------
 def fetch_text_with_doh(url, timeout_sec=8):
-    # Step 1: Normalize fast timeout bounds and resolver priority
+    # Step 1: Normalize timeout bounds, host cache, and resolver priority
     global _LAST_WORKING_DOH_URL
-    safe_timeout = max(2, min(8, int(timeout_sec)))
-    conn_timeout = max(2, min(5, safe_timeout))
+    global _PREFERRED_DOH_URL
+    global _LAST_FETCH_ERROR
+    _LAST_FETCH_ERROR = ""
+    target_url = str(url or "").strip()
+    if (not target_url.startswith("https://")) and (not target_url.startswith("http://")):
+        _LAST_FETCH_ERROR = "rc=-1 | invalid URL scheme"
+        return ""
+
+    safe_timeout = max(2, min(15, int(timeout_sec)))
+    conn_timeout = max(2, min(10, safe_timeout))
     timeout_str = str(safe_timeout)
     conn_str = str(conn_timeout)
     proc_timeout = float(safe_timeout) + 3.0
+    target_host, target_port = _extract_host_port_from_url(target_url)
 
-    resolvers = []
-    if len(_LAST_WORKING_DOH_URL) > 0 and _is_valid_ipv4_doh_url(_LAST_WORKING_DOH_URL):
-        resolvers.append(_LAST_WORKING_DOH_URL)
-    elif len(_PREFERRED_DOH_URL) > 0 and _is_valid_ipv4_doh_url(_PREFERRED_DOH_URL):
-        resolvers.append(_PREFERRED_DOH_URL)
-    for cand_doh in DOH_FALLBACK_URLS:
-        if cand_doh not in resolvers:
-            resolvers.append(cand_doh)
-
-    # Step 2: Execute curl -4 -fsSL with automatic IPv4 DoH fallback
-    t_start = time.time()
-    for doh_url in resolvers:
-        if len(resolvers) > 1 and (time.time() - t_start) >= 13.0:
-            break
-        cmd = ["curl", "-4", "-fsSL"]
-        if len(doh_url) > 0:
-            cmd.append("--doh-url")
-            cmd.append(doh_url)
-        cmd.extend(["--connect-timeout", conn_str, "--max-time", timeout_str, str(url)])
-
+    def _run_cat_curl(cmd_list):
         try:
-            proc = subprocess.run(
-                cmd,
+            proc_c = subprocess.run(
+                cmd_list,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=proc_timeout
             )
-            rc = int(proc.returncode)
+            return proc_c, int(proc_c.returncode)
         except subprocess.TimeoutExpired:
-            rc = 28
-            proc = None
-        except OSError:
+            _LAST_FETCH_ERROR = "rc=28 | curl subprocess timeout"
+            return None, 28
+        except OSError as exc_os:
+            _LAST_FETCH_ERROR = "rc=-1 | " + str(exc_os)[:160]
+            return None, -1
+
+    def _decode_cat_stdout(proc_c):
+        if proc_c is None or not proc_c.stdout:
+            return ""
+        raw_bytes = proc_c.stdout
+        if isinstance(raw_bytes, bytes):
+            return raw_bytes.decode("utf-8", errors="replace")
+        return str(raw_bytes)
+
+    def _build_cat_cmd(doh_val, ip_family="", resolve_entry="", dns_servers=""):
+        out_c = ["curl"]
+        if ip_family == "-4":
+            out_c.append("-4")
+        elif ip_family == "-6":
+            out_c.append("-6")
+        else:
+            out_c.extend(["--happy-eyeballs-timeout-ms", "200"])
+        out_c.append("-fsSL")
+        if len(resolve_entry) > 0:
+            out_c.extend(["--resolve", resolve_entry])
+        elif len(dns_servers) > 0:
+            out_c.extend(["--dns-servers", dns_servers])
+        elif len(doh_val) > 0:
+            out_c.extend(["--doh-url", doh_val])
+        out_c.extend(["--connect-timeout", conn_str, "--max-time", timeout_str, target_url])
+        return out_c
+
+    # Step 1b: Reuse cached IPv4 A-record mapping when available
+    if len(target_host) > 0 and target_port > 0:
+        cached_ip = _get_cached_host_ipv4(target_host)
+        if len(cached_ip) > 0:
+            res_entry = target_host + ":" + str(target_port) + ":" + cached_ip
+            c_cmd = _build_cat_cmd("", resolve_entry=res_entry)
+            c_proc, c_rc = _run_cat_curl(c_cmd)
+            if c_rc == -1:
+                return ""
+            if c_proc is not None and c_rc == 0:
+                c_text = _decode_cat_stdout(c_proc)
+                if len(c_text.strip()) > 0:
+                    _LAST_FETCH_ERROR = ""
+                    return c_text
+            _evict_cached_host_ipv4(target_host)
+            if c_rc not in (6, 7, 28, 35, 56):
+                if c_proc is not None:
+                    short_err = _extract_short_curl_stderr(getattr(c_proc, "stderr", b""))
+                    if len(short_err) > 0:
+                        _LAST_FETCH_ERROR = "rc=" + str(c_rc) + " | " + short_err
+                    else:
+                        _LAST_FETCH_ERROR = "rc=" + str(c_rc)
+                return ""
+
+    cached_route = ""
+    if len(_LAST_WORKING_DOH_URL) > 0 and is_valid_doh_url(_LAST_WORKING_DOH_URL):
+        cached_route = _LAST_WORKING_DOH_URL
+    elif len(_PREFERRED_DOH_URL) > 0 and is_valid_doh_url(_PREFERRED_DOH_URL):
+        cached_route = _PREFERRED_DOH_URL
+
+    resolvers = []
+    if len(cached_route) > 0:
+        resolvers.append(cached_route)
+    for cand_doh in DOH_FALLBACK_URLS:
+        if cand_doh not in resolvers:
+            resolvers.append(cand_doh)
+
+    # Step 2: Execute dual-stack curl with Happy Eyeballs and raw IP DoH failover
+    t_start = time.time()
+    max_wall = max(24.0, float(safe_timeout) * 2.5)
+    last_retryable = False
+    for idx_r, doh_url in enumerate(resolvers):
+        if idx_r > 0 and (time.time() - t_start) >= max_wall:
+            break
+        cmd = _build_cat_cmd(doh_url)
+        proc, rc = _run_cat_curl(cmd)
+        if rc == -1:
             return ""
 
-        if proc is not None and rc == 0 and proc.stdout:
-            raw_bytes = proc.stdout
-            if isinstance(raw_bytes, bytes):
-                out_text = raw_bytes.decode("utf-8", errors="replace")
-            else:
-                out_text = str(raw_bytes)
+        if proc is not None and rc == 0:
+            out_text = _decode_cat_stdout(proc)
             if len(out_text.strip()) > 0:
                 _LAST_WORKING_DOH_URL = doh_url
+                _PREFERRED_DOH_URL = doh_url
+                _LAST_FETCH_ERROR = ""
                 return out_text
+
+        if proc is not None and rc != 0:
+            short_err = _extract_short_curl_stderr(getattr(proc, "stderr", b""))
+            if len(short_err) > 0:
+                _LAST_FETCH_ERROR = "rc=" + str(rc) + " | " + short_err
+            else:
+                _LAST_FETCH_ERROR = "rc=" + str(rc)
+
+        if idx_r == 0 and len(cached_route) > 0 and rc in (6, 7, 28, 35, 56):
+            # Invalidate stale cached route immediately on network failure.
+            _LAST_WORKING_DOH_URL = ""
+            _PREFERRED_DOH_URL = ""
+            if len(target_host) > 0:
+                _evict_cached_host_ipv4(target_host)
 
         if rc not in (6, 7, 28, 35, 56):
             return ""
+        last_retryable = True
+
+    # Step 3: Try explicit -4 and -6 last-resort fallbacks after dual-stack fails
+    if last_retryable:
+        fallback_specs = [
+            ("-4", "", ""),
+            ("-4", _CF_IPV4_DOH, ""),
+            ("-4", _GOOGLE_IPV4_DOH, ""),
+        ]
+        if len(target_host) > 0 and target_port > 0:
+            fallback_specs.append(("-4", "", DIRECT_IPV4_DNS_SERVERS))
+        fallback_specs.extend([
+            ("-6", "", ""),
+            ("-6", _CF_IPV6_DOH, ""),
+            ("-6", _GOOGLE_IPV6_DOH, ""),
+        ])
+        for fb_family, fb_doh, fb_dns in fallback_specs:
+            if (time.time() - t_start) >= (max_wall + 12.0):
+                break
+            fb_cmd = _build_cat_cmd(fb_doh, ip_family=fb_family, dns_servers=fb_dns)
+            fb_proc, fb_rc = _run_cat_curl(fb_cmd)
+            if fb_rc == -1:
+                return ""
+            if fb_rc == 2 and len(fb_dns) > 0:
+                continue
+            if fb_proc is not None and fb_rc == 0:
+                fb_text = _decode_cat_stdout(fb_proc)
+                if len(fb_text.strip()) > 0:
+                    _LAST_WORKING_DOH_URL = fb_doh
+                    _PREFERRED_DOH_URL = fb_doh
+                    _LAST_FETCH_ERROR = ""
+                    return fb_text
+            if fb_proc is not None and fb_rc != 0:
+                short_err = _extract_short_curl_stderr(getattr(fb_proc, "stderr", b""))
+                if len(short_err) > 0:
+                    _LAST_FETCH_ERROR = "rc=" + str(fb_rc) + " | " + short_err
+                else:
+                    _LAST_FETCH_ERROR = "rc=" + str(fb_rc)
+
+        if len(target_host) > 0 and target_port > 0:
+            resolved_ip = _resolve_host_ipv4_a_only(target_host)
+            if len(resolved_ip) > 0:
+                res_entry = target_host + ":" + str(target_port) + ":" + resolved_ip
+                res_cmd = _build_cat_cmd("", ip_family="-4", resolve_entry=res_entry)
+                res_proc, res_rc = _run_cat_curl(res_cmd)
+                if res_rc == -1:
+                    return ""
+                if res_proc is not None and res_rc == 0:
+                    res_text = _decode_cat_stdout(res_proc)
+                    if len(res_text.strip()) > 0:
+                        _LAST_WORKING_DOH_URL = ""
+                        _PREFERRED_DOH_URL = ""
+                        _LAST_FETCH_ERROR = ""
+                        return res_text
+                _evict_cached_host_ipv4(target_host)
 
     return ""
 

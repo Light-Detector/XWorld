@@ -16,7 +16,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from xworlds import config, transit_math, export_tools, data_fetch
+from xworlds import config, transit_math, export_tools, data_fetch, catalog_index
 from server import exo_worker, exo_daemon
 
 
@@ -25,13 +25,38 @@ class TestXWorldsPipeline(unittest.TestCase):
     def setUp(self):
         self._orig_toi_cache_path = getattr(data_fetch, "TOI_CACHE_FILE", None)
         self._orig_telemetry_log_path = getattr(data_fetch, "_TELEMETRY_LOG_PATH", None)
+        self._orig_state_json_path = getattr(data_fetch, "_STATE_JSON_PATH", config.STATE_JSON)
+        self._orig_persist_doh = getattr(data_fetch, "_PERSIST_DOH_ENABLED", False)
+        self._orig_active_doh = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        self._orig_route_label = getattr(data_fetch, "_LOGGED_ROUTE_LABEL", "")
+        self._orig_cat_doh = getattr(catalog_index, "_LAST_WORKING_DOH_URL", "")
+        self._orig_cat_pref = getattr(catalog_index, "_PREFERRED_DOH_URL", "")
+        self._orig_cat_err = getattr(catalog_index, "_LAST_FETCH_ERROR", "")
         self._iso_tmp_dir = tempfile.TemporaryDirectory()
         data_fetch.set_toi_cache_path(os.path.join(self._iso_tmp_dir.name, "toi_cache.csv"))
         data_fetch.set_telemetry_log_path(os.path.join(self._iso_tmp_dir.name, "pipeline.log"))
+        data_fetch.set_state_json_path(os.path.join(self._iso_tmp_dir.name, "state.json"))
+        data_fetch._PERSIST_DOH_ENABLED = False
+        data_fetch._ACTIVE_DOH_URL = ""
+        data_fetch._LOGGED_ROUTE_LABEL = ""
+        data_fetch.clear_host_ipv4_cache()
+        catalog_index._LAST_WORKING_DOH_URL = ""
+        catalog_index._PREFERRED_DOH_URL = ""
+        catalog_index._LAST_FETCH_ERROR = ""
+        catalog_index.clear_host_ipv4_cache()
 
     def tearDown(self):
         data_fetch.set_toi_cache_path(self._orig_toi_cache_path)
         data_fetch.set_telemetry_log_path(self._orig_telemetry_log_path)
+        data_fetch._STATE_JSON_PATH = self._orig_state_json_path
+        data_fetch._PERSIST_DOH_ENABLED = self._orig_persist_doh
+        data_fetch._ACTIVE_DOH_URL = self._orig_active_doh
+        data_fetch._LOGGED_ROUTE_LABEL = self._orig_route_label
+        data_fetch.clear_host_ipv4_cache()
+        catalog_index._LAST_WORKING_DOH_URL = self._orig_cat_doh
+        catalog_index._PREFERRED_DOH_URL = self._orig_cat_pref
+        catalog_index._LAST_FETCH_ERROR = self._orig_cat_err
+        catalog_index.clear_host_ipv4_cache()
         self._iso_tmp_dir.cleanup()
 
     def test_config_thresholds(self):
@@ -223,7 +248,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         best_p = float(periods[15])
         folded_t = ((np.mod(t - 1.0 + 0.5 * best_p, best_p) / best_p) - 0.5) * best_p * 24.0
         folded_f = np.copy(f)
-        out_png = os.path.join(config.EXPORTS_DIR, "test_three_panel_tmp.png")
+        out_png = os.path.join(self._iso_tmp_dir.name, "test_three_panel_tmp.png")
         try:
             res_path = export_tools.save_three_panel_diagnostic_plot(
                 t,
@@ -276,7 +301,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertGreaterEqual(run_pts, 5)
         self.assertGreater(max_sig, 3.0)
 
-        out_png = os.path.join(config.EXPORTS_DIR, "test_microlensing_tmp.png")
+        out_png = os.path.join(self._iso_tmp_dir.name, "test_microlensing_tmp.png")
         try:
             res_path = export_tools.save_microlensing_three_panel_plot(
                 t_p,
@@ -344,8 +369,8 @@ class TestXWorldsPipeline(unittest.TestCase):
     def test_fits_transit_and_roman_schemas(self):
         """Verify TESS and ROMAN FITS tables write required columns and TELESCOP."""
         import astropy.io.fits as fits
-        t_fits = os.path.join(config.EXPORTS_DIR, "test_tess_schema.fits")
-        r_fits = os.path.join(config.EXPORTS_DIR, "test_roman_schema.fits")
+        t_fits = os.path.join(self._iso_tmp_dir.name, "test_tess_schema.fits")
+        r_fits = os.path.join(self._iso_tmp_dir.name, "test_roman_schema.fits")
         t = np.linspace(0.0, 5.0, 50)
         f = np.ones_like(t)
         e = np.full_like(t, 0.001)
@@ -415,10 +440,10 @@ class TestXWorldsPipeline(unittest.TestCase):
             out_paths = exo_worker.build_output_paths(tmp_d)
             meta = {"ra": 120.0, "dec": -45.0, "teff": 5500.0, "rstar": 0.9, "sector": 55, "ticid": 111222}
             decision = exo_worker.evaluate_transit_signal(
-                "TIC_111222", meta, t, f_raw, e_raw, out_paths, primary_mask_list=None, scan_mode="sector"
+                "TIC_111222", meta, t, f_raw, e_raw, out_paths, primary_mask_list=None, scan_mode="sector", offline=True
             )
             self.assertEqual(decision, "planet_candidate")
-            fits_file = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_111222.fits")
+            fits_file = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_111222.fits")
             with fits.open(fits_file) as hdul:
                 err_med = float(np.median(hdul[1].data["FLUX_ERR_NORM"]))
                 self.assertLess(err_med, 0.05)
@@ -627,12 +652,14 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "TIC_V4_DEEP_EB", meta1, t1, f1, err1, out_paths, scan_mode="sector", offline=True
             )
             self.assertEqual(verdict1, "rejected_eclipsing_binary")
-            fits_p1 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_deep_eb.fits")
-            with fits.open(fits_p1) as hdul:
-                self.assertGreater(float(hdul[1].header["RCOMP_RJ"]), 2.5)
-                self.assertEqual(hdul[1].header["DISPOS"], "rejected_eclipsing_binary")
-                self.assertEqual(hdul[1].header["SIMBAD"], "skipped")
-                self.assertEqual(hdul[1].header["VSXTYPE"], "skipped")
+            png_p1 = os.path.join(out_paths["exports_dir"], "temp", "TIC_V4_DEEP_EB.png")
+            perm_png1 = os.path.join(out_paths["exports_dir"], "permanent", "TIC_V4_DEEP_EB.png")
+            fits_p1 = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_v4_deep_eb.fits")
+            temp_fits1 = os.path.join(out_paths["exports_dir"], "temp", "hlsp_exo_tic_v4_deep_eb.fits")
+            self.assertTrue(os.path.exists(png_p1))
+            self.assertFalse(os.path.exists(perm_png1))
+            self.assertFalse(os.path.exists(fits_p1))
+            self.assertFalse(os.path.exists(temp_fits1))
 
             t2, f2 = exo_worker.generate_simulated_star(3.1, 1.1, 0.015, 0.12, 0.0012)
             err2 = np.full_like(f2, 0.0012, dtype=np.float64)
@@ -641,10 +668,27 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "TIC_V4_GIANT_COMP", meta2, t2, f2, err2, out_paths, scan_mode="sector", offline=True
             )
             self.assertEqual(verdict2, "rejected_eclipsing_binary")
-            fits_p2 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_giant_comp.fits")
-            with fits.open(fits_p2) as hdul2:
-                self.assertGreater(float(hdul2[1].header["RCOMP_RJ"]), 2.5)
-                self.assertEqual(hdul2[1].header["DISPOS"], "rejected_eclipsing_binary")
+            png_p2 = os.path.join(out_paths["exports_dir"], "temp", "TIC_V4_GIANT_COMP.png")
+            fits_p2 = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_v4_giant_comp.fits")
+            self.assertTrue(os.path.exists(png_p2))
+            self.assertFalse(os.path.exists(fits_p2))
+
+            from astropy.table import Table
+            with open(out_paths["candidates_csv"], "r", encoding="utf-8") as fc_eb:
+                csv_eb = fc_eb.read()
+            self.assertIn(",rejected_eclipsing_binary,temp/TIC_V4_DEEP_EB.png,none.fits", csv_eb)
+            self.assertIn(",rejected_eclipsing_binary,temp/TIC_V4_GIANT_COMP.png,none.fits", csv_eb)
+            tab_eb = Table.read(out_paths["candidates_ecsv"], format="ascii.ecsv")
+            for idx_eb, expected_png in (
+                (list(tab_eb["target"]).index("TIC_V4_DEEP_EB"), "temp/TIC_V4_DEEP_EB.png"),
+                (list(tab_eb["target"]).index("TIC_V4_GIANT_COMP"), "temp/TIC_V4_GIANT_COMP.png"),
+            ):
+                self.assertGreater(float(tab_eb["r_comp_rjup"][idx_eb]), 2.5)
+                self.assertEqual(str(tab_eb["decision"][idx_eb]), "rejected_eclipsing_binary")
+                self.assertEqual(str(tab_eb["simbad_type"][idx_eb]), "skipped")
+                self.assertEqual(str(tab_eb["vsx_type"][idx_eb]), "skipped")
+                self.assertEqual(str(tab_eb["image_path"][idx_eb]), expected_png)
+                self.assertEqual(str(tab_eb["fits_path"][idx_eb]), "none.fits")
 
     def test_v4_secondary_eclipse_phase_half_gate(self):
         """Verify Upgrade 2 catches equal-parity EBs with phase 0.5 secondary eclipses."""
@@ -694,6 +738,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "TIC_V4_SCAT_MONO", meta_err, t, f, err, out_paths, scan_mode="sector"
             )
             self.assertEqual(v_err, "rejected_instrumental")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "TIC_V4_SCAT_MONO.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "TIC_V4_SCAT_MONO.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_v4_scat_mono.fits")))
 
             batch_recs = []
             f_clean1 = np.ones_like(t) + rng.normal(0.0, 0.001, len(t))
@@ -712,6 +759,11 @@ class TestXWorldsPipeline(unittest.TestCase):
                 offline=True
             )
             self.assertEqual(v_b1, "monotransit_candidate")
+            png_b1_perm = os.path.join(out_paths["exports_dir"], "permanent", "TIC_V4_BATCH_A.png")
+            png_b1_temp = os.path.join(out_paths["exports_dir"], "temp", "TIC_V4_BATCH_A.png")
+            fits_b1 = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_v4_batch_a.fits")
+            self.assertTrue(os.path.exists(png_b1_perm))
+            self.assertTrue(os.path.exists(fits_b1))
 
             f_clean2 = np.ones_like(t) + rng.normal(0.0, 0.001, len(t))
             f_clean2[np.abs(t - 13.9) <= 0.12] -= 0.030
@@ -731,11 +783,16 @@ class TestXWorldsPipeline(unittest.TestCase):
 
             with open(out_paths["candidates_csv"], "r") as csv_f:
                 csv_txt = csv_f.read()
-            self.assertIn(",rejected_instrumental,TIC_V4_BATCH_A.png", csv_txt)
+            self.assertIn(",rejected_instrumental,temp/TIC_V4_BATCH_A.png,none.fits", csv_txt)
+            self.assertIn(",rejected_instrumental,temp/TIC_V4_BATCH_B.png,none.fits", csv_txt)
             self.assertNotIn(",monotransit_candidate,", csv_txt)
-            fits_b1 = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_v4_batch_a.fits")
-            with fits.open(fits_b1) as hdul:
-                self.assertEqual(hdul[1].header["DISPOS"], "rejected_instrumental")
+            self.assertNotIn("permanent/TIC_V4_BATCH_A.png", csv_txt)
+            self.assertNotIn("hlsp_exo_tic_v4_batch_a.fits", csv_txt)
+            self.assertFalse(os.path.exists(png_b1_perm))
+            self.assertTrue(os.path.exists(png_b1_temp))
+            self.assertFalse(os.path.exists(fits_b1))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "TIC_V4_BATCH_B.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_v4_batch_b.fits")))
 
     def test_v4_per_orbit_step_jump_detrend_and_sharpness_floor(self):
         """Verify Upgrade 4 removes downlink step jumps cleanly and floors sharpness."""
@@ -868,6 +925,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_STAGED_EB", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
             self.assertEqual(v_eb, "rejected_known_binary")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "TIC_STAGED_EB.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_eb.fits")))
 
             with patch.object(data_fetch, "query_simbad_otype", return_value="none"), \
                  patch.object(data_fetch, "query_vsx_type", return_value="BY"):
@@ -875,6 +934,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_STAGED_VAR", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
             self.assertEqual(v_var, "rejected_known_variable")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "TIC_STAGED_VAR.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_var.fits")))
 
             with patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
                  patch.object(data_fetch, "query_vsx_type", return_value="EP"), \
@@ -884,7 +945,10 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_STAGED_EP", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
             self.assertEqual(v_ep, "planet_candidate")
-            fits_ep = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_staged_ep.fits")
+            png_ep = os.path.join(out_paths["exports_dir"], "permanent", "TIC_STAGED_EP.png")
+            fits_ep = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_ep.fits")
+            self.assertTrue(os.path.exists(png_ep))
+            self.assertTrue(os.path.exists(fits_ep))
             with fits.open(fits_ep) as h_ep:
                 self.assertEqual(h_ep[1].header["SIMBAD"], "*")
                 self.assertEqual(h_ep[1].header["VSXTYPE"], "EP (Known Exoplanet)")
@@ -899,8 +963,10 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_STAGED_OFF", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
             self.assertEqual(v_off, "planet_candidate")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "TIC_STAGED_OFF.png")))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_off.fits")))
 
-            # No-transit quiet star must skip Stage D completely without network calls
+            # No-transit quiet star skips Stage D, saves temp PNG only, and writes none.fits
             rng = np.random.RandomState(55)
             f_quiet = 1.0 + rng.normal(0.0, 0.001, len(t))
             with patch.object(data_fetch, "query_simbad_otype", side_effect=AssertionError("Should skip")) as m_s, \
@@ -911,10 +977,9 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(v_quiet, "no_transit")
             self.assertFalse(m_s.called)
             self.assertFalse(m_v.called)
-            fits_q = os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_staged_quiet.fits")
-            with fits.open(fits_q) as h_q:
-                self.assertEqual(h_q[1].header["SIMBAD"], "skipped")
-                self.assertEqual(h_q[1].header["VSXTYPE"], "skipped")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "TIC_STAGED_QUIET.png")))
+            fits_q = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_quiet.fits")
+            self.assertFalse(os.path.exists(fits_q))
 
             # Verify ECSV reads space-containing "EP (Known Exoplanet)", int64 XSECTORS, and jupiterRad
             tab = Table.read(out_paths["candidates_ecsv"], format="ascii.ecsv")
@@ -922,6 +987,11 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(len(tab.colnames), 26)
             self.assertEqual(str(tab["r_comp_rjup"].unit), "jupiterRad")
             self.assertEqual(tab["extra_sectors_checked"].dtype.kind, "i")
+            q_idx = list(tab["target"]).index("TIC_STAGED_QUIET")
+            self.assertEqual(str(tab["simbad_type"][q_idx]), "skipped")
+            self.assertEqual(str(tab["vsx_type"][q_idx]), "skipped")
+            self.assertEqual(str(tab["image_path"][q_idx]), "temp/TIC_STAGED_QUIET.png")
+            self.assertEqual(str(tab["fits_path"][q_idx]), "none.fits")
             ep_idx = list(tab["target"]).index("TIC_STAGED_EP")
             self.assertEqual(str(tab["vsx_type"][ep_idx]), "EP (Known Exoplanet)")
             self.assertEqual(str(tab["exofop_status"][ep_idx]), "clear_novel")
@@ -1556,7 +1626,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                  patch.object(data_fetch, "fetch_ogle_photometry", return_value=(t_grid + 2461000.0, f_wing, e_grid)):
                 n_live = exo_worker.scan_ogle_microlensing_targets(1, "", False, out_paths)
             self.assertEqual(n_live, 1)
-            out_ogle_fits = os.path.join(out_paths["exports_dir"], "hlsp_exo_ogle-2026-blg-0001.fits")
+            out_ogle_fits = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_ogle-2026-blg-0001.fits")
             with fits.open(out_ogle_fits) as h_live:
                 self.assertEqual(h_live[0].header["TELESCOP"], "OGLE")
                 self.assertEqual(h_live[0].header["HLSPSRC"], "OGLE")
@@ -1828,12 +1898,12 @@ class TestXWorldsPipeline(unittest.TestCase):
             if "--doh-url" in cmd:
                 doh_idx = cmd.index("--doh-url")
                 doh_val = cmd[doh_idx + 1]
-                if doh_val == "https://8.8.8.8/dns-query":
-                    if len(recorded_cmds) <= 3:
-                        return FakeProc(0, "ok-8888")
-                    return FakeProc(7, "")
                 if doh_val == "https://1.1.1.1/dns-query":
-                    return FakeProc(0, "ok-1111")
+                    if len(recorded_cmds) <= 3:
+                        return FakeProc(0, "ok-1111")
+                    return FakeProc(7, "")
+                if doh_val == "https://8.8.8.8/dns-query":
+                    return FakeProc(0, "ok-8888")
                 return FakeProc(6, "")
             return FakeProc(6, "")
 
@@ -1849,10 +1919,16 @@ class TestXWorldsPipeline(unittest.TestCase):
                     )
                     self.assertEqual(proc1.returncode, 0)
                     self.assertEqual(len(recorded_cmds), 2)
+                    self.assertNotIn("-4", recorded_cmds[0])
+                    self.assertNotIn("-6", recorded_cmds[0])
+                    self.assertIn("--happy-eyeballs-timeout-ms", recorded_cmds[0])
+                    self.assertIn("200", recorded_cmds[0])
+                    self.assertIn("--connect-timeout", recorded_cmds[0])
+                    self.assertIn("--max-time", recorded_cmds[0])
                     self.assertNotIn("--doh-url", recorded_cmds[0])
                     self.assertIn("--doh-url", recorded_cmds[1])
-                    self.assertIn("https://8.8.8.8/dns-query", recorded_cmds[1])
-                    self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://8.8.8.8/dns-query")
+                    self.assertIn("https://1.1.1.1/dns-query", recorded_cmds[1])
+                    self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://1.1.1.1/dns-query")
 
                     proc2 = data_fetch.run_curl_with_dns_fallback(
                         ["curl", "-s", "-L", "https://archive.stsci.edu/manifest.sh"],
@@ -1861,9 +1937,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.assertEqual(proc2.returncode, 0)
                     self.assertEqual(len(recorded_cmds), 3)
                     self.assertIn("--doh-url", recorded_cmds[2])
-                    self.assertIn("https://8.8.8.8/dns-query", recorded_cmds[2])
+                    self.assertIn("https://1.1.1.1/dns-query", recorded_cmds[2])
 
-                    # Simulate Google IPv4 DoH unreachable (rc=7) and failover to Cloudflare IPv4 DoH
+                    # Simulate Cloudflare IPv4 DoH unreachable (rc=7) and failover to Google IPv4 DoH
                     proc3 = data_fetch.run_curl_with_dns_fallback(
                         ["curl", "-s", "-L", "https://mast.stsci.edu/api/v0/invoke"],
                         12
@@ -1871,14 +1947,14 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.assertEqual(proc3.returncode, 0)
                     self.assertEqual(
                         data_fetch._ACTIVE_DOH_URL,
-                        "https://1.1.1.1/dns-query"
+                        "https://8.8.8.8/dns-query"
                     )
 
                 with open(tmp_log, "r", encoding="utf-8") as fl:
                     log_txt = fl.read()
                 self.assertEqual(log_txt.count("Network DNS switched to:"), 2)
-                self.assertIn("https://8.8.8.8/dns-query", log_txt)
                 self.assertIn("https://1.1.1.1/dns-query", log_txt)
+                self.assertIn("https://8.8.8.8/dns-query", log_txt)
             finally:
                 data_fetch._ACTIVE_DOH_URL = orig_active
                 data_fetch.set_telemetry_log_path(orig_log_path)
@@ -2291,7 +2367,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                     fits_url = data_fetch.resolve_tic_fits_url("TIC_260647166", preferred_sector=37)
                 self.assertIn("s37-s_lc.fits", fits_url)
                 self.assertNotIn("fast-lc.fits", fits_url)
-                self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://8.8.8.8/dns-query")
+                self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://1.1.1.1/dns-query")
 
                 # Step 2: Verify exact curl exit code and HTTP status logged on failure
                 data_fetch._ACTIVE_DOH_URL = ""
@@ -2650,9 +2726,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                 data_fetch._ACTIVE_DOH_URL = ""
                 with patch.object(data_fetch.subprocess, "run", side_effect=fake_nasa_run):
                     tab = data_fetch.query_exoplanet_archive("ps", "pl_name", "tic_id = 'TIC 260647166'")
-                self.assertIsNotNone(tab)
-                self.assertEqual(len(tab), 1)
-                self.assertFalse(data_fetch.check_nasa_tap_novelty("TIC_260647166"))
+                    self.assertIsNotNone(tab)
+                    self.assertEqual(len(tab), 1)
+                    self.assertFalse(data_fetch.check_nasa_tap_novelty("TIC_260647166"))
 
                 # 3. VizieR TAP uses 20s timeout
                 seen_vsx_cmds = []
@@ -3090,8 +3166,42 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(og_meta_noskip["next_offset"], 2)
 
             # 3. Worker scan logs exact skipped/queued line and updates scan_progress.json
+            t_og_skip = np.linspace(0.0, 50.0, 40)
+            f_og_skip = np.ones(40, dtype=np.float64)
+            e_og_skip = np.full(40, 0.01, dtype=np.float64)
+            fit_og_skip = {
+                "t_sorted": t_og_skip,
+                "flux_norm": f_og_skip,
+                "err_norm": e_og_skip,
+                "pspl_model": f_og_skip,
+                "t0_days": 25.0,
+                "tE_days": 15.0,
+                "tE_err": 1.0,
+                "u0": 0.2,
+                "max_mag": 1.5,
+                "seeing_sorted": None,
+                "sky_sorted": None,
+            }
+            cls_og_skip = {
+                "decision": "single_lens_pspl",
+                "max_sigma": 2.0,
+                "wing_max_sigma": 1.0,
+                "run_points": 2,
+                "wing_run_points": 1,
+                "anom_duration_days": 0.0,
+                "anom_hours": 0.0,
+                "base_mad": 1.0,
+                "see_r": 0.0,
+                "has_seeing_data": False,
+                "delta_chi2": 1.0,
+                "anom_chi2": 0.0,
+                "resid_sigma": np.zeros(40, dtype=np.float64),
+            }
             with patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, ogle_html, b"HTTP/2 200\r\n")), \
-                 patch.object(data_fetch, "fetch_ogle_photometry", return_value=(None, None, None)):
+                 patch.object(data_fetch, "fetch_ogle_photometry", return_value=(t_og_skip, f_og_skip, e_og_skip)), \
+                 patch.object(exo_worker.microlensing_math, "fit_pspl_emcee", return_value=fit_og_skip), \
+                 patch.object(exo_worker.microlensing_math, "classify_microlensing_event", return_value=cls_og_skip), \
+                 patch.object(exo_worker.time, "sleep"):
                 cli_argv = [
                     "exo_worker.py", "--mode", "ogle", "--sector", "2026", "--offset", "0",
                     "--targets", "2", "--order", "reverse", "--skip-scanned", "--output-dir", tmp_d
@@ -3297,25 +3407,43 @@ class TestXWorldsPipeline(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_d:
             out_paths = exo_worker.build_output_paths(tmp_d)
-            live_alerts = [{
-                "event_id": "OGLE-2026-BLG-0007",
-                "ra": 268.5,
-                "dec": -28.5,
-                "t0_guess": 2461000.0,
-                "tE_guess": 15.0,
-                "u0_guess": 0.25,
-                "phot_url": "https://ogle.example.test/phot.dat",
-                "alt_phot_url": ""
-            }]
-            p_lines = []
+            live_alerts = [
+                {
+                    "event_id": "OGLE-2026-BLG-0007",
+                    "ra": 268.5,
+                    "dec": -28.5,
+                    "t0_guess": 2461000.0,
+                    "tE_guess": 15.0,
+                    "u0_guess": 0.25,
+                    "phot_url": "https://ogle.example.test/phot_anom.dat",
+                    "alt_phot_url": ""
+                },
+                {
+                    "event_id": "OGLE-2026-BLG-0008",
+                    "ra": 268.6,
+                    "dec": -28.6,
+                    "t0_guess": 2461000.0,
+                    "tE_guess": 15.0,
+                    "u0_guess": 0.25,
+                    "phot_url": "https://ogle.example.test/phot_pspl.dat",
+                    "alt_phot_url": ""
+                }
+            ]
+            p_lines_anom = []
+            p_lines_pspl = []
             rng_w = np.random.RandomState(55)
             for idx_w, tw in enumerate(np.linspace(-600.0, 120.0, 220)):
                 hjd_w = 2461000.0 + tw
                 amp_w = float(microlensing_math.vb_pspl_magnification([tw], 0.0, 0.25, 15.0)[0])
-                fl_w = (0.8 * amp_w) + 0.2 + float(rng_w.normal(0.0, 0.015))
-                mag_w = 18.0 - (2.5 * np.log10(max(fl_w, 0.1)))
-                p_lines.append(f"{hjd_w:.5f} {mag_w:.4f} 0.011 1.4 120.0")
-            raw_phot_txt = "\n".join(p_lines)
+                noise_w = float(rng_w.normal(0.0, 0.015))
+                fl_pspl = (0.8 * amp_w) + 0.2 + noise_w
+                fl_anom = fl_pspl + (0.22 if (-28.0 <= tw <= -15.0) else 0.0)
+                mag_pspl = 18.0 - (2.5 * np.log10(max(fl_pspl, 0.1)))
+                mag_anom = 18.0 - (2.5 * np.log10(max(fl_anom, 0.1)))
+                p_lines_pspl.append(f"{hjd_w:.5f} {mag_pspl:.4f} 0.011 1.4 120.0")
+                p_lines_anom.append(f"{hjd_w:.5f} {mag_anom:.4f} 0.011 1.4 120.0")
+            raw_anom_txt = "\n".join(p_lines_anom)
+            raw_pspl_txt = "\n".join(p_lines_pspl)
 
             class FakeProc:
                 def __init__(self, rc, out_b, err_b=b""):
@@ -3323,12 +3451,19 @@ class TestXWorldsPipeline(unittest.TestCase):
                     self.stdout = out_b
                     self.stderr = err_b
 
-            with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=live_alerts), \
-                 patch.object(data_fetch.subprocess, "run", return_value=FakeProc(0, raw_phot_txt.encode("latin1"), b"HTTP/2 200\r\n")), \
-                 patch.object(export_tools.plt, "subplots", side_effect=capture_subplots):
-                exo_worker.scan_ogle_microlensing_targets(1, "", False, out_paths)
+            def fake_subproc_run(cmd_args, **kwargs):
+                cmd_str = " ".join(str(x) for x in cmd_args)
+                if "phot_pspl.dat" in cmd_str:
+                    return FakeProc(0, raw_pspl_txt.encode("latin1"), b"HTTP/2 200\r\n")
+                return FakeProc(0, raw_anom_txt.encode("latin1"), b"HTTP/2 200\r\n")
 
-            self.assertEqual(len(captured_figs), 1)
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", return_value=live_alerts), \
+                 patch.object(data_fetch.subprocess, "run", side_effect=fake_subproc_run), \
+                 patch.object(export_tools.plt, "subplots", side_effect=capture_subplots):
+                n_ogle_found = exo_worker.scan_ogle_microlensing_targets(2, "", False, out_paths)
+
+            self.assertEqual(n_ogle_found, 1)
+            self.assertEqual(len(captured_figs), 2)
             _, axes = captured_figs[0]
             title_txt = axes[0].get_title()
             self.assertIn("OGLE-IV Microlensing", title_txt)
@@ -3344,11 +3479,19 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertIn("BaseMAD=", log_txt)
             self.assertIn("SeeR=", log_txt)
 
-            fits_p = os.path.join(out_paths["exports_dir"], "hlsp_exo_ogle-2026-blg-0007.fits")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "OGLE-2026-BLG-0007.png")))
+            fits_p = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_ogle-2026-blg-0007.fits")
             with fits.open(fits_p) as hdul:
                 self.assertIn("BASE_MAD", hdul[1].header)
                 self.assertIn("ANOM_CHI2", hdul[1].header)
                 self.assertIn("RESIDUAL_SIGMA", hdul[1].columns.names)
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "OGLE-2026-BLG-0008.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_ogle-2026-blg-0008.fits")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "hlsp_exo_ogle-2026-blg-0008.fits")))
+            with open(out_paths["candidates_csv"], "r", encoding="utf-8") as f_og_csv:
+                og_csv = f_og_csv.read()
+            self.assertIn("OGLE-2026-BLG-0008", og_csv)
+            self.assertIn(",pspl_normal,temp/OGLE-2026-BLG-0008.png,none.fits", og_csv)
 
     def test_ogle_no_live_fallback_host_retries_and_ui_clean(self):
         """Verify live OGLE blocks synthetic fallback, retries hosts/DoH, paces phot.dat, and cleans UI."""
@@ -3553,14 +3696,14 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertEqual(verdict_qlp, "no_transit")
             self.assertTrue(len(plotted_lines) >= 1)
             self.assertTrue(bool(np.isnan(plotted_lines[0]).any()))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "TIC_444555.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_444555.fits")))
 
-            # Check -1.0 Teff and Rstar sanitized to 0.0 in CSV/FITS and rendered as "N/A" in HTML
+            # Check -1.0 Teff and Rstar sanitized to 0.0 in CSV and rendered as "N/A" in HTML with temp PNG and none.fits
             with open(out_paths["candidates_csv"], "r", encoding="utf-8") as fc:
                 csv_txt = fc.read()
             self.assertNotIn(",-1.0,", csv_txt)
-            with fits.open(os.path.join(out_paths["exports_dir"], "hlsp_exo_tic_444555.fits")) as hdul:
-                self.assertEqual(float(hdul[0].header["TEFF"]), 0.0)
-                self.assertEqual(float(hdul[0].header["RAD"]), 0.0)
+            self.assertIn(",no_transit,temp/TIC_444555.png,none.fits", csv_txt)
             html_rep = export_tools.build_offline_report_html(
                 csv_path=out_paths["candidates_csv"],
                 log_path=out_paths["log_file"],
@@ -3569,6 +3712,23 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertIn("faint | N/A", html_rep)
             self.assertIn("N/A", html_rep)
             self.assertNotIn("-1.0", html_rep)
+            self.assertIn("data:image/png;base64,", html_rep)
+            self.assertNotIn("none.fits", html_rep)
+            self.assertNotIn("Download HLSP FITS", html_rep)
+
+            # Positive QLP candidate on same gapped light curve must save permanent PNG+FITS and sanitize FITS TEFF/RAD
+            f_qlp_pos = np.array(f_qlp, copy=True)
+            ph_q = np.abs(np.mod((t_qlp - 1001.25) + (0.5 * 3.52), 3.52) - (0.5 * 3.52))
+            f_qlp_pos[ph_q <= 0.06] -= 0.012
+            meta_qlp2 = {"ra": 120.5, "dec": -40.2, "teff": -1.0, "rstar": -1.0, "sector": 55, "ticid": 444556}
+            with patch.object(plt.Figure, "savefig", capture_plot):
+                verdict_qlp2 = exo_worker.evaluate_transit_signal(
+                    "TIC_444556", meta_qlp2, t_qlp, f_qlp_pos, e_qlp, out_paths, scan_mode="faint", offline=True, hlsp_source="QLP"
+                )
+            self.assertIn(verdict_qlp2, config.PERMANENT_EXPORT_DECISIONS)
+            with fits.open(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_444556.fits")) as hdul:
+                self.assertEqual(float(hdul[0].header["TEFF"]), 0.0)
+                self.assertEqual(float(hdul[0].header["RAD"]), 0.0)
 
         # 2. Asymmetric phase fold (n_left=83, n_right=10) -> vetoed as no_transit; >50% epochs near gap_edges -> no_transit
         p_asym = 4.0
@@ -3997,7 +4157,11 @@ class TestXWorldsPipeline(unittest.TestCase):
             with patch.object(data_fetch, "run_curl_with_dns_fallback", return_value=FakeProcHtml(fake_sh)), \
                  patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
                  patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=fake_ram_fetch), \
-                 patch.object(data_fetch, "parse_hlsp_lightcurve", side_effect=fake_parse):
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", side_effect=fake_parse), \
+                 patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
                 exo_worker.scan_faint_hlsp_targets(
                     55,
                     0,
@@ -4020,32 +4184,27 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertIn("Fetch failed (rc=28, http=0) for TIC_2055749999", batch_log)
 
     def test_ipv4_resilient_fetch_nasa_tap_toi_and_worker_timeout_stop(self):
-        """Verify IPv4-only transport, NASA TAP primary TOI loading, local cache rule, and 3-timeout stop."""
+        """Verify dual-stack transport, NASA TAP primary TOI loading, local cache rule, and 3-timeout stop."""
         import json
         import tempfile
         import time
         from unittest.mock import patch
         from xworlds import catalog_index
 
-        # 1. Verify no IPv6 DoH URLs or -6 remain in transport, catalog, daemon, or state.json
+        # 1. Verify dual-stack Happy Eyeballs and IPv4/IPv6 multi-DoH endpoints exist cleanly
         for f_rel in (
             os.path.join("xworlds", "data_fetch.py"),
             os.path.join("xworlds", "catalog_index.py"),
-            os.path.join("server", "exo_daemon.py"),
         ):
             with open(os.path.join(BASE_DIR, f_rel), "r", encoding="utf-8") as f_src:
                 src_txt = f_src.read()
-            self.assertNotIn("2001:4860", src_txt, f_rel)
-            self.assertNotIn("2606:4700", src_txt, f_rel)
-            self.assertNotIn('"-6"', src_txt, f_rel)
-            self.assertNotIn("'-6'", src_txt, f_rel)
+            self.assertIn("--happy-eyeballs-timeout-ms", src_txt, f_rel)
+            self.assertIn("https://1.1.1.1/dns-query", src_txt, f_rel)
+            self.assertIn("https://8.8.8.8/dns-query", src_txt, f_rel)
+            self.assertIn("https://[2606:4700:4700::1111]/dns-query", src_txt, f_rel)
+            self.assertIn("https://[2001:4860:4860::8888]/dns-query", src_txt, f_rel)
 
-        with open(os.path.join(BASE_DIR, "data", "state.json"), "r", encoding="utf-8") as fst:
-            live_state_txt = fst.read()
-        self.assertNotIn("2001:4860", live_state_txt)
-        self.assertNotIn("2606:4700", live_state_txt)
-
-        # 2. Verify fetch_url_resilient passes -4 -L, fails over on rc=28, saves doh_url, and logs route once
+        # 2. Verify fetch_url_resilient uses Happy Eyeballs, fails over on rc=28, saves doh_url, and logs route once
         class FakeProc:
             def __init__(self, rc, out_val, err_val=b""):
                 self.returncode = rc
@@ -4073,22 +4232,25 @@ class TestXWorldsPipeline(unittest.TestCase):
                 if hasattr(data_fetch, "reset_network_route_log"):
                     data_fetch.reset_network_route_log()
 
-                # Reject stale IPv6 doh_url from state.json
-                self.assertEqual(data_fetch.get_persisted_doh_url(st_p), "")
+                # Accept valid HTTPS IPv6 DoH URL from state.json
+                self.assertEqual(
+                    data_fetch.get_persisted_doh_url(st_p),
+                    "https://[2001:4860:4860::8888]/dns-query",
+                )
 
                 seen_cmds = []
 
-                def fake_ipv4_failover(cmd, **kwargs):
+                def fake_multi_doh_failover(cmd, **kwargs):
                     seen_cmds.append(list(cmd))
                     if "--doh-url" in cmd:
                         doh_val = cmd[cmd.index("--doh-url") + 1]
-                        if doh_val == "https://8.8.8.8/dns-query":
-                            return FakeProc(28, b"", b"curl: (28) timeout")
                         if doh_val == "https://1.1.1.1/dns-query":
-                            return FakeProc(0, b"ok-cf", b"HTTP/2 200\r\n")
+                            return FakeProc(28, b"", b"curl: (28) timeout")
+                        if doh_val == "https://8.8.8.8/dns-query":
+                            return FakeProc(0, b"ok-goog", b"HTTP/2 200\r\n")
                     return FakeProc(28, b"", b"curl: (28) timeout")
 
-                with patch.object(data_fetch.subprocess, "run", side_effect=fake_ipv4_failover):
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_multi_doh_failover):
                     r1 = data_fetch.fetch_url_resilient(
                         "https://exoplanetarchive.ipac.caltech.edu/TAP/sync",
                         connect_timeout=6,
@@ -4102,21 +4264,23 @@ class TestXWorldsPipeline(unittest.TestCase):
                     )
 
                 self.assertTrue(r1["ok"])
-                self.assertEqual(r1["doh_url"], "https://1.1.1.1/dns-query")
+                self.assertEqual(r1["doh_url"], "https://8.8.8.8/dns-query")
                 self.assertTrue(r2["ok"])
                 self.assertEqual(len(seen_cmds), 4)
                 for cmd_item in seen_cmds:
-                    self.assertIn("-4", cmd_item)
+                    self.assertIn("--happy-eyeballs-timeout-ms", cmd_item)
+                    self.assertIn("200", cmd_item)
                     self.assertIn("-L", cmd_item)
+                    self.assertNotIn("-4", cmd_item)
                     self.assertNotIn("-6", cmd_item)
                 self.assertNotIn("--doh-url", seen_cmds[0])
-                self.assertIn("https://8.8.8.8/dns-query", seen_cmds[1])
-                self.assertIn("https://1.1.1.1/dns-query", seen_cmds[2])
-                self.assertIn("https://1.1.1.1/dns-query", seen_cmds[3])
+                self.assertIn("https://1.1.1.1/dns-query", seen_cmds[1])
+                self.assertIn("https://8.8.8.8/dns-query", seen_cmds[2])
+                self.assertIn("https://8.8.8.8/dns-query", seen_cmds[3])
 
                 with open(st_p, "r", encoding="utf-8") as fs_chk:
                     saved_st = json.load(fs_chk)
-                self.assertEqual(saved_st["doh_url"], "https://1.1.1.1/dns-query")
+                self.assertEqual(saved_st["doh_url"], "https://8.8.8.8/dns-query")
 
                 with open(log_p, "r", encoding="utf-8") as fl_chk:
                     route_log = fl_chk.read()
@@ -4912,7 +5076,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "      match: (req) => {\n"
             "        const rawKey = typeof req === 'string' ? req : req.url;\n"
             "        const pathKey = rawKey.startsWith('http') ? new URL(rawKey).pathname : rawKey;\n"
-            "        const c = cacheStore['xworlds-shell-v3'] || {};\n"
+            "        const c = cacheStore['xworlds-shell-v6'] || {};\n"
             "        return Promise.resolve(c[rawKey] || c[pathKey] || undefined);\n"
             "      }\n"
             "    },\n"
@@ -4934,7 +5098,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "  let installDone = null;\n"
             "  swListeners.install({ waitUntil: (p) => { installDone = p; } });\n"
             "  await installDone;\n"
-            "  const c3 = cacheStore['xworlds-shell-v3'] || {};\n"
+            "  const c3 = cacheStore['xworlds-shell-v6'] || {};\n"
             "  if (c3['/'] || c3['/index.html']) throw new Error('sw install cached 42-byte fallback HTML');\n"
             "  if (!c3['/app.js']) throw new Error('sw install missed /app.js');\n"
             "  let fetchResP = null;\n"
@@ -4953,6 +5117,1976 @@ class TestXWorldsPipeline(unittest.TestCase):
         )
         res = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+    def test_curl_rc26_prevention_and_stderr_logging(self):
+        """Verify --data-raw, DEVNULL stdin, rc=26 short-circuit, and stderr logging."""
+        import http.server
+        import subprocess
+        import threading
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        received_bodies = []
+
+        class _PostHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8", errors="replace")
+                received_bodies.append(body)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _PostHandler)
+        srv_port = srv.server_address[1]
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_state = getattr(data_fetch, "_STATE_JSON_PATH", "")
+        orig_persist = getattr(data_fetch, "_PERSIST_DOH_ENABLED", False)
+        orig_cat_doh = getattr(catalog_index, "_LAST_WORKING_DOH_URL", "")
+        orig_cat_err = getattr(catalog_index, "_LAST_FETCH_ERROR", "")
+        orig_mast_err = getattr(data_fetch, "LAST_MAST_ERROR", "")
+
+        try:
+            data_fetch._ACTIVE_DOH_URL = ""
+            data_fetch.set_state_json_path(os.path.join(self._iso_tmp_dir.name, "state.json"))
+            base_url = "http://127.0.0.1:" + str(srv_port) + "/post"
+
+            # Step 1: Verify real curl sends leading-@ POST payloads via --data-raw with DEVNULL stdin
+            real_run = subprocess.run
+            spy_calls = []
+
+            def spy_subproc_run(cmd, **kwargs):
+                spy_calls.append((list(cmd), kwargs.get("stdin")))
+                return real_run(cmd, **kwargs)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=spy_subproc_run):
+                res_at = data_fetch.fetch_url_resilient(
+                    base_url,
+                    connect_timeout=2,
+                    max_time=5,
+                    post_data="@/nonexistent_xworlds_rc26_payload",
+                )
+                res_stdin = data_fetch.fetch_url_resilient(
+                    base_url,
+                    connect_timeout=2,
+                    max_time=5,
+                    post_data="@-",
+                )
+
+            self.assertTrue(res_at["ok"], res_at)
+            self.assertTrue(res_stdin["ok"], res_stdin)
+            self.assertEqual(received_bodies, ["@/nonexistent_xworlds_rc26_payload", "@-"])
+            self.assertEqual(len(spy_calls), 2)
+            for cmd_item, stdin_arg in spy_calls:
+                self.assertEqual(stdin_arg, subprocess.DEVNULL)
+                self.assertIn("-s", cmd_item)
+                self.assertIn("-S", cmd_item)
+                self.assertIn("--data-raw", cmd_item)
+                self.assertNotIn("-d", cmd_item)
+
+            # Step 2: Reproduce real curl rc=26 with -sS and verify DoH short-circuit (1 attempt)
+            rc26_spy = []
+
+            def spy_rc26_run(cmd, **kwargs):
+                rc26_spy.append((list(cmd), kwargs.get("stdin")))
+                return real_run(cmd, **kwargs)
+
+            missing_upload = os.path.join(self._iso_tmp_dir.name, "missing_upload_target.bin")
+            with patch.object(data_fetch.subprocess, "run", side_effect=spy_rc26_run):
+                proc_26 = data_fetch.run_curl_with_dns_fallback(
+                    ["curl", "-4", "-s", "-S", "-L", "-D", "/dev/stderr", "-T", missing_upload, base_url],
+                    timeout_sec=5,
+                )
+            self.assertEqual(proc_26.returncode, 26)
+            self.assertEqual(len(rc26_spy), 1)
+            self.assertEqual(rc26_spy[0][1], subprocess.DEVNULL)
+            extracted_26 = data_fetch._extract_curl_stderr_reason(proc_26.stderr)
+            self.assertIn("curl: (26)", extracted_26)
+
+            # Step 3: Verify fetch_url_resilient and callers log short curl stderr on rc=26
+            class FakeProc:
+                def __init__(self, rc, out_val, err_val):
+                    self.returncode = rc
+                    self.stdout = out_val
+                    self.stderr = err_val
+                    self.args = ["curl", "-4", "-s", "-S", "-L"]
+
+            fake_stderr = b"curl: (26) Failed to open/read local data from file/application\n"
+            self.assertEqual(
+                data_fetch._extract_curl_stderr_reason(
+                    b"HTTP/1.1 100 Continue\r\n\r\ncurl: (26) Failed to open/read local data from file/application\n"
+                ),
+                "curl: (26) Failed to open/read local data from file/application",
+            )
+            mock_calls = []
+
+            def fake_rc26_resilient(cmd, **kwargs):
+                mock_calls.append((list(cmd), kwargs.get("stdin")))
+                return FakeProc(26, b"", fake_stderr)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_rc26_resilient):
+                res_err = data_fetch.fetch_url_resilient(
+                    "https://mast.stsci.edu/api/v0.1/invoke",
+                    connect_timeout=5,
+                    max_time=8,
+                    post_data="request=test",
+                )
+                self.assertFalse(res_err["ok"])
+                self.assertEqual(res_err["rc"], 26)
+                self.assertEqual(len(mock_calls), 1)
+                self.assertEqual(mock_calls[0][1], subprocess.DEVNULL)
+                self.assertEqual(
+                    res_err["stderr_error"],
+                    "curl: (26) Failed to open/read local data from file/application",
+                )
+                self.assertEqual(
+                    res_err["error"],
+                    "rc=26, http=0 | curl: (26) Failed to open/read local data from file/application",
+                )
+
+                # Verify MAST, TAP, ExoFOP, and preflight log short stderr reason without breaking rc/http tokens
+                self.assertEqual(data_fetch.resolve_tic_fits_url("TIC_260647166"), "")
+                self.assertIn("MAST lookup failed for TIC_260647166 (rc=26, http=0)", data_fetch.LAST_MAST_ERROR)
+                self.assertIn("curl: (26) Failed to open/read local data from file/application", data_fetch.LAST_MAST_ERROR)
+
+                data_fetch.fetch_tap_json_via_curl("https://simbad.cds.unistra.fr/simbad/sim-tap/sync", "SELECT 1")
+                self.assertEqual(data_fetch.query_exofop_tess("260647166"), "catalog_offline")
+
+                preflight_log = os.path.join(self._iso_tmp_dir.name, "preflight.log")
+                self.assertFalse(exo_worker.run_live_preflight_probe("sibling", preflight_log, offline=False))
+
+            with open(data_fetch._TELEMETRY_LOG_PATH, "r", encoding="utf-8") as ft:
+                tlog = ft.read()
+            self.assertEqual(tlog.count("curl: (26) Failed to open/read local data from file/application"), 3)
+            with open(preflight_log, "r", encoding="utf-8") as fp:
+                plog = fp.read()
+            self.assertIn("(rc=26, http=0)", plog)
+            self.assertIn("curl: (26) Failed to open/read local data from file/application", plog)
+
+            # Step 4: Verify catalog_index.fetch_text_with_doh guards schemes, passes DEVNULL, and records rc=26 stderr
+            with patch.object(catalog_index.subprocess, "run") as m_cat_run:
+                self.assertEqual(catalog_index.fetch_text_with_doh("file:///etc/passwd", timeout_sec=5), "")
+                m_cat_run.assert_not_called()
+            self.assertIn("invalid URL scheme", catalog_index.get_last_fetch_error())
+
+            cat_calls = []
+
+            def fake_cat_rc26(cmd, **kwargs):
+                cat_calls.append((list(cmd), kwargs.get("stdin")))
+                return FakeProc(26, b"", b"curl: (26) Failed to open/read local data from file/application\n")
+
+            with patch.object(catalog_index.subprocess, "run", side_effect=fake_cat_rc26):
+                out_cat = catalog_index.fetch_text_with_doh("https://archive.stsci.edu/", timeout_sec=5)
+            self.assertEqual(out_cat, "")
+            self.assertEqual(len(cat_calls), 1)
+            self.assertEqual(cat_calls[0][1], subprocess.DEVNULL)
+            self.assertIn("rc=26", catalog_index.get_last_fetch_error())
+            self.assertIn("curl: (26)", catalog_index.get_last_fetch_error())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            data_fetch._ACTIVE_DOH_URL = orig_active
+            data_fetch._STATE_JSON_PATH = orig_state
+            data_fetch._PERSIST_DOH_ENABLED = orig_persist
+            data_fetch.LAST_MAST_ERROR = orig_mast_err
+            catalog_index._LAST_WORKING_DOH_URL = orig_cat_doh
+            catalog_index._LAST_FETCH_ERROR = orig_cat_err
+
+    def test_ogle_dns_quad9_and_a_only_resolve_recovery(self):
+        """Verify Quad9 DoH, A-only JSON --resolve recovery, IPv4 cache reuse, and eviction."""
+        import json
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        class FakeProc:
+            def __init__(self, rc, out_val, err_val=b"", args=None):
+                self.returncode = rc
+                self.stdout = out_val
+                self.stderr = err_val
+                if args is not None:
+                    self.args = list(args)
+
+        ews_html = (
+            "<HTML><BODY><H1>OGLE-IV EWS 2026 SEASON</H1><TABLE>"
+            + '<TR><TD><TD><A HREF="blg-0001.html">2026-BLG-0001</A>'
+            + "<TD>BLG499<TD>100<TD>17:19:55.45<TD>-30:16:43.4"
+            + "<TD>2461065.105<TD>2026-01-24.61<TD>42.900<TD>0.182<TD>5.551</TR>"
+            + "</TABLE></BODY></HTML>"
+        ).encode("latin1")
+        doh_json = json.dumps({
+            "Status": 0,
+            "Answer": [
+                {"type": 5, "data": "sirius.astrouw.edu.pl."},
+                {"type": 1, "data": "193.0.88.1"},
+            ],
+        }).encode("utf-8")
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_state = getattr(data_fetch, "_STATE_JSON_PATH", "")
+        orig_persist = getattr(data_fetch, "_PERSIST_DOH_ENABLED", False)
+        orig_cat_doh = getattr(catalog_index, "_LAST_WORKING_DOH_URL", "")
+        orig_cat_pref = getattr(catalog_index, "_PREFERRED_DOH_URL", "")
+        st_path = os.path.join(self._iso_tmp_dir.name, "ogle_dns_state.json")
+        with open(st_path, "w", encoding="utf-8") as fs:
+            json.dump({"status": "idle", "doh_url": ""}, fs)
+
+        try:
+            data_fetch.set_state_json_path(st_path)
+            data_fetch._ACTIVE_DOH_URL = ""
+            if hasattr(data_fetch, "clear_host_ipv4_cache"):
+                data_fetch.clear_host_ipv4_cache()
+
+            # 1. Verify Cloudflare IPv6 DoH succeeds when system, 1.1.1.1, and 8.8.8.8 time out (rc=28)
+            cf6_cmds = []
+
+            def fake_cf6_ok(cmd, **kwargs):
+                cf6_cmds.append(list(cmd))
+                if "--doh-url" in cmd and cmd[cmd.index("--doh-url") + 1] == "https://[2606:4700:4700::1111]/dns-query":
+                    return FakeProc(0, ews_html, b"HTTP/1.1 200 OK\r\n\r\n", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out after 6002 milliseconds\n", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_cf6_ok):
+                alerts = data_fetch.fetch_ogle_ews_alerts(count=1)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]["event_id"], "OGLE-2026-BLG-0001")
+            self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://[2606:4700:4700::1111]/dns-query")
+            with open(st_path, "r", encoding="utf-8") as fs_chk:
+                self.assertEqual(json.load(fs_chk).get("doh_url"), "https://[2606:4700:4700::1111]/dns-query")
+
+            # 2. Verify A-only JSON DoH -> --resolve recovery, IPv4 cache reuse, and eviction
+            data_fetch._ACTIVE_DOH_URL = ""
+            if hasattr(data_fetch, "clear_host_ipv4_cache"):
+                data_fetch.clear_host_ipv4_cache()
+            resolve_cmds = []
+
+            def fake_resolve_only(cmd, **kwargs):
+                resolve_cmds.append(list(cmd))
+                url_str = str(cmd[-1])
+                if "8.8.8.8/resolve" in url_str and "ogle.astrouw.edu.pl" in url_str:
+                    return FakeProc(0, doh_json, b"HTTP/2 200\r\n\r\n", args=cmd)
+                if "--resolve" in cmd and "ogle.astrouw.edu.pl:443:193.0.88.1" in cmd:
+                    if "phot.dat" in url_str:
+                        return FakeProc(0, b"2461000.0 18.0 0.02\n", b"HTTP/1.1 200 OK\r\n\r\n", args=cmd)
+                    return FakeProc(0, ews_html, b"HTTP/1.1 200 OK\r\n\r\n", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out after 6002 milliseconds\n", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_resolve_only):
+                alerts_res = data_fetch.fetch_ogle_ews_alerts(count=1)
+                self.assertEqual(len(alerts_res), 1)
+                before_phot_calls = len(resolve_cmds)
+                phot_res = data_fetch.fetch_url_resilient(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/data/2026/blg-0001/phot.dat",
+                    connect_timeout=6,
+                    max_time=12,
+                )
+            self.assertTrue(phot_res["ok"])
+            self.assertEqual(len(resolve_cmds) - before_phot_calls, 1)
+            self.assertIn("--resolve", resolve_cmds[-1])
+            self.assertIn("ogle.astrouw.edu.pl:443:193.0.88.1", resolve_cmds[-1])
+
+            # Simulate stale cached IP failing (rc=28) -> evict and recover via [2606:4700:4700::1111]
+            evict_cmds = []
+
+            def fake_stale_cache(cmd, **kwargs):
+                evict_cmds.append(list(cmd))
+                if "--resolve" in cmd:
+                    return FakeProc(28, b"", b"curl: (28) connect timed out\n", args=cmd)
+                if "--doh-url" in cmd and cmd[cmd.index("--doh-url") + 1] == "https://[2606:4700:4700::1111]/dns-query":
+                    return FakeProc(0, b"recovered-ok", b"HTTP/1.1 200 OK\r\n\r\n", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out\n", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_stale_cache):
+                rec_res = data_fetch.fetch_url_resilient(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    connect_timeout=5,
+                    max_time=8,
+                )
+            self.assertTrue(rec_res["ok"])
+            self.assertEqual(rec_res["text"], "recovered-ok")
+            self.assertIn("--resolve", evict_cmds[0])
+
+            # 3. Verify catalog_index.fetch_text_with_doh recovers via [2606:4700:4700::1111] and --resolve
+            catalog_index._LAST_WORKING_DOH_URL = ""
+            catalog_index._PREFERRED_DOH_URL = ""
+            if hasattr(catalog_index, "clear_host_ipv4_cache"):
+                catalog_index.clear_host_ipv4_cache()
+
+            def fake_cat_cf6(cmd, **kwargs):
+                if "--doh-url" in cmd and cmd[cmd.index("--doh-url") + 1] == "https://[2606:4700:4700::1111]/dns-query":
+                    return FakeProc(0, ews_html, b"", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out after 5008 milliseconds\n", args=cmd)
+
+            with patch.object(catalog_index.subprocess, "run", side_effect=fake_cat_cf6):
+                txt_cf6 = catalog_index.fetch_text_with_doh("https://ogle.astrouw.edu.pl/ogle4/ews/ews.html", timeout_sec=12)
+            self.assertIn("2026-BLG-0001", txt_cf6)
+            self.assertEqual(catalog_index.get_last_working_doh_url(), "https://[2606:4700:4700::1111]/dns-query")
+
+            catalog_index._LAST_WORKING_DOH_URL = ""
+            if hasattr(catalog_index, "clear_host_ipv4_cache"):
+                catalog_index.clear_host_ipv4_cache()
+
+            def fake_cat_resolve(cmd, **kwargs):
+                url_str = str(cmd[-1])
+                if "8.8.8.8/resolve" in url_str:
+                    return FakeProc(0, doh_json, b"", args=cmd)
+                if "--resolve" in cmd and "ogle.astrouw.edu.pl:443:193.0.88.1" in cmd:
+                    return FakeProc(0, ews_html, b"", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out after 5008 milliseconds\n", args=cmd)
+
+            with patch.object(catalog_index.subprocess, "run", side_effect=fake_cat_resolve):
+                txt_res = catalog_index.fetch_text_with_doh("https://ogle.astrouw.edu.pl/ogle4/ews/ews.html", timeout_sec=12)
+            self.assertIn("2026-BLG-0001", txt_res)
+
+            # 4. Verify --dns-servers recovery and rc=2 ignoring when curl lacks c-ares
+            data_fetch._ACTIVE_DOH_URL = ""
+            data_fetch.clear_host_ipv4_cache()
+
+            def fake_dns_servers_ok(cmd, **kwargs):
+                if "--dns-servers" in cmd:
+                    return FakeProc(0, ews_html, b"HTTP/1.1 200 OK\r\n\r\n", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out\n", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_dns_servers_ok):
+                ds_res = data_fetch.fetch_url_resilient(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    connect_timeout=5,
+                    max_time=8,
+                )
+            self.assertTrue(ds_res["ok"])
+            self.assertIn("Direct IPv4 DNS", ds_res["route"])
+
+            def fake_dns_servers_unsupported(cmd, **kwargs):
+                if "--dns-servers" in cmd:
+                    return FakeProc(2, b"", b"curl: option --dns-servers: unknown\n", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) Resolving timed out after 5008 milliseconds\n", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_dns_servers_unsupported):
+                rc2_res = data_fetch.fetch_url_resilient(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    connect_timeout=5,
+                    max_time=8,
+                )
+            self.assertFalse(rc2_res["ok"])
+            self.assertEqual(rc2_res["rc"], 28)
+        finally:
+            if hasattr(data_fetch, "clear_host_ipv4_cache"):
+                data_fetch.clear_host_ipv4_cache()
+            if hasattr(catalog_index, "clear_host_ipv4_cache"):
+                catalog_index.clear_host_ipv4_cache()
+            data_fetch._ACTIVE_DOH_URL = orig_active
+            data_fetch._STATE_JSON_PATH = orig_state
+            data_fetch._PERSIST_DOH_ENABLED = orig_persist
+            catalog_index._LAST_WORKING_DOH_URL = orig_cat_doh
+            catalog_index._PREFERRED_DOH_URL = orig_cat_pref
+
+    def test_dual_stack_happy_eyeballs_and_last_resort_fallbacks(self):
+        """Verify Happy Eyeballs flags, bounded timeouts, and explicit -4/-6 last-resort order."""
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        class FakeProc:
+            def __init__(self, rc, out_val, err_val=b"", args=None):
+                self.returncode = rc
+                self.stdout = out_val
+                self.stderr = err_val
+                if args is not None:
+                    self.args = list(args)
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_cat_doh = getattr(catalog_index, "_LAST_WORKING_DOH_URL", "")
+        orig_cat_pref = getattr(catalog_index, "_PREFERRED_DOH_URL", "")
+
+        try:
+            data_fetch._ACTIVE_DOH_URL = ""
+            data_fetch.clear_host_ipv4_cache()
+            catalog_index._LAST_WORKING_DOH_URL = ""
+            catalog_index._PREFERRED_DOH_URL = ""
+            catalog_index.clear_host_ipv4_cache()
+
+            # 1. Verify dual-stack flag generation (no -4/-6, bounded timeouts, --happy-eyeballs-timeout-ms 200)
+            built_dual = data_fetch._build_curl_cmd_for_resolver(
+                ["curl", "-s", "https://mast.stsci.edu/api/v0.1/invoke"],
+                "",
+                12,
+            )
+            self.assertNotIn("-4", built_dual)
+            self.assertNotIn("-6", built_dual)
+            self.assertIn("--happy-eyeballs-timeout-ms", built_dual)
+            he_idx = built_dual.index("--happy-eyeballs-timeout-ms")
+            self.assertEqual(built_dual[he_idx + 1], "200")
+            self.assertIn("--connect-timeout", built_dual)
+            self.assertIn("--max-time", built_dual)
+
+            # 2. Verify data_fetch probes dual-stack chain before explicit -4 and -6 fallbacks
+            df_cmds = []
+
+            def fake_df_ipv6_last_resort(cmd, **kwargs):
+                df_cmds.append(list(cmd))
+                if "-6" in cmd and "--doh-url" in cmd:
+                    if cmd[cmd.index("--doh-url") + 1] == "https://[2606:4700:4700::1111]/dns-query":
+                        return FakeProc(0, b"ok-v6-fallback", b"HTTP/2 200\r\n", args=cmd)
+                return FakeProc(28, b"", b"curl: (28) timeout", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_df_ipv6_last_resort):
+                res_df = data_fetch.fetch_url_resilient(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    connect_timeout=5,
+                    max_time=8,
+                )
+
+            self.assertTrue(res_df["ok"])
+            self.assertEqual(res_df["text"], "ok-v6-fallback")
+            self.assertIn("[IPv6 Fallback]", res_df["route"])
+
+            # First 5 attempts must be dual-stack Happy Eyeballs (no -4 or -6) in exact order
+            dual_routes = []
+            for item in df_cmds[:5]:
+                self.assertNotIn("-4", item)
+                self.assertNotIn("-6", item)
+                self.assertIn("--happy-eyeballs-timeout-ms", item)
+                self.assertIn("200", item)
+                if "--doh-url" in item:
+                    dual_routes.append(item[item.index("--doh-url") + 1])
+                else:
+                    dual_routes.append("")
+            self.assertEqual(
+                dual_routes,
+                [
+                    "",
+                    "https://1.1.1.1/dns-query",
+                    "https://8.8.8.8/dns-query",
+                    "https://[2606:4700:4700::1111]/dns-query",
+                    "https://[2001:4860:4860::8888]/dns-query",
+                ],
+            )
+            # Only later fallback attempts use explicit -4 then -6
+            self.assertIn("-4", df_cmds[5])
+            self.assertIn("-6", df_cmds[-1])
+
+            # 3. Verify catalog_index uses dual-stack Happy Eyeballs first and -4/-6 only last
+            cat_cmds = []
+
+            def fake_cat_v4_last_resort(cmd, **kwargs):
+                cat_cmds.append(list(cmd))
+                if "-4" in cmd and "--doh-url" in cmd:
+                    if cmd[cmd.index("--doh-url") + 1] == "https://1.1.1.1/dns-query":
+                        return FakeProc(0, b"<HTML>OK-V4</HTML>", b"", args=cmd)
+                return FakeProc(6, b"", b"Could not resolve host", args=cmd)
+
+            with patch.object(catalog_index.subprocess, "run", side_effect=fake_cat_v4_last_resort):
+                cat_txt = catalog_index.fetch_text_with_doh(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    timeout_sec=8,
+                )
+            self.assertEqual(cat_txt, "<HTML>OK-V4</HTML>")
+            cat_dual = []
+            for item in cat_cmds[:5]:
+                self.assertNotIn("-4", item)
+                self.assertNotIn("-6", item)
+                self.assertIn("--happy-eyeballs-timeout-ms", item)
+                if "--doh-url" in item:
+                    cat_dual.append(item[item.index("--doh-url") + 1])
+                else:
+                    cat_dual.append("")
+            self.assertEqual(
+                cat_dual,
+                [
+                    "",
+                    "https://1.1.1.1/dns-query",
+                    "https://8.8.8.8/dns-query",
+                    "https://[2606:4700:4700::1111]/dns-query",
+                    "https://[2001:4860:4860::8888]/dns-query",
+                ],
+            )
+            self.assertIn("-4", cat_cmds[-1])
+        finally:
+            data_fetch.clear_host_ipv4_cache()
+            catalog_index.clear_host_ipv4_cache()
+            data_fetch._ACTIVE_DOH_URL = orig_active
+            catalog_index._LAST_WORKING_DOH_URL = orig_cat_doh
+            catalog_index._PREFERRED_DOH_URL = orig_cat_pref
+
+    def test_multi_doh_chain_order_on_rc6_and_rc28(self):
+        """Verify system DNS -> 4 raw IP DoH order on rc=6 and rc=28 across both modules."""
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        class FakeProc:
+            def __init__(self, rc, out_val, err_val=b"", args=None):
+                self.returncode = rc
+                self.stdout = out_val
+                self.stderr = err_val
+                if args is not None:
+                    self.args = list(args)
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_cat_doh = getattr(catalog_index, "_LAST_WORKING_DOH_URL", "")
+        orig_cat_pref = getattr(catalog_index, "_PREFERRED_DOH_URL", "")
+
+        try:
+            for fail_rc in (6, 28):
+                data_fetch._ACTIVE_DOH_URL = ""
+                data_fetch.clear_host_ipv4_cache()
+                catalog_index._LAST_WORKING_DOH_URL = ""
+                catalog_index._PREFERRED_DOH_URL = ""
+                catalog_index.clear_host_ipv4_cache()
+
+                seen_df = []
+
+                def fake_df_last_doh(cmd, **kwargs):
+                    doh = ""
+                    if "--doh-url" in cmd:
+                        doh = cmd[cmd.index("--doh-url") + 1]
+                    seen_df.append(doh)
+                    if doh == "https://[2001:4860:4860::8888]/dns-query":
+                        return FakeProc(0, "df-ok-" + str(fail_rc), b"", args=cmd)
+                    return FakeProc(fail_rc, "", b"network error", args=cmd)
+
+                with patch.object(data_fetch.subprocess, "run", side_effect=fake_df_last_doh):
+                    p_df = data_fetch.run_curl_with_dns_fallback(
+                        ["curl", "-s", "-L", "https://mast.stsci.edu/api/v0/invoke"],
+                        10,
+                    )
+                self.assertEqual(p_df.returncode, 0)
+                self.assertEqual(
+                    seen_df,
+                    [
+                        "",
+                        "https://1.1.1.1/dns-query",
+                        "https://8.8.8.8/dns-query",
+                        "https://[2606:4700:4700::1111]/dns-query",
+                        "https://[2001:4860:4860::8888]/dns-query",
+                    ],
+                )
+                self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://[2001:4860:4860::8888]/dns-query")
+
+                seen_cat = []
+
+                def fake_cat_last_doh(cmd, **kwargs):
+                    doh = ""
+                    if "--doh-url" in cmd:
+                        doh = cmd[cmd.index("--doh-url") + 1]
+                    seen_cat.append(doh)
+                    if doh == "https://[2001:4860:4860::8888]/dns-query":
+                        return FakeProc(0, b"cat-ok", b"", args=cmd)
+                    return FakeProc(fail_rc, b"", b"network error", args=cmd)
+
+                with patch.object(catalog_index.subprocess, "run", side_effect=fake_cat_last_doh):
+                    out_cat = catalog_index.fetch_text_with_doh(
+                        "https://mast.stsci.edu/tess/bulk_downloads/bulk_downloads_ffi-tp-lc-dv.html",
+                        timeout_sec=10,
+                    )
+                self.assertEqual(out_cat, "cat-ok")
+                self.assertEqual(
+                    seen_cat,
+                    [
+                        "",
+                        "https://1.1.1.1/dns-query",
+                        "https://8.8.8.8/dns-query",
+                        "https://[2606:4700:4700::1111]/dns-query",
+                        "https://[2001:4860:4860::8888]/dns-query",
+                    ],
+                )
+                self.assertEqual(
+                    catalog_index.get_last_working_doh_url(),
+                    "https://[2001:4860:4860::8888]/dns-query",
+                )
+        finally:
+            data_fetch.clear_host_ipv4_cache()
+            catalog_index.clear_host_ipv4_cache()
+            data_fetch._ACTIVE_DOH_URL = orig_active
+            catalog_index._LAST_WORKING_DOH_URL = orig_cat_doh
+            catalog_index._PREFERRED_DOH_URL = orig_cat_pref
+
+    def test_cached_route_invalidation_and_network_switch_recovery(self):
+        """Verify stale cached routes invalidate immediately on rc=6/7/28 and recover cleanly."""
+        import json
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        class FakeProc:
+            def __init__(self, rc, out_val, err_val=b"", args=None):
+                self.returncode = rc
+                self.stdout = out_val
+                self.stderr = err_val
+                if args is not None:
+                    self.args = list(args)
+
+        orig_active = getattr(data_fetch, "_ACTIVE_DOH_URL", "")
+        orig_state = getattr(data_fetch, "_STATE_JSON_PATH", "")
+        orig_persist = getattr(data_fetch, "_PERSIST_DOH_ENABLED", False)
+        orig_cat_doh = getattr(catalog_index, "_LAST_WORKING_DOH_URL", "")
+        orig_cat_pref = getattr(catalog_index, "_PREFERRED_DOH_URL", "")
+
+        st_path = os.path.join(self._iso_tmp_dir.name, "net_switch_state.json")
+        with open(st_path, "w", encoding="utf-8") as fs:
+            json.dump({"status": "idle", "doh_url": "https://8.8.8.8/dns-query"}, fs)
+
+        try:
+            data_fetch.set_state_json_path(st_path)
+            data_fetch.load_persisted_doh_url(st_path)
+            data_fetch.clear_host_ipv4_cache()
+            self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://8.8.8.8/dns-query")
+
+            # Phase 1: Cached 8.8.8.8 fails (rc=28) after switching from 5G to Wi-Fi; invalidate immediately
+            observed_cached_state = []
+            phase1_routes = []
+
+            def fake_switch_to_system_dns(cmd, **kwargs):
+                doh = ""
+                if "--doh-url" in cmd:
+                    doh = cmd[cmd.index("--doh-url") + 1]
+                phase1_routes.append(doh)
+                if len(phase1_routes) == 2:
+                    # Right after cached idx=0 failure, in-memory cache and state.json must already be empty
+                    observed_cached_state.append(data_fetch._ACTIVE_DOH_URL)
+                    with open(st_path, "r", encoding="utf-8") as fst_mid:
+                        observed_cached_state.append(json.load(fst_mid).get("doh_url"))
+                if doh == "https://8.8.8.8/dns-query":
+                    return FakeProc(28, b"", b"curl: (28) timeout", args=cmd)
+                if doh == "":
+                    return FakeProc(0, b"wifi-system-ok", b"HTTP/2 200\r\n", args=cmd)
+                return FakeProc(6, b"", b"fail", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_switch_to_system_dns):
+                res_wifi = data_fetch.fetch_url_resilient(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    connect_timeout=5,
+                    max_time=8,
+                )
+            self.assertTrue(res_wifi["ok"])
+            self.assertEqual(res_wifi["text"], "wifi-system-ok")
+            self.assertEqual(phase1_routes, ["https://8.8.8.8/dns-query", ""])
+            self.assertEqual(observed_cached_state, ["", ""])
+            self.assertEqual(data_fetch._ACTIVE_DOH_URL, "")
+            with open(st_path, "r", encoding="utf-8") as fst_after:
+                self.assertEqual(json.load(fst_after).get("doh_url"), "")
+
+            # Phase 2: Switch from Wi-Fi to hotspot -> system DNS fails (rc=6), recovers via IPv6 DoH
+            phase2_routes = []
+
+            def fake_switch_to_ipv6_doh(cmd, **kwargs):
+                doh = ""
+                if "--doh-url" in cmd:
+                    doh = cmd[cmd.index("--doh-url") + 1]
+                phase2_routes.append(doh)
+                if doh == "https://[2001:4860:4860::8888]/dns-query":
+                    return FakeProc(0, b"hotspot-v6-ok", b"HTTP/2 200\r\n", args=cmd)
+                return FakeProc(6, b"", b"Could not resolve host", args=cmd)
+
+            with patch.object(data_fetch.subprocess, "run", side_effect=fake_switch_to_ipv6_doh):
+                res_hot = data_fetch.fetch_url_resilient(
+                    "https://mast.stsci.edu/api/v0.1/invoke",
+                    connect_timeout=5,
+                    max_time=8,
+                )
+            self.assertTrue(res_hot["ok"])
+            self.assertEqual(
+                phase2_routes,
+                [
+                    "",
+                    "https://1.1.1.1/dns-query",
+                    "https://8.8.8.8/dns-query",
+                    "https://[2606:4700:4700::1111]/dns-query",
+                    "https://[2001:4860:4860::8888]/dns-query",
+                ],
+            )
+            self.assertEqual(data_fetch._ACTIVE_DOH_URL, "https://[2001:4860:4860::8888]/dns-query")
+            with open(st_path, "r", encoding="utf-8") as fst_hot:
+                self.assertEqual(
+                    json.load(fst_hot).get("doh_url"),
+                    "https://[2001:4860:4860::8888]/dns-query",
+                )
+
+            # Phase 3: catalog_index invalidates stale cached IPv6 DoH on rc=7 and recovers via 1.1.1.1
+            catalog_index._LAST_WORKING_DOH_URL = "https://[2001:4860:4860::8888]/dns-query"
+            catalog_index._PREFERRED_DOH_URL = "https://[2001:4860:4860::8888]/dns-query"
+            catalog_index.clear_host_ipv4_cache()
+            cat_mid_state = []
+            cat_routes = []
+
+            def fake_cat_switch(cmd, **kwargs):
+                doh = ""
+                if "--doh-url" in cmd:
+                    doh = cmd[cmd.index("--doh-url") + 1]
+                cat_routes.append(doh)
+                if len(cat_routes) == 2:
+                    cat_mid_state.append(catalog_index.get_last_working_doh_url())
+                if doh == "https://1.1.1.1/dns-query":
+                    return FakeProc(0, b"cat-recovered", b"", args=cmd)
+                if doh == "https://[2001:4860:4860::8888]/dns-query":
+                    return FakeProc(7, b"", b"Failed to connect", args=cmd)
+                return FakeProc(28, b"", b"timeout", args=cmd)
+
+            with patch.object(catalog_index.subprocess, "run", side_effect=fake_cat_switch):
+                txt_cat = catalog_index.fetch_text_with_doh(
+                    "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html",
+                    timeout_sec=10,
+                )
+            self.assertEqual(txt_cat, "cat-recovered")
+            self.assertEqual(cat_mid_state, [""])
+            self.assertEqual(
+                cat_routes,
+                [
+                    "https://[2001:4860:4860::8888]/dns-query",
+                    "",
+                    "https://1.1.1.1/dns-query",
+                ],
+            )
+            self.assertEqual(catalog_index.get_last_working_doh_url(), "https://1.1.1.1/dns-query")
+        finally:
+            data_fetch.clear_host_ipv4_cache()
+            catalog_index.clear_host_ipv4_cache()
+            data_fetch._ACTIVE_DOH_URL = orig_active
+            data_fetch._STATE_JSON_PATH = orig_state
+            data_fetch._PERSIST_DOH_ENABLED = orig_persist
+            catalog_index._LAST_WORKING_DOH_URL = orig_cat_doh
+            catalog_index._PREFERRED_DOH_URL = orig_cat_pref
+
+    def test_exo_daemon_ipv6_doh_validation_and_persistence(self):
+        """Verify IPv6 DoH URLs persist in exo_daemon while unsafe URLs are rejected."""
+        import json
+        from server import exo_daemon
+        from xworlds import catalog_index
+
+        orig_state = exo_daemon.STATE_JSON
+        orig_csv = exo_daemon.CANDIDATES_CSV
+        orig_cat_pref = catalog_index._PREFERRED_DOH_URL
+
+        st_path = os.path.join(self._iso_tmp_dir.name, "daemon_ipv6_state.json")
+        csv_path = os.path.join(self._iso_tmp_dir.name, "daemon_ipv6_candidates.csv")
+
+        try:
+            exo_daemon.STATE_JSON = st_path
+            exo_daemon.CANDIDATES_CSV = csv_path
+
+            valid_urls = [
+                "",
+                "https://1.1.1.1/dns-query",
+                "https://8.8.8.8/dns-query",
+                "https://[2606:4700:4700::1111]/dns-query",
+                "https://[2001:4860:4860::8888]/dns-query",
+                "https://[::1]:8443/dns-query",
+                "https://dns.google/dns-query",
+            ]
+            for v_url in valid_urls:
+                with open(st_path, "w", encoding="utf-8") as fs:
+                    json.dump({"status": "running", "pid": 99999999, "doh_url": v_url}, fs)
+                loaded_st = exo_daemon.load_synchronized_state()
+                self.assertEqual(loaded_st["doh_url"], v_url, v_url)
+                boot_st = exo_daemon.reconcile_startup_state()
+                self.assertEqual(boot_st["doh_url"], v_url, v_url)
+                self.assertEqual(catalog_index._PREFERRED_DOH_URL, v_url, v_url)
+                with open(st_path, "r", encoding="utf-8") as f_chk:
+                    self.assertEqual(json.load(f_chk).get("doh_url"), v_url, v_url)
+
+            invalid_urls = [
+                "http://[2606:4700:4700::1111]/dns-query",
+                "http://1.1.1.1/dns-query",
+                "https://[2606:4700:4700::1111]/dns-query;id",
+                "https://[2606:4700:4700::1111]/dns-query | cat",
+                "https://$(id)/dns-query",
+                "https://`id`/dns-query",
+                "https://[2606:4700:4700::1111]/dns query",
+                " https://[2606:4700:4700::1111]/dns-query",
+                "https://1.1.1.1/dns-query\n",
+                "https://[2606::1::2]/dns-query",
+                "https://[not_hex]/dns-query",
+                "https://2606:4700:4700::1111/dns-query",
+                "https://[2606:4700::1/dns-query",
+                "https://999.999.999.999/dns-query",
+                "https://12345/dns-query",
+                "ftp://[2606:4700:4700::1111]/dns-query",
+            ]
+            for bad_url in invalid_urls:
+                with open(st_path, "w", encoding="utf-8") as fs:
+                    json.dump({"status": "idle", "doh_url": bad_url}, fs)
+                loaded_bad = exo_daemon.load_synchronized_state()
+                self.assertEqual(loaded_bad["doh_url"], "", bad_url)
+                boot_bad = exo_daemon.reconcile_startup_state()
+                self.assertEqual(boot_bad["doh_url"], "", bad_url)
+                self.assertEqual(catalog_index._PREFERRED_DOH_URL, "", bad_url)
+                with open(st_path, "r", encoding="utf-8") as f_chk:
+                    self.assertEqual(json.load(f_chk).get("doh_url"), "", bad_url)
+        finally:
+            exo_daemon.STATE_JSON = orig_state
+            exo_daemon.CANDIDATES_CSV = orig_csv
+            catalog_index._PREFERRED_DOH_URL = orig_cat_pref
+
+    def test_live_scan_refill_pulls_replacement_target_and_updates_offset(self):
+        """Verify live scanners pull replacement targets and update final next_offset."""
+        import io
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        t_sim, f_sim = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+        e_sim = np.full_like(f_sim, 0.0015, dtype=np.float64)
+        t_sim2, f_sim2 = exo_worker.generate_simulated_star(4.45, 2.75, 0.012, 0.12, 0.0015)
+        e_sim2 = np.full_like(f_sim2, 0.0015, dtype=np.float64)
+
+        def make_meta(tic_num, idx_n, hlsp_src="SPOC"):
+            return {
+                "ra": 120.0 + float(idx_n),
+                "dec": -25.0 - (0.5 * float(idx_n)),
+                "teff": 5778.0,
+                "rstar": 1.0,
+                "sector": 55,
+                "ticid": tic_num,
+                "hlsp_source": hlsp_src,
+            }
+
+        # 1. Sector scanner: item 0 invalid FITS, item 1 valid -> refills 1 star (item 2) -> 2 valid rows
+        sector_calls = []
+        sector_items = [
+            {"tic_id": "TIC_900001", "url": "https://mast.example.test/s55_0.fits", "sector": 55, "source": "mast"},
+            {"tic_id": "TIC_900002", "url": "https://mast.example.test/s55_1.fits", "sector": 55, "source": "mast"},
+            {"tic_id": "TIC_900003", "url": "https://mast.example.test/s55_2.fits", "sector": 55, "source": "mast"},
+        ]
+
+        def fake_sector_slice_offset(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            sector_calls.append((int(offset), int(count)))
+            start_i = int(offset) - 10
+            batch = sector_items[start_i:start_i + count]
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = (1 if int(offset) == 10 else 2)
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+                scan_meta["total_count"] = 50
+                scan_meta["latest_release_id"] = int(sector)
+            return list(batch)
+
+        def fake_fetch_bytes(url):
+            if url.endswith("_0.fits"):
+                return (io.BytesIO(b"empty"), "")
+            if url.endswith("_1.fits"):
+                return (io.BytesIO(b"valid1"), "")
+            return (io.BytesIO(b"valid2"), "")
+
+        def fake_read_tess(stream):
+            raw_b = stream.read()
+            if raw_b == b"empty":
+                return (None, None, None, {})
+            if raw_b == b"valid1":
+                return (t_sim.copy(), f_sim.copy(), e_sim.copy(), make_meta(900002, 1))
+            return (t_sim2.copy(), f_sim2.copy(), e_sim2.copy(), make_meta(900003, 2))
+
+        with tempfile.TemporaryDirectory() as tmp_sec:
+            out_sec = exo_worker.build_output_paths(tmp_sec)
+            sec_meta = {"skipped_count": 0, "next_offset": 10, "total_count": None, "latest_release_id": None}
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=fake_sector_slice_offset), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=fake_fetch_bytes), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", side_effect=fake_read_tess), \
+                 patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
+                found_sec = exo_worker.scan_sector_targets(
+                    55, 10, 2, "", False, out_sec, skip_scanned=False, scan_meta=sec_meta
+                )
+            self.assertEqual(found_sec, 2)
+            self.assertEqual(sector_calls, [(10, 2), (12, 1)])
+            self.assertEqual(sec_meta["next_offset"], 13)
+            self.assertEqual(sec_meta["skipped_count"], 3)
+            self.assertEqual(export_tools.count_unique_candidates(out_sec["candidates_csv"]), 2)
+            with open(out_sec["log_file"], "r", encoding="utf-8") as fs_log:
+                sec_log_txt = fs_log.read()
+            self.assertIn("Refilling batch: 1/2 completed, requesting 1 replacement target from offset=12...", sec_log_txt)
+
+        # 2. Faint HLSP scanner: item 0 invalid HLSP FITS, item 1 valid -> refills 1 star -> 2 valid rows
+        hlsp_calls = []
+        hlsp_items = [
+            {"tic_id": "TIC_910001", "url": "https://mast.example.test/hlsp_0.fits", "sector": 55, "hlsp_source": "QLP", "source": "hlsp"},
+            {"tic_id": "TIC_910002", "url": "https://mast.example.test/hlsp_1.fits", "sector": 55, "hlsp_source": "QLP", "source": "hlsp"},
+            {"tic_id": "TIC_910003", "url": "https://mast.example.test/hlsp_2.fits", "sector": 55, "hlsp_source": "QLP", "source": "hlsp"},
+        ]
+
+        def fake_hlsp_slice(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            hlsp_calls.append((int(offset), int(count)))
+            start_i = int(offset) - 20
+            batch = hlsp_items[start_i:start_i + count]
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = 1
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+                scan_meta["total_count"] = 80
+                scan_meta["latest_release_id"] = int(sector)
+            return list(batch)
+
+        def fake_read_hlsp(stream):
+            raw_b = stream.read()
+            if raw_b == b"empty":
+                return (None, None, None, {})
+            if raw_b == b"valid1":
+                return (t_sim.copy(), f_sim.copy(), e_sim.copy(), make_meta(910002, 4, "QLP"))
+            return (t_sim2.copy(), f_sim2.copy(), e_sim2.copy(), make_meta(910003, 5, "QLP"))
+
+        with tempfile.TemporaryDirectory() as tmp_hlsp:
+            out_hlsp = exo_worker.build_output_paths(tmp_hlsp)
+            hlsp_meta = {"skipped_count": 0, "next_offset": 20, "total_count": None, "latest_release_id": None}
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", side_effect=fake_hlsp_slice), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=fake_fetch_bytes), \
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", side_effect=fake_read_hlsp), \
+                 patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
+                exo_worker.scan_faint_hlsp_targets(
+                    55, 20, 2, "", False, out_hlsp, skip_scanned=False, scan_meta=hlsp_meta
+                )
+            self.assertEqual(hlsp_calls, [(20, 2), (22, 1)])
+            self.assertEqual(hlsp_meta["next_offset"], 23)
+            self.assertEqual(hlsp_meta["skipped_count"], 2)
+            self.assertEqual(export_tools.count_unique_candidates(out_hlsp["candidates_csv"]), 2)
+
+        # 3. TOI sibling scanner: TOI 0 invalid FITS, TOI 1 valid -> refills TOI 2 -> 2 valid rows
+        toi_calls = []
+        toi_items = [
+            {"tic_id": "TIC_920001", "tid": 920001, "toi": "9001.01", "period": 3.52, "epoch": 1.25, "duration": 0.12, "ra": 140.0, "dec": -15.0, "fits_url": "https://mast.example.test/toi_0.fits"},
+            {"tic_id": "TIC_920002", "tid": 920002, "toi": "9002.01", "period": 3.52, "epoch": 1.25, "duration": 0.12, "ra": 141.0, "dec": -16.0, "fits_url": "https://mast.example.test/toi_1.fits"},
+            {"tic_id": "TIC_920003", "tid": 920003, "toi": "9003.01", "period": 3.52, "epoch": 1.25, "duration": 0.12, "ra": 142.0, "dec": -17.0, "fits_url": "https://mast.example.test/toi_2.fits"},
+        ]
+
+        def fake_toi_slice(limit, sector=0, dataset_url="", offline=False, offset=0, order="reverse", skip_targets=None, scan_meta=None):
+            toi_calls.append((int(offset), int(limit)))
+            batch = toi_items[offset:offset + limit]
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = 0
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+                scan_meta["total_count"] = 30
+                scan_meta["latest_release_id"] = "9003.01"
+            return list(batch)
+
+        def fake_toi_bytes(url):
+            if url.endswith("toi_0.fits"):
+                return (io.BytesIO(b"empty"), "")
+            if url.endswith("toi_1.fits"):
+                return (io.BytesIO(b"valid1"), "")
+            return (io.BytesIO(b"valid2"), "")
+
+        def fake_toi_read(stream):
+            raw_b = stream.read()
+            if raw_b == b"empty":
+                return (None, None, None, {})
+            if raw_b == b"valid1":
+                return (t_sim.copy(), f_sim.copy(), e_sim.copy(), make_meta(920002, 7))
+            return (t_sim2.copy(), f_sim2.copy(), e_sim2.copy(), make_meta(920003, 8))
+
+        with tempfile.TemporaryDirectory() as tmp_sib:
+            out_sib = exo_worker.build_output_paths(tmp_sib)
+            sib_meta = {"skipped_count": 0, "next_offset": 0, "total_count": None, "latest_release_id": None}
+            with patch.object(data_fetch, "fetch_toi_targets_for_dataset", side_effect=fake_toi_slice), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=fake_toi_bytes), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", side_effect=fake_toi_read), \
+                 patch.object(data_fetch, "fetch_all_tois_for_tic", return_value=[]), \
+                 patch.object(data_fetch, "query_simbad_otype", return_value="*"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="none"), \
+                 patch.object(data_fetch, "query_exofop_tess", return_value="clear_novel"), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", return_value=[]):
+                exo_worker.scan_toi_siblings(
+                    2, "", False, out_sib, offset=0, skip_scanned=False, scan_meta=sib_meta
+                )
+            self.assertEqual(toi_calls, [(0, 2), (2, 1)])
+            self.assertEqual(sib_meta["next_offset"], 3)
+            self.assertEqual(export_tools.count_unique_candidates(out_sib["candidates_csv"]), 2)
+
+        # 4. OGLE scanner: event 0 invalid phot.dat, event 1 valid -> refills event 2 -> 2 valid rows + scan_progress
+        ogle_calls = []
+        ogle_items = [
+            {"event_id": "OGLE-2026-BLG-0100", "ra": 268.0, "dec": -29.0, "phot_url": "https://ogle.test/0/phot.dat"},
+            {"event_id": "OGLE-2026-BLG-0101", "ra": 268.1, "dec": -29.1, "phot_url": "https://ogle.test/1/phot.dat"},
+            {"event_id": "OGLE-2026-BLG-0102", "ra": 268.2, "dec": -29.2, "phot_url": "https://ogle.test/2/phot.dat"},
+        ]
+
+        def fake_ogle_slice(year=None, count=3, dataset_url="", offset=0, order=None, skip_targets=None, scan_meta=None):
+            ogle_calls.append((int(offset), int(count)))
+            batch = ogle_items[offset:offset + count]
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = (1 if int(offset) == 0 else 1)
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+                scan_meta["total_count"] = 40
+                scan_meta["latest_release_id"] = "OGLE-2026-BLG-0102"
+            return list(batch)
+
+        t_og = np.linspace(0.0, 50.0, 40)
+        f_og = np.ones(40, dtype=np.float64)
+        e_og = np.full(40, 0.01, dtype=np.float64)
+
+        def fake_ogle_phot(url, alt_phot_url="", offline=False, extra_urls=None):
+            if "/0/" in url:
+                return (None, None, None)
+            return (t_og.copy(), f_og.copy(), e_og.copy())
+
+        fake_fit_res = {
+            "t_sorted": t_og,
+            "flux_norm": f_og,
+            "err_norm": e_og,
+            "pspl_model": f_og,
+            "t0_days": 25.0,
+            "tE_days": 15.0,
+            "tE_err": 1.0,
+            "u0": 0.2,
+            "max_mag": 2.0,
+            "seeing_sorted": None,
+            "sky_sorted": None,
+        }
+        fake_cls_res = {
+            "decision": "microlensing_anomaly",
+            "max_sigma": 8.5,
+            "wing_max_sigma": 3.0,
+            "run_points": 5,
+            "wing_run_points": 2,
+            "anom_duration_days": 1.2,
+            "anom_hours": 28.8,
+            "base_mad": 1.0,
+            "see_r": 0.0,
+            "has_seeing_data": False,
+            "delta_chi2": 95.0,
+            "anom_chi2": 95.0,
+            "resid_sigma": np.zeros(40, dtype=np.float64),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_og:
+            out_og = exo_worker.build_output_paths(tmp_og)
+            og_meta = {"skipped_count": 0, "next_offset": 0, "total_count": None, "latest_release_id": None}
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", side_effect=fake_ogle_slice), \
+                 patch.object(data_fetch, "fetch_ogle_photometry", side_effect=fake_ogle_phot), \
+                 patch.object(exo_worker.microlensing_math, "fit_pspl_emcee", return_value=fake_fit_res), \
+                 patch.object(exo_worker.microlensing_math, "classify_microlensing_event", return_value=fake_cls_res), \
+                 patch.object(exo_worker.time, "sleep"):
+                found_og = exo_worker.scan_ogle_microlensing_targets(
+                    2, "", False, out_og, offset=0, skip_scanned=False, scan_meta=og_meta
+                )
+            self.assertEqual(found_og, 2)
+            self.assertEqual(ogle_calls, [(0, 2), (2, 1)])
+            self.assertEqual(og_meta["next_offset"], 3)
+            self.assertEqual(og_meta["skipped_count"], 2)
+            self.assertEqual(export_tools.count_unique_candidates(out_og["candidates_csv"]), 2)
+            prog_p = os.path.join(tmp_og, "scan_progress.json")
+            catalog_index.update_scan_progress_record(
+                "ogle", "ogle", "reverse", last_offset=0, next_offset=og_meta["next_offset"], progress_path=prog_p
+            )
+            prog_key = catalog_index.make_progress_key("ogle", "ogle", "reverse")
+            with open(prog_p, "r", encoding="utf-8") as fp_prog:
+                prog_data = json.load(fp_prog)
+            self.assertEqual(prog_data[prog_key]["next_offset"], 3)
+            self.assertEqual(catalog_index.get_saved_next_offset("ogle", "ogle", "reverse", progress_path=prog_p), 3)
+
+    def test_live_scan_refill_stops_at_max_attempts_and_guards(self):
+        """Verify refill stops cleanly at max_attempts, stalled offset, RAM cap, or bypass flags."""
+        import io
+        import tempfile
+        from unittest.mock import patch
+        from xworlds import microlensing_math
+
+        # 1. Every target fails validation (targets=2 -> max_attempts=max(6, 12)=12) without hanging
+        sec_req_log = []
+
+        def fake_all_bad_sector(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            sec_req_log.append((int(offset), int(count)))
+            batch = []
+            idx_k = 0
+            while idx_k < int(count):
+                cur_n = int(offset) + idx_k
+                batch.append({
+                    "tic_id": "TIC_BAD_" + str(cur_n),
+                    "url": "https://mast.example.test/bad_" + str(cur_n) + ".fits",
+                    "sector": sector,
+                    "source": "mast",
+                })
+                idx_k = (idx_k + 1)
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = 0
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+                scan_meta["total_count"] = 999
+                scan_meta["latest_release_id"] = int(sector)
+            return batch
+
+        with tempfile.TemporaryDirectory() as tmp_cap:
+            out_cap = exo_worker.build_output_paths(tmp_cap)
+            cap_meta = {"skipped_count": 0, "next_offset": 0, "total_count": None, "latest_release_id": None}
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=fake_all_bad_sector), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", return_value=(None, None, None, {})):
+                found_cap = exo_worker.scan_sector_targets(
+                    55, 0, 2, "", False, out_cap, skip_scanned=False, scan_meta=cap_meta
+                )
+            self.assertEqual(found_cap, 0)
+            self.assertEqual(sum(c for _, c in sec_req_log), 12)
+            self.assertEqual(cap_meta["next_offset"], 12)
+            self.assertEqual(export_tools.count_unique_candidates(out_cap["candidates_csv"]), 0)
+
+        # 2. Same max_attempts cap=12 verification for OGLE, faint HLSP, and sibling modes
+        og_req_log = []
+
+        def fake_all_bad_ogle(year=None, count=3, dataset_url="", offset=0, order=None, skip_targets=None, scan_meta=None):
+            og_req_log.append((int(offset), int(count)))
+            batch = []
+            idx_k = 0
+            while idx_k < int(count):
+                cur_n = int(offset) + idx_k
+                batch.append({"event_id": "OGLE-BAD-" + str(cur_n), "phot_url": "https://ogle.test/bad_" + str(cur_n) + "/phot.dat"})
+                idx_k = (idx_k + 1)
+            if isinstance(scan_meta, dict):
+                scan_meta["skipped_count"] = 0
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+            return batch
+
+        with tempfile.TemporaryDirectory() as tmp_og_cap:
+            out_og_cap = exo_worker.build_output_paths(tmp_og_cap)
+            og_cap_meta = {"skipped_count": 0, "next_offset": 0}
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", side_effect=fake_all_bad_ogle), \
+                 patch.object(data_fetch, "fetch_ogle_photometry", return_value=(None, None, None)), \
+                 patch.object(exo_worker.time, "sleep"):
+                found_og_cap = exo_worker.scan_ogle_microlensing_targets(
+                    2, "", False, out_og_cap, offset=0, skip_scanned=False, scan_meta=og_cap_meta
+                )
+            self.assertEqual(found_og_cap, 0)
+            self.assertEqual(sum(c for _, c in og_req_log), 12)
+            self.assertEqual(og_cap_meta["next_offset"], 12)
+
+        # 2b. Verify faint HLSP and TOI sibling scanners also cap cleanly at max_attempts=12
+        hlsp_cap_calls = []
+
+        def fake_all_bad_hlsp(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            hlsp_cap_calls.append((int(offset), int(count)))
+            batch = []
+            idx_k = 0
+            while idx_k < int(count):
+                cur_n = int(offset) + idx_k
+                batch.append({
+                    "tic_id": "TIC_HBAD_" + str(cur_n),
+                    "url": "https://mast.example.test/hbad_" + str(cur_n) + ".fits",
+                    "sector": sector,
+                    "hlsp_source": "QLP",
+                })
+                idx_k = (idx_k + 1)
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+            return batch
+
+        toi_cap_calls = []
+
+        def fake_all_bad_toi(limit, sector=0, dataset_url="", offline=False, offset=0, order="reverse", skip_targets=None, scan_meta=None):
+            toi_cap_calls.append((int(offset), int(limit)))
+            batch = []
+            idx_k = 0
+            while idx_k < int(limit):
+                cur_n = int(offset) + idx_k
+                batch.append({
+                    "tic_id": "TIC_TBAD_" + str(cur_n),
+                    "tid": 950000 + cur_n,
+                    "toi": "950" + str(cur_n) + ".01",
+                    "period": 3.0,
+                    "epoch": 1.0,
+                    "duration": 0.1,
+                    "ra": 20.0 + float(cur_n),
+                    "dec": -20.0,
+                    "fits_url": "https://mast.example.test/tbad_" + str(cur_n) + ".fits",
+                })
+                idx_k = (idx_k + 1)
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = (int(offset) + len(batch))
+            return batch
+
+        with tempfile.TemporaryDirectory() as tmp_ht:
+            out_ht = exo_worker.build_output_paths(tmp_ht)
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", side_effect=fake_all_bad_hlsp), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", return_value=(None, None, None, {})):
+                self.assertEqual(exo_worker.scan_faint_hlsp_targets(55, 0, 2, "", False, out_ht, skip_scanned=False), 0)
+            self.assertEqual(sum(c for _, c in hlsp_cap_calls), 12)
+
+            with patch.object(data_fetch, "fetch_toi_targets_for_dataset", side_effect=fake_all_bad_toi), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", return_value=(None, None, None, {})):
+                self.assertEqual(exo_worker.scan_toi_siblings(2, "", False, out_ht, offset=0, skip_scanned=False), 0)
+            self.assertEqual(sum(c for _, c in toi_cap_calls), 12)
+
+        # 3. Stop immediately on 0-item refill, stalled offset, 3 timeouts, offline, custom_url, toi_override, or RAM cap
+        stalled_calls = []
+
+        def fake_stalled_hlsp(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            stalled_calls.append((int(offset), int(count)))
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = int(offset)
+            return [{"tic_id": "TIC_STALL", "url": "https://mast.example.test/stall.fits", "sector": 55, "hlsp_source": "QLP"}]
+
+        with tempfile.TemporaryDirectory() as tmp_g:
+            out_g = exo_worker.build_output_paths(tmp_g)
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", side_effect=fake_stalled_hlsp), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", return_value=(None, None, None, {})):
+                exo_worker.scan_faint_hlsp_targets(55, 5, 2, "", False, out_g, skip_scanned=False)
+            self.assertEqual(len(stalled_calls), 1)
+
+            # Custom URL skips refill even when validation fails
+            with patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", return_value=(None, None, None, {})):
+                self.assertEqual(exo_worker.scan_sector_targets(55, 0, 3, "https://mast.example.test/c.fits", False, out_g), 0)
+
+            # toi_override skips refill loop cleanly
+            one_toi = {"tic_id": "TIC_OVR", "tid": 123, "toi": "123.01", "period": 3.0, "epoch": 1.0, "duration": 0.1, "ra": 10.0, "dec": -10.0, "fits_url": "https://mast.example.test/t.fits"}
+            with patch.object(data_fetch, "fetch_single_toi_by_name", return_value=one_toi) as m_single, \
+                 patch.object(data_fetch, "fetch_toi_targets_for_dataset") as m_ds, \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", return_value=(None, None, None, {})):
+                self.assertEqual(exo_worker.scan_toi_siblings(3, "TOI-123.01", False, out_g), 0)
+            self.assertEqual(m_single.call_count, 1)
+            self.assertEqual(m_ds.call_count, 0)
+
+            # RAM limit failure stops refill immediately
+            ram_calls = []
+
+            def fake_ram_slice(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+                ram_calls.append((int(offset), int(count)))
+                if isinstance(scan_meta, dict):
+                    scan_meta["next_offset"] = (int(offset) + int(count))
+                return [{"tic_id": "TIC_RAM_" + str(offset), "url": "https://mast.example.test/r.fits", "sector": 55, "source": "mast"}]
+
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=fake_ram_slice), \
+                 patch.object(exo_worker.config, "check_ram_limit", return_value=False):
+                self.assertEqual(exo_worker.scan_sector_targets(55, 0, 2, "", False, out_g, skip_scanned=False), 0)
+            self.assertLessEqual(len(ram_calls), 1)
+
+            # Empty (0-item) refill pass stops cleanly with next_offset updated
+            empty_tail_calls = []
+
+            def fake_empty_tail(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+                empty_tail_calls.append((int(offset), int(count)))
+                if isinstance(scan_meta, dict):
+                    if int(offset) == 0:
+                        scan_meta["next_offset"] = 2
+                    else:
+                        scan_meta["next_offset"] = int(offset)
+                if int(offset) == 0:
+                    return [
+                        {"tic_id": "TIC_ET_0", "url": "https://mast.example.test/et0.fits", "sector": 55, "source": "mast"},
+                        {"tic_id": "TIC_ET_1", "url": "https://mast.example.test/et1.fits", "sector": 55, "source": "mast"},
+                    ]
+                return []
+
+            empty_meta = {"skipped_count": 0, "next_offset": 0}
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=fake_empty_tail), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad"), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", return_value=(None, None, None, {})):
+                self.assertEqual(exo_worker.scan_sector_targets(55, 0, 2, "", False, out_g, skip_scanned=False, scan_meta=empty_meta), 0)
+            self.assertEqual(empty_tail_calls, [(0, 2), (2, 2)])
+            self.assertEqual(empty_meta["next_offset"], 2)
+
+            # 3 consecutive network timeouts stop refill immediately across batch
+            timeout_calls = []
+
+            def fake_timeout_slice(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+                timeout_calls.append((int(offset), int(count)))
+                batch = []
+                idx_t = 0
+                while idx_t < int(count):
+                    cur_t = int(offset) + idx_t
+                    batch.append({"tic_id": "TIC_TO_" + str(cur_t), "url": "https://mast.example.test/to_" + str(cur_t) + ".fits", "sector": 55, "source": "mast"})
+                    idx_t = (idx_t + 1)
+                if isinstance(scan_meta, dict):
+                    scan_meta["next_offset"] = (int(offset) + len(batch))
+                return batch
+
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=fake_timeout_slice), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", return_value=(None, "rc=28, http=0")):
+                self.assertEqual(exo_worker.scan_sector_targets(55, 0, 2, "", False, out_g, skip_scanned=False), 0)
+            # Pass 0 tries 2 timeouts; Pass 1 hits the 3rd consecutive timeout and stops
+            self.assertEqual(len(timeout_calls), 2)
+
+            # offline=True skips refill loop (only 1 pass even if target fails duplicate/count)
+            offline_calls = []
+
+            def fake_offline_slice(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+                offline_calls.append((int(offset), int(count)))
+                return [{"tic_id": "TIC_OFF_0", "url": "offline", "sector": 55, "source": "offline"}]
+
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=fake_offline_slice):
+                self.assertGreaterEqual(exo_worker.scan_sector_targets(55, 0, 2, "", True, out_g, skip_scanned=False), 1)
+            self.assertEqual(len(offline_calls), 1)
+
+    def test_copy_log_button_ui_and_clipboard_fallback(self):
+        """Verify Copy Log button HTML, /api/export_log copy, textarea fallback, and sw.js bump."""
+        import json
+        import shutil
+        import subprocess
+
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        with open(os.path.join(config.WEB_DIR, "sw.js"), "r", encoding="utf-8") as fsw:
+            sw_src = fsw.read()
+
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1.0">', html_src)
+        self.assertIn('href="/api/export_log">Download Log</a>', html_src)
+        self.assertIn('id="clear-log-btn"', html_src)
+        self.assertIn('id="copy-log-btn"', html_src)
+        self.assertIn(">Copy Log</button>", html_src)
+        self.assertIn("addEventListener", app_src)
+        self.assertIn("/api/export_log", app_src)
+        self.assertIn("navigator.clipboard.writeText", app_src)
+        self.assertIn('execCommand("copy")', app_src)
+        self.assertIn("Copied!", app_src)
+        self.assertIn("Copy Failed", app_src)
+        self.assertIn('CACHE_NAME = "xworlds-shell-v6"', sw_src)
+        self.assertIn('"/index.html"', sw_src)
+        self.assertIn('"/app.js"', sw_src)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime unavailable")
+
+        node_script = (
+            "const vm = require('vm');\n"
+            "(async () => {\n"
+            "  const flush = () => new Promise(r => setTimeout(r, 15));\n"
+            "  function makeNode(tag, init) {\n"
+            "    const listeners = {};\n"
+            "    const children = [];\n"
+            "    return Object.assign({\n"
+            "      tagName: String(tag || 'DIV').toUpperCase(),\n"
+            "      value: '', checked: false, textContent: '', innerHTML: '', options: [],\n"
+            "      style: {}, children: children,\n"
+            "      setAttribute: () => {},\n"
+            "      focus: () => {},\n"
+            "      select: () => {},\n"
+            "      setSelectionRange: () => {},\n"
+            "      appendChild: (c) => { children.push(c); return c; },\n"
+            "      removeChild: (c) => {\n"
+            "        const idx = children.indexOf(c);\n"
+            "        if (idx >= 0) children.splice(idx, 1);\n"
+            "        return c;\n"
+            "      },\n"
+            "      addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },\n"
+            "      trigger: (ev) => {\n"
+            "        const list = listeners[ev] || [];\n"
+            "        for (let i = 0; i < list.length; i++) list[i]({ type: ev });\n"
+            "      },\n"
+            "      listenerCount: (ev) => (listeners[ev] || []).length\n"
+            "    }, init || {});\n"
+            "  }\n"
+            "  const bodyEl = makeNode('BODY');\n"
+            "  const elems = {\n"
+            "    'copy-log-btn': makeNode('BUTTON', { textContent: 'Copy Log' }),\n"
+            "    'worker-log': makeNode('PRE', { textContent: 'FALLBACK_DOM_LOG_TEXT' })\n"
+            "  };\n"
+            "  const timers = [];\n"
+            "  let exportMode = 'ok';\n"
+            "  let clipCalls = [];\n"
+            "  let clipMode = 'ok';\n"
+            "  let execCalls = [];\n"
+            "  let execResult = true;\n"
+            "  let createdTextareas = [];\n"
+            "  const ctx = {\n"
+            "    window: null, addEventListener: () => {},\n"
+            "    refreshState: () => Promise.resolve(),\n"
+            "    refreshLogs: () => Promise.resolve(),\n"
+            "    refreshCandidates: () => Promise.resolve(),\n"
+            "    document: {\n"
+            "      body: bodyEl,\n"
+            "      documentElement: bodyEl,\n"
+            "      getElementById: (id) => elems[id] || null,\n"
+            "      addEventListener: () => {}, visibilityState: 'visible',\n"
+            "      createElement: (tag) => {\n"
+            "        const el = makeNode(tag);\n"
+            "        if (String(tag).toLowerCase() === 'textarea') createdTextareas.push(el);\n"
+            "        return el;\n"
+            "      },\n"
+            "      execCommand: (cmd) => { execCalls.push(cmd); return execResult; }\n"
+            "    },\n"
+            "    localStorage: { getItem: () => null, setItem: () => {} },\n"
+            "    navigator: {\n"
+            "      clipboard: {\n"
+            "        writeText: (txt) => {\n"
+            "          clipCalls.push(txt);\n"
+            "          if (clipMode === 'reject') return Promise.reject(new Error('blocked'));\n"
+            "          return Promise.resolve();\n"
+            "        }\n"
+            "      }\n"
+            "    },\n"
+            "    setInterval: () => 1, clearInterval: () => {},\n"
+            "    setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },\n"
+            "    clearTimeout: (id) => { for (const t of timers) { if (t.id === id) t.cleared = true; } },\n"
+            "    fetch: (url) => {\n"
+            "      if (url === '/api/export_log') {\n"
+            "        if (exportMode === 'reject') return Promise.reject(new Error('net err'));\n"
+            "        if (exportMode === 'http500') return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('err') });\n"
+            "        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('FULL_SERVER_LOG_LINE_1\\nLINE_2') });\n"
+            "      }\n"
+            "      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) });\n"
+            "    },\n"
+            "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error\n"
+            "  };\n"
+            "  ctx.window = ctx;\n"
+            "  vm.createContext(ctx);\n"
+            "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+            "  await flush();\n"
+            "  if (elems['copy-log-btn'].listenerCount('click') !== 1) throw new Error('expected click listener on #copy-log-btn');\n"
+            "\n"
+            "  // Case 1: /api/export_log + navigator.clipboard.writeText succeed\n"
+            "  elems['copy-log-btn'].trigger('click');\n"
+            "  await flush();\n"
+            "  if (clipCalls.length !== 1 || clipCalls[0] !== 'FULL_SERVER_LOG_LINE_1\\nLINE_2') throw new Error('expected full log passed to clipboard.writeText');\n"
+            "  if (elems['copy-log-btn'].textContent !== 'Copied!') throw new Error('expected Copied! feedback');\n"
+            "  const t1 = timers[timers.length - 1];\n"
+            "  if (!t1 || t1.ms !== 2000) throw new Error('expected 2000ms restore timer');\n"
+            "  t1.fn();\n"
+            "  if (elems['copy-log-btn'].textContent !== 'Copy Log') throw new Error('expected Copy Log restored');\n"
+            "\n"
+            "  // Case 2: /api/export_log fails and writeText rejects -> DOM log + textarea execCommand fallback\n"
+            "  exportMode = 'reject';\n"
+            "  clipMode = 'reject';\n"
+            "  execResult = true;\n"
+            "  createdTextareas = [];\n"
+            "  execCalls = [];\n"
+            "  elems['copy-log-btn'].trigger('click');\n"
+            "  await flush();\n"
+            "  if (createdTextareas.length !== 1 || createdTextareas[0].value !== 'FALLBACK_DOM_LOG_TEXT') throw new Error('expected temporary textarea with DOM log text');\n"
+            "  if (bodyEl.children.length !== 0) throw new Error('expected temporary textarea removed after copy');\n"
+            "  if (execCalls.length !== 1 || execCalls[0] !== 'copy') throw new Error('expected execCommand(copy) fallback call');\n"
+            "  if (elems['copy-log-btn'].textContent !== 'Copied!') throw new Error('expected Copied! on execCommand fallback success');\n"
+            "  timers[timers.length - 1].fn();\n"
+            "  if (elems['copy-log-btn'].textContent !== 'Copy Log') throw new Error('expected Copy Log restored after fallback');\n"
+            "\n"
+            "  // Case 3: Both clipboard methods fail -> Copy Failed for 2000ms then Copy Log\n"
+            "  exportMode = 'http500';\n"
+            "  execResult = false;\n"
+            "  elems['copy-log-btn'].trigger('click');\n"
+            "  await flush();\n"
+            "  if (elems['copy-log-btn'].textContent !== 'Copy Failed') throw new Error('expected Copy Failed feedback when both copy paths fail');\n"
+            "  const t3 = timers[timers.length - 1];\n"
+            "  if (!t3 || t3.ms !== 2000) throw new Error('expected 2000ms restore timer on failure');\n"
+            "  t3.fn();\n"
+            "  if (elems['copy-log-btn'].textContent !== 'Copy Log') throw new Error('expected Copy Log restored after failure');\n"
+            "})().catch(err => { console.error(err); process.exit(1); });\n"
+        )
+        res = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+    def test_candidates_only_exports_and_ui_none_hiding(self):
+        """Verify CANDIDATE_EXPORT_DECISIONS, microlensing non-candidate exports, and UI/HTML hiding."""
+        import json
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        from astropy.table import Table
+        import lab.demonstration.simulate as sim_mod
+        from xworlds import vetting
+
+        expected_decisions = (
+            "planet_candidate",
+            "sibling_candidate",
+            "monotransit_candidate",
+            "anomaly_candidate",
+            "known_ctoi_match",
+            "microlensing_anomaly",
+            "microlensing_wing_anomaly",
+            "ffp_candidate",
+        )
+        self.assertEqual(config.CANDIDATE_EXPORT_DECISIONS, expected_decisions)
+
+        # 1. Verify scan_microlensing_targets writes temp PNG and none.fits for single_lens_like
+        with tempfile.TemporaryDirectory() as tmp_s:
+            out_s = exo_worker.build_output_paths(tmp_s)
+            single_lc = sim_mod.simulate_light_curve(kind="single", seed=42, cadence_minutes=30.0)
+            with patch.object(sim_mod, "simulate_light_curve", return_value=single_lc):
+                found_s = exo_worker.scan_microlensing_targets(1, out_s, offline=True)
+            self.assertEqual(found_s, 0)
+            self.assertTrue(os.path.exists(os.path.join(out_s["exports_dir"], "temp", "ROMAN_SIM_001.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_s["exports_dir"], "permanent", "ROMAN_SIM_001.png")))
+            self.assertFalse(os.path.exists(os.path.join(out_s["exports_dir"], "permanent", "hlsp_exo_roman_sim_001.fits")))
+            self.assertFalse(os.path.exists(os.path.join(out_s["exports_dir"], "temp", "hlsp_exo_roman_sim_001.fits")))
+            with open(out_s["candidates_csv"], "r", encoding="utf-8") as fs:
+                csv_s = fs.read()
+            self.assertIn(",single_lens_like,temp/ROMAN_SIM_001.png,none.fits", csv_s)
+            tab_s = Table.read(out_s["candidates_ecsv"], format="ascii.ecsv")
+            self.assertEqual(len(tab_s), 1)
+            self.assertEqual(str(tab_s["image_path"][0]), "temp/ROMAN_SIM_001.png")
+            self.assertEqual(str(tab_s["fits_path"][0]), "none.fits")
+
+        # 2. Verify positive anomaly_candidate creates permanent PNG and FITS in scan_microlensing_targets
+        with tempfile.TemporaryDirectory() as tmp_p:
+            out_p = exo_worker.build_output_paths(tmp_p)
+            planet_lc = sim_mod.simulate_light_curve(kind="planet", seed=42, cadence_minutes=30.0)
+            with patch.object(sim_mod, "simulate_light_curve", return_value=planet_lc):
+                found_p = exo_worker.scan_microlensing_targets(1, out_p, offline=True)
+            self.assertEqual(found_p, 1)
+            self.assertTrue(os.path.exists(os.path.join(out_p["exports_dir"], "permanent", "ROMAN_SIM_001.png")))
+            self.assertTrue(os.path.exists(os.path.join(out_p["exports_dir"], "permanent", "hlsp_exo_roman_sim_001.fits")))
+
+        # 3. Verify offline and ZIP HTML reports omit img, HLSP FITS text, and empty card-links for none.png/none.fits
+        with tempfile.TemporaryDirectory() as tmp_h:
+            exp_h = os.path.join(tmp_h, "exports")
+            os.makedirs(exp_h, exist_ok=True)
+            with open(os.path.join(exp_h, "POS_1.png"), "wb") as fp:
+                fp.write(b"\x89PNG\r\n\x1a\n")
+            recs = [
+                {
+                    "target": "POS_1", "ra": "10.0", "dec": "20.0", "t0_days": "1.0", "period_days": "3.5",
+                    "depth": "0.01", "duration_days": "0.1", "sde": "12.0", "oe_ratio": "0.99",
+                    "box_sharpness": "1.2", "mono_snr": "0.0", "teff_k": "5500.0", "rstar_rsun": "1.0",
+                    "scan_mode": "sector", "disposition": "planet_candidate",
+                    "image_path": "exports/POS_1.png", "fits_path": "exports/hlsp_exo_pos_1.fits",
+                    "r_comp_rjup": "1.0", "secondary_snr": "0.0", "centroid_sigma": "0.0",
+                    "simbad_type": "*", "vsx_type": "none", "exofop_status": "clear_novel",
+                    "multisector_status": "skipped", "extra_sectors_checked": "0", "hlsp_source": "SPOC",
+                },
+                {
+                    "target": "NEG_1", "ra": "11.0", "dec": "21.0", "t0_days": "0.0", "period_days": "0.0",
+                    "depth": "0.0", "duration_days": "0.0", "sde": "2.1", "oe_ratio": "1.0",
+                    "box_sharpness": "1.0", "mono_snr": "0.0", "teff_k": "5200.0", "rstar_rsun": "0.9",
+                    "scan_mode": "sector", "disposition": "no_transit",
+                    "image_path": "exports/none.png", "fits_path": "exports/none.fits",
+                    "r_comp_rjup": "0.0", "secondary_snr": "0.0", "centroid_sigma": "0.0",
+                    "simbad_type": "skipped", "vsx_type": "skipped", "exofop_status": "skipped",
+                    "multisector_status": "skipped", "extra_sectors_checked": "0", "hlsp_source": "SPOC",
+                },
+            ]
+            html_b64 = vetting.build_offline_report_html_from_records(recs, "ok", "2026-12-07 05:00:00 PM IST", exp_h, relative_paths=False).decode("utf-8")
+            self.assertIn("data:image/png;base64,", html_b64)
+            self.assertIn("HLSP FITS: hlsp_exo_pos_1.fits", html_b64)
+            self.assertNotIn("none.png", html_b64)
+            self.assertNotIn("none.fits", html_b64)
+            self.assertNotIn("<div class='card-links'></div>", html_b64)
+
+            html_rel = vetting.build_offline_report_html_from_records(recs, "ok", "2026-12-07 05:00:00 PM IST", exp_h, relative_paths=True).decode("utf-8")
+            self.assertIn("exports/POS_1.png", html_rel)
+            self.assertIn("exports/hlsp_exo_pos_1.fits", html_rel)
+            self.assertNotIn("none.png", html_rel)
+            self.assertNotIn("none.fits", html_rel)
+            self.assertNotIn("<div class='card-links'></div>", html_rel)
+
+        # 4. Verify web/app.js helpers and web/index.html renderCandidateCards hide none.png/none.fits in Node VM
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime unavailable")
+        with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        with open(config.INDEX_HTML, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        m_esc = re.search(r"function escapeHtml\(text\)\s*\{.*?\n    \}\n", html_src, re.DOTALL)
+        self.assertIsNotNone(m_esc)
+        m_blk = re.search(
+            r'var activeBucketFilter = "all";.*?\n    function renderCandidateCards\(records\)\s*\{.*?\n    \}\n',
+            html_src,
+            re.DOTALL
+        )
+        self.assertIsNotNone(m_blk)
+        m_help = m_esc.group(0) + "\n" + m_blk.group(0) + "\n"
+        ui_script = (
+            "const vm = require('vm');\n"
+            "const elMap = {\n"
+            "  'cards-container': { innerHTML: '' },\n"
+            "  'cand-count': { textContent: '' },\n"
+            "};\n"
+            "const noopEl = { addEventListener: () => {}, value: '', checked: false, textContent: '', style: {}, options: [], classList: { remove: () => {}, add: () => {} } };\n"
+            "const ctx = {\n"
+            "  window: null,\n"
+            "  document: {\n"
+            "    body: noopEl,\n"
+            "    documentElement: noopEl,\n"
+            "    getElementById: (id) => elMap[id] || noopEl,\n"
+            "    querySelector: () => null,\n"
+            "    querySelectorAll: () => [],\n"
+            "    createTextNode: (s) => ({ data: String(s) }),\n"
+            "    createElement: () => ({ innerHTML: '', appendChild: function(c) { this.innerHTML = String((c && c.data) || ''); } }),\n"
+            "    addEventListener: () => {},\n"
+            "    visibilityState: 'visible'\n"
+            "  },\n"
+            "  localStorage: { getItem: () => null, setItem: () => {} },\n"
+            "  fetch: () => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) }),\n"
+            "  addEventListener: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},\n"
+            "  encodeURIComponent, console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN\n"
+            "};\n"
+            "ctx.window = ctx;\n"
+            "vm.createContext(ctx);\n"
+            "vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+            "vm.runInContext(" + json.dumps(m_help) + ", ctx);\n"
+            "if (typeof ctx.hasValidExportImagePath !== 'function' || typeof ctx.hasValidExportFitsPath !== 'function') {\n"
+            "  throw new Error('missing export path helpers on window');\n"
+            "}\n"
+            "if (ctx.hasValidExportImagePath('none.png') || ctx.hasValidExportImagePath('exports/none.png') || ctx.hasValidExportImagePath('')) {\n"
+            "  throw new Error('none/empty image path must return false');\n"
+            "}\n"
+            "if (ctx.hasValidExportFitsPath('none.fits') || ctx.hasValidExportFitsPath('exports/none.fits') || ctx.hasValidExportFitsPath('')) {\n"
+            "  throw new Error('none/empty fits path must return false');\n"
+            "}\n"
+            "ctx.renderCandidateCards([\n"
+            "  { target: 'TIC_POS', ra: '1', dec: '2', period_days: '3.5', t0_days: '1.0', depth: '0.01', duration_days: '0.1', sde: '12', oe_ratio: '0.99', box_sharpness: '1.2', teff_k: '5500', scan_mode: 'sector', decision: 'planet_candidate', image_path: 'exports/TIC_POS.png', fits_path: 'exports/hlsp_exo_tic_pos.fits' },\n"
+            "  { target: 'TIC_NEG', ra: '3', dec: '4', period_days: '0', t0_days: '0', depth: '0', duration_days: '0', sde: '1.5', oe_ratio: '1.0', box_sharpness: '1.0', teff_k: '5200', scan_mode: 'sector', decision: 'no_transit', image_path: 'none.png', fits_path: 'none.fits' },\n"
+            "  { target: 'TIC_EXP_NONE', ra: '5', dec: '6', period_days: '0', t0_days: '0', depth: '0', duration_days: '0', sde: '1.2', oe_ratio: '1.0', box_sharpness: '1.0', teff_k: '5100', scan_mode: 'sector', decision: 'rejected_variable', image_path: 'exports/none.png', fits_path: 'exports/none.fits' }\n"
+            "]);\n"
+            "const rendered = elMap['cards-container'].innerHTML;\n"
+            "if (!rendered.includes('TIC_POS.png') || !rendered.includes('Download FITS')) throw new Error('missing positive candidate links');\n"
+            "if (rendered.includes('none.png') || rendered.includes('none.fits')) throw new Error('rendered none.png/none.fits in DOM');\n"
+            "if ((rendered.match(/<img /g) || []).length !== 1) throw new Error('expected exactly 1 <img> element');\n"
+            "if ((rendered.match(/View Plot/g) || []).length !== 1) throw new Error('expected exactly 1 View Plot link');\n"
+            "if ((rendered.match(/Download FITS/g) || []).length !== 1) throw new Error('expected exactly 1 Download FITS link');\n"
+            "if ((rendered.match(/class='card-links'/g) || []).length !== 1) throw new Error('empty card-links container should be omitted');\n"
+        )
+        res_ui = subprocess.run([node_bin, "-e", ui_script], capture_output=True, text=True)
+        self.assertEqual(res_ui.returncode, 0, res_ui.stderr + "\n" + res_ui.stdout)
+
+    def test_pre_bls_gap_edge_trimming_epoch_guard_and_telemetry(self):
+        """Verify pre-BLS 0.15d edge/gap trimming, short-curve bypass, 3-target epoch demotion, and GapVeto/FlatSNR logs."""
+        import tempfile
+        from astropy.table import Table
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+
+            # 1. 27-day LC with a 0.26d gap (inside 0.3d detrend threshold) + deep 0.15d gap-edge spike hides a transit without pre-BLS trim
+            t_seg1 = np.linspace(0.0, 13.0, 1872)
+            t_seg2 = np.linspace(13.26, 27.0, 1980)
+            t_full = np.concatenate([t_seg1, t_seg2])
+            rng = np.random.RandomState(77)
+            f_full = 1.0 + rng.normal(0.0, 0.001, len(t_full))
+            # True P=2.5d planet transit across whole curve
+            ph = np.abs(np.mod((t_full - 1.2) + 1.25, 2.5) - 1.25)
+            f_full[ph <= 0.05] -= 0.011
+            # Scattered-light cliff inside [12.88, 13.0] and [13.26, 13.38] (within 0.15d of 0.26d gap!) and edges [0, 0.12]
+            f_full[(t_full >= 12.88) & (t_full <= 13.0)] -= 0.14
+            f_full[(t_full >= 13.26) & (t_full <= 13.38)] -= 0.14
+            e_full = np.full_like(t_full, 0.001, dtype=np.float64)
+
+            meta_trim = {"ra": 50.0, "dec": -10.0, "teff": 5500.0, "rstar": 0.9, "sector": 55, "ticid": 7701}
+            v_trim = exo_worker.evaluate_transit_signal(
+                "TIC_GAP_TRIM", meta_trim, t_full, f_full, e_full, out_paths, scan_mode="sector", offline=True
+            )
+            self.assertEqual(v_trim, "planet_candidate")
+
+            # Short < 10.0d synthetic light curve stays intact (untrimmed)
+            t_short = np.linspace(0.0, 8.0, 1200)
+            m_short = transit_math.trim_pre_bls_edges_and_gaps(t_short)
+            self.assertEqual(int(np.sum(m_short)), len(t_short))
+
+            # Log must contain GapVeto= and FlatSNR= on every summary line including no_transit
+            f_flat = 1.0 + rng.normal(0.0, 0.001, len(t_full))
+            v_quiet = exo_worker.evaluate_transit_signal(
+                "TIC_QUIET_LOG", meta_trim, t_full, f_flat, e_full, out_paths, scan_mode="sector", offline=True
+            )
+            self.assertEqual(v_quiet, "no_transit")
+            with open(out_paths["log_file"], "r", encoding="utf-8") as fl:
+                log_txt = fl.read()
+            self.assertIn("TIC_GAP_TRIM -> planet_candidate", log_txt)
+            self.assertIn("TIC_QUIET_LOG -> no_transit", log_txt)
+            for line in log_txt.splitlines():
+                if " -> " in line:
+                    self.assertIn("GapVeto=", line)
+                    self.assertIn("FlatSNR=", line)
+
+        # 2. Batch-level synchronous epoch guard across 3 unrelated targets within +/- 0.05d (via t0 or t0 + P)
+        with tempfile.TemporaryDirectory() as tmp_sync:
+            out_sync = exo_worker.build_output_paths(tmp_sync)
+            batch_recs = []
+            # Target 1: P=4.0d, t0=3.0d (t0+P=7.0d); Target 2: P=8.0d, t0=7.02d; Target 3: P=5.0d, t0=2.01d (t0+P=7.01d)
+            specs = [
+                ("TIC_SYNC_1", 10.0, 4.0, 3.00, 8101),
+                ("TIC_SYNC_2", 20.0, 8.0, 7.02, 8102),
+                ("TIC_SYNC_3", 30.0, 5.0, 2.01, 8103),
+            ]
+            for tid_s, ra_s, p_s, t0_s, num_s in specs:
+                ts, fs = exo_worker.generate_simulated_star(p_s, t0_s, 0.012, 0.12, 0.0012)
+                es = np.full_like(fs, 0.0012, dtype=np.float64)
+                ms = {"ra": ra_s, "dec": -15.0, "teff": 5600.0, "rstar": 0.95, "sector": 55, "ticid": num_s}
+                exo_worker.evaluate_transit_signal(
+                    tid_s, ms, ts, fs, es, out_sync, scan_mode="sector", batch_mono_records=batch_recs, offline=True
+                )
+
+            tab_sync = Table.read(out_sync["candidates_ecsv"], format="ascii.ecsv")
+            for tid_s, _, _, _, _ in specs:
+                idx_s = list(tab_sync["target"]).index(tid_s)
+                self.assertEqual(str(tab_sync["decision"][idx_s]), "rejected_instrumental")
+                self.assertEqual(str(tab_sync["image_path"][idx_s]), "temp/" + tid_s + ".png")
+                self.assertEqual(str(tab_sync["fits_path"][idx_s]), "none.fits")
+                self.assertTrue(os.path.exists(os.path.join(out_sync["exports_dir"], "temp", tid_s + ".png")))
+                self.assertFalse(os.path.exists(os.path.join(out_sync["exports_dir"], "permanent", "hlsp_exo_" + tid_s.lower() + ".fits")))
+
+    def test_reverse_manifest_slicing_zero_overlap_and_same_run_dedup(self):
+        """Verify reverse manifest slicing has zero overlap across 52 variable-length lines and refill skips seen_in_run."""
+        import io
+        import tempfile
+        from unittest.mock import patch
+        from xworlds import microlensing_math
+
+        # 1. Variable-length 52-line SPOC & HLSP manifests sliced (0,25), (25,25), (50,2)
+        spoc_lines = []
+        hlsp_lines = []
+        for idx in range(52):
+            tic_num = 700000 + idx
+            pad = "x" * ((idx % 7) * 9)
+            spoc_lines.append(
+                f"curl -C - -L -o 'tess2022-s0055-{tic_num:016d}-0242-s_lc.fits' "
+                f"'https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:TESS/product/s55_{tic_num}_{pad}-s_lc.fits'"
+            )
+            hlsp_lines.append(
+                f"curl -f --create-dirs --output 's0055/hlsp_qlp_tess_ffi_s0055-{tic_num:016d}_tess_v01_llc.fits' "
+                f"'https://mast.stsci.edu/api/v0.1/Download/file/?uri=mast:HLSP/qlp/s0055/{tic_num}_{pad}_llc.fits'"
+            )
+        spoc_raw = ("\n".join(spoc_lines) + "\n").encode("utf-8")
+        hlsp_raw = ("\n".join(hlsp_lines) + "\n").encode("utf-8")
+
+        def fake_range(url_str, start_b, end_b):
+            raw_b = hlsp_raw if "qlp" in url_str else spoc_raw
+            return raw_b[max(0, int(start_b)):min(len(raw_b), int(end_b) + 1)].decode("utf-8")
+
+        def fake_head(url_str, timeout_sec=8):
+            return len(hlsp_raw) if "qlp" in url_str else len(spoc_raw)
+
+        with patch.object(data_fetch, "_head_content_length", side_effect=fake_head), \
+             patch.object(data_fetch, "slice_manifest_range", side_effect=fake_range):
+            m1, m2, m3 = {}, {}, {}
+            b1 = data_fetch.fetch_sector_manifest_slice(55, offset=0, count=25, offline=False, order="reverse", scan_meta=m1)
+            b2 = data_fetch.fetch_sector_manifest_slice(55, offset=m1["next_offset"], count=25, offline=False, order="reverse", scan_meta=m2)
+            b3 = data_fetch.fetch_sector_manifest_slice(55, offset=m2["next_offset"], count=2, offline=False, order="reverse", scan_meta=m3)
+            ids_spoc = [it["tic_id"] for it in (b1 + b2 + b3)]
+            self.assertEqual([len(b1), len(b2), len(b3)], [25, 25, 2])
+            self.assertEqual(len(set(ids_spoc)), 52)
+            self.assertEqual(ids_spoc, [f"TIC_{700000 + k}" for k in range(51, -1, -1)])
+            self.assertEqual([m1["next_offset"], m2["next_offset"], m3["next_offset"]], [25, 50, 52])
+
+            hm1, hm2, hm3 = {}, {}, {}
+            qlp_url = "https://archive.stsci.edu/hlsps/qlp/download_scripts/hlsp_qlp_tess_ffi_s0055_tess_v01_llc-fits.sh"
+            hb1 = data_fetch.fetch_faint_hlsp_targets(55, offset=0, count=25, offline=False, dataset_url=qlp_url, order="reverse", scan_meta=hm1)
+            hb2 = data_fetch.fetch_faint_hlsp_targets(55, offset=hm1["next_offset"], count=25, offline=False, dataset_url=qlp_url, order="reverse", scan_meta=hm2)
+            hb3 = data_fetch.fetch_faint_hlsp_targets(55, offset=hm2["next_offset"], count=2, offline=False, dataset_url=qlp_url, order="reverse", scan_meta=hm3)
+            ids_hlsp = [it["tic_id"] for it in (hb1 + hb2 + hb3)]
+            self.assertEqual([len(hb1), len(hb2), len(hb3)], [25, 25, 2])
+            self.assertEqual(len(set(ids_hlsp)), 52)
+            self.assertEqual(ids_hlsp, [f"TIC_{700000 + k}" for k in range(51, -1, -1)])
+            self.assertEqual([hm1["next_offset"], hm2["next_offset"], hm3["next_offset"]], [25, 50, 52])
+
+        # 2. Same-run duplicate guard with skip_scanned=False across scanners
+        t_sim, f_sim = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+        e_sim = np.full_like(f_sim, 0.0015, dtype=np.float64)
+        eval_calls = []
+
+        def tracked_eval(target_id, *a, **kw):
+            eval_calls.append(target_id)
+            return "no_transit"
+
+        sec_skips_seen = []
+
+        def dup_sector_slice(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            sec_skips_seen.append(set(skip_targets or set()))
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = (int(offset) + int(count))
+            if int(offset) == 0:
+                return [
+                    {"tic_id": "TIC_DUP_1", "url": "https://m.test/1.fits", "sector": 55, "source": "mast"},
+                    {"tic_id": "TIC_DUP_BAD", "url": "https://m.test/bad.fits", "sector": 55, "source": "mast"},
+                ]
+            # Buggy slice re-returns TIC_DUP_1 and TIC_DUP_BAD plus TIC_DUP_2
+            return [
+                {"tic_id": "TIC_DUP_1", "url": "https://m.test/1.fits", "sector": 55, "source": "mast"},
+                {"tic_id": "TIC_DUP_BAD", "url": "https://m.test/bad.fits", "sector": 55, "source": "mast"},
+                {"tic_id": "TIC_DUP_2", "url": "https://m.test/2.fits", "sector": 55, "source": "mast"},
+            ]
+
+        def fake_dup_read(stream_obj):
+            raw_b = stream_obj.read()
+            if raw_b == b"bad":
+                return (None, None, None, {})
+            ra_v = 25.0 if raw_b == b"ok2" else 10.0
+            tic_v = 2 if raw_b == b"ok2" else 1
+            return (t_sim.copy(), f_sim.copy(), e_sim.copy(), {"ra": ra_v, "dec": -10.0, "teff": 5500.0, "rstar": 1.0, "sector": 55, "ticid": tic_v})
+
+        with tempfile.TemporaryDirectory() as tmp_dd:
+            out_dd = exo_worker.build_output_paths(tmp_dd)
+            with patch.object(data_fetch, "fetch_sector_manifest_slice", side_effect=dup_sector_slice), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad" if "bad" in u else (b"ok2" if "2.fits" in u else b"ok1")), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", side_effect=fake_dup_read), \
+                 patch.object(exo_worker, "evaluate_transit_signal", side_effect=tracked_eval):
+                exo_worker.scan_sector_targets(55, 0, 2, "", False, out_dd, skip_scanned=False)
+            self.assertEqual(eval_calls, ["TIC_DUP_1", "TIC_DUP_2"])
+            self.assertTrue({"TIC_DUP_1", "TIC_DUP_BAD"}.issubset(sec_skips_seen[1]))
+
+        # Same-run duplicate guard across faint HLSP, TOI sibling, and OGLE with skip_scanned=False
+        hlsp_skips, hlsp_evals = [], []
+
+        def dup_hlsp_slice(sector, offset, count, offline=False, dataset_url="", order="reverse", skip_targets=None, scan_meta=None):
+            hlsp_skips.append(set(skip_targets or set()))
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = (int(offset) + int(count))
+            if int(offset) == 0:
+                return [{"tic_id": "TIC_H1", "url": "https://m.test/h1.fits", "sector": 55, "hlsp_source": "QLP"},
+                        {"tic_id": "TIC_HBAD", "url": "https://m.test/hbad.fits", "sector": 55, "hlsp_source": "QLP"}]
+            return [{"tic_id": "TIC_H1", "url": "https://m.test/h1.fits", "sector": 55, "hlsp_source": "QLP"},
+                    {"tic_id": "TIC_H2", "url": "https://m.test/h2.fits", "sector": 55, "hlsp_source": "QLP"}]
+
+        def dup_toi_slice(limit, sector=0, dataset_url="", offline=False, offset=0, order="reverse", skip_targets=None, scan_meta=None):
+            toi_skips.append(set(skip_targets or set()))
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = (int(offset) + int(limit))
+            if int(offset) == 0:
+                return [{"tic_id": "TIC_T1", "tid": 1, "toi": "1.01", "period": 3.5, "epoch": 1.0, "duration": 0.1, "ra": 10.0, "dec": -10.0, "fits_url": "https://m.test/t1.fits"},
+                        {"tic_id": "TIC_TBAD", "tid": 9, "toi": "9.01", "period": 3.5, "epoch": 1.0, "duration": 0.1, "ra": 15.0, "dec": -10.0, "fits_url": "https://m.test/tbad.fits"}]
+            return [{"tic_id": "TIC_T1", "tid": 1, "toi": "1.01", "period": 3.5, "epoch": 1.0, "duration": 0.1, "ra": 10.0, "dec": -10.0, "fits_url": "https://m.test/t1.fits"},
+                    {"tic_id": "TIC_T2", "tid": 2, "toi": "2.01", "period": 3.5, "epoch": 1.0, "duration": 0.1, "ra": 25.0, "dec": -10.0, "fits_url": "https://m.test/t2.fits"}]
+
+        def dup_ogle_slice(year=None, count=2, dataset_url="", offset=0, order=None, skip_targets=None, scan_meta=None):
+            og_skips.append(set(skip_targets or set()))
+            if isinstance(scan_meta, dict):
+                scan_meta["next_offset"] = (int(offset) + int(count))
+            if int(offset) == 0:
+                return [{"event_id": "OGLE-DUP-1", "ra": 268.0, "dec": -29.0, "phot_url": "https://ogle.test/1/phot.dat"},
+                        {"event_id": "OGLE-DUP-BAD", "ra": 268.1, "dec": -29.0, "phot_url": "https://ogle.test/bad/phot.dat"}]
+            return [{"event_id": "OGLE-DUP-1", "ra": 268.0, "dec": -29.0, "phot_url": "https://ogle.test/1/phot.dat"},
+                    {"event_id": "OGLE-DUP-2", "ra": 268.2, "dec": -29.0, "phot_url": "https://ogle.test/2/phot.dat"}]
+
+        toi_skips, og_skips, og_fits = [], [], []
+        t_og = np.linspace(-20.0, 20.0, 40)
+        f_og = np.ones(40, dtype=np.float64)
+        e_og = np.full(40, 0.01, dtype=np.float64)
+        fake_fit = {"t_sorted": t_og, "flux_norm": f_og, "err_norm": e_og, "pspl_model": f_og, "t0_days": 0.0, "u0": 0.2, "tE_days": 10.0, "tE_err": 0.1, "max_mag": 2.0}
+        fake_cls = {"decision": "pspl_normal", "resid_sigma": np.zeros(40), "delta_chi2": 0.5, "max_sigma": 1.0, "wing_max_sigma": 0.5, "run_points": 0, "wing_run_points": 0, "anom_duration_days": 0.0, "anom_hours": 0.0}
+
+        with tempfile.TemporaryDirectory() as tmp_all:
+            out_all = exo_worker.build_output_paths(tmp_all)
+            with patch.object(data_fetch, "fetch_faint_hlsp_targets", side_effect=dup_hlsp_slice), \
+                 patch.object(data_fetch, "check_nasa_tap_novelty", return_value=True), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad" if "bad" in u else (b"ok2" if "2.fits" in u else b"ok1")), "")), \
+                 patch.object(data_fetch, "parse_hlsp_lightcurve", side_effect=fake_dup_read), \
+                 patch.object(exo_worker, "evaluate_transit_signal", side_effect=lambda tid, *a, **kw: hlsp_evals.append(tid) or "no_transit"):
+                exo_worker.scan_faint_hlsp_targets(55, 0, 2, "", False, out_all, skip_scanned=False)
+            self.assertEqual(hlsp_evals, ["TIC_H1", "TIC_H2"])
+            self.assertTrue({"TIC_H1", "TIC_HBAD"}.issubset(hlsp_skips[1]))
+
+            toi_evals = []
+            with patch.object(data_fetch, "fetch_toi_targets_for_dataset", side_effect=dup_toi_slice), \
+                 patch.object(data_fetch, "fetch_fits_to_ram_with_status", side_effect=lambda u: (io.BytesIO(b"bad" if "bad" in u else (b"ok2" if "2.fits" in u else b"ok1")), "")), \
+                 patch.object(data_fetch, "read_fits_light_curve_with_meta", side_effect=fake_dup_read), \
+                 patch.object(data_fetch, "fetch_all_tois_for_tic", return_value=[]), \
+                 patch.object(exo_worker, "evaluate_transit_signal", side_effect=lambda tid, *a, **kw: toi_evals.append(tid) or "no_transit"):
+                exo_worker.scan_toi_siblings(2, "", False, out_all, skip_scanned=False)
+            self.assertEqual(toi_evals, ["TIC_T1_TOI_1.01", "TIC_T2_TOI_2.01"])
+            self.assertTrue({"TIC_T1", "TIC_TBAD"}.issubset(toi_skips[1]))
+
+            with patch.object(data_fetch, "fetch_ogle_ews_alerts", side_effect=dup_ogle_slice), \
+                 patch.object(data_fetch, "fetch_ogle_photometry", side_effect=lambda url, **kw: (None, None, None) if "bad" in url else (t_og.copy(), f_og.copy(), e_og.copy())), \
+                 patch.object(microlensing_math, "fit_pspl_emcee", side_effect=lambda *a, **kw: og_fits.append(1) or fake_fit), \
+                 patch.object(microlensing_math, "classify_microlensing_event", return_value=fake_cls), \
+                 patch.object(exo_worker.time, "sleep"):
+                exo_worker.scan_ogle_microlensing_targets(2, "", False, out_all, skip_scanned=False)
+            self.assertEqual(len(og_fits), 2)
+            self.assertTrue({"OGLE-DUP-1", "OGLE-DUP-BAD"}.issubset(og_skips[1]))
+
+    def test_permanent_temp_export_folders_clear_and_safe_serving(self):
+        """Verify PERMANENT_EXPORT_DECISIONS, permanent vs temp exports, /api/clear, and /exports/ safety."""
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+        from xworlds import vetting
+
+        for d_pos in ("planet_candidate", "sibling_candidate", "monotransit_candidate", "anomaly_candidate", "microlensing_anomaly", "microlensing_wing_anomaly", "ffp_candidate"):
+            self.assertIn(d_pos, config.PERMANENT_EXPORT_DECISIONS)
+        for d_uns in ("unsure", "marginal_candidate", "mono_transit_candidate", "uncertain", "marginal"):
+            self.assertIn(d_uns, config.PERMANENT_EXPORT_DECISIONS)
+        for d_tmp in ("pspl_normal", "no_transit", "single_lens_like", "rejected_eclipsing_binary", "known_ctoi_match", "rejected_known_binary"):
+            self.assertNotIn(d_tmp, config.PERMANENT_EXPORT_DECISIONS)
+
+        orig_attrs = {
+            "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+            "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
+            "STATE_JSON": exo_daemon.STATE_JSON,
+            "ECSV_FILE": exo_daemon.ECSV_FILE,
+            "LOG_FILE": exo_daemon.LOG_FILE,
+            "EXPORTS_DIR": config.EXPORTS_DIR,
+        }
+        with tempfile.TemporaryDirectory() as tmp_d, tempfile.TemporaryDirectory() as outside_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            perm_png = os.path.join(out_paths["exports_dir"], "permanent", "TIC_KEEP.png")
+            temp_png = os.path.join(out_paths["exports_dir"], "temp", "TIC_TMP.png")
+            secret_outside = os.path.join(outside_d, "secret.png")
+            esc_link = os.path.join(out_paths["exports_dir"], "temp", "escape.png")
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            with open(perm_png, "wb") as fp, open(temp_png, "wb") as ft, open(secret_outside, "wb") as fo:
+                fp.write(png_bytes)
+                ft.write(png_bytes)
+                fo.write(png_bytes)
+            os.symlink(secret_outside, esc_link)
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "TIC_KEEP", 10.0, 20.0, 1.0, 3.5, 0.01, 0.1, 12.0,
+                "planet_candidate", "permanent/TIC_KEEP.png", "none.fits", scan_mode="sector"
+            )
+            exo_worker.update_pipeline_state("idle", "none", out_paths["candidates_csv"], out_paths["state_json"], "sector")
+
+            exo_daemon.CANDIDATES_CSV = out_paths["candidates_csv"]
+            exo_daemon.CANDIDATES_BACKUP_CSV = os.path.join(tmp_d, "candidates_backup.csv")
+            exo_daemon.ECSV_FILE = out_paths["candidates_ecsv"]
+            exo_daemon.STATE_JSON = out_paths["state_json"]
+            exo_daemon.LOG_FILE = out_paths["log_file"]
+            config.EXPORTS_DIR = out_paths["exports_dir"]
+
+            srv = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            try:
+                self.assertEqual(urllib.request.urlopen(base_url + "/exports/permanent/TIC_KEEP.png", timeout=5).status, 200)
+                self.assertEqual(urllib.request.urlopen(base_url + "/exports/temp/TIC_TMP.png", timeout=5).status, 200)
+                for bad_rel in ("/exports/../candidates.csv", "/exports/%2e%2e/candidates.csv", "/exports/temp/escape.png", "/exports/other/TIC_KEEP.png"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                        urllib.request.urlopen(base_url + bad_rel, timeout=5)
+                    self.assertIn(ctx_err.exception.code, (403, 404))
+
+                urllib.request.urlopen(base_url + "/api/clear", timeout=5).read()
+                self.assertTrue(os.path.exists(perm_png))
+                self.assertTrue(os.path.isdir(os.path.join(out_paths["exports_dir"], "temp")))
+                self.assertEqual(os.listdir(os.path.join(out_paths["exports_dir"], "temp")), [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                exo_daemon.CANDIDATES_CSV = orig_attrs["CANDIDATES_CSV"]
+                exo_daemon.CANDIDATES_BACKUP_CSV = orig_attrs["CANDIDATES_BACKUP_CSV"]
+                exo_daemon.ECSV_FILE = orig_attrs["ECSV_FILE"]
+                exo_daemon.STATE_JSON = orig_attrs["STATE_JSON"]
+                exo_daemon.LOG_FILE = orig_attrs["LOG_FILE"]
+                config.EXPORTS_DIR = orig_attrs["EXPORTS_DIR"]
+
+        # Verify web/app.js buildExportAssetUrl renders /exports/<subdir>/<file> cleanly
+        node_bin = shutil.which("node")
+        if node_bin:
+            with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+                app_src = fa.read()
+            js_chk = (
+                "const vm = require('vm');\n"
+                "const noop = { addEventListener: () => {}, value: '', checked: false, textContent: '', style: {}, options: [] };\n"
+                "const c = { window: null, document: { body: noop, documentElement: noop, getElementById: () => noop, addEventListener: () => {}, visibilityState: 'visible' }, localStorage: { getItem: () => null, setItem: () => {} }, fetch: () => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) }), addEventListener: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {}, encodeURIComponent, console };\n"
+                "c.window = c; vm.createContext(c); vm.runInContext(" + json.dumps(app_src) + ", c);\n"
+                "if (c.buildExportAssetUrl('permanent/TIC 1.png') !== '/exports/permanent/TIC%201.png') throw new Error('bad permanent url');\n"
+                "if (c.buildExportAssetUrl('temp/TIC_2.png') !== '/exports/temp/TIC_2.png') throw new Error('bad temp url');\n"
+            )
+            self.assertEqual(subprocess.run([node_bin, "-e", js_chk], capture_output=True, text=True).returncode, 0)
 
 
 if __name__ == "__main__":

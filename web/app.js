@@ -7,6 +7,7 @@
   var wakeLockSentinel = null;
   var lastKnownWorkerStatus = "idle";
   var lastRecoveryTimestampMs = 0;
+  var copyResetTimerId = null;
 
   var PERSIST_FIELDS = [
     { id: "scan-mode", type: "value" },
@@ -265,12 +266,199 @@
       syncWakeLockForStatus(st.status);
     }
   };
+  function readOnScreenLogText() {
+    var logEl = document.getElementById("worker-log");
+    if (logEl && typeof logEl.textContent === "string") {
+      return logEl.textContent;
+    }
+    return "";
+  }
+
+  function fetchExportLogText() {
+    if (typeof fetch !== "function") {
+      return Promise.resolve(readOnScreenLogText());
+    }
+    try {
+      return fetch("/api/export_log")
+        .then(function(res) {
+          if (!res || !res.ok) {
+            throw new Error("HTTP " + (res ? res.status : 0));
+          }
+          return res.text();
+        })
+        .then(function(txt) {
+          if (typeof txt === "string") {
+            return txt;
+          }
+          return readOnScreenLogText();
+        })
+        .catch(function() {
+          return readOnScreenLogText();
+        });
+    } catch (err) {
+      return Promise.resolve(readOnScreenLogText());
+    }
+  }
+
+  function copyViaTextareaFallback(textVal) {
+    try {
+      if (!document || typeof document.createElement !== "function" || typeof document.execCommand !== "function") {
+        return false;
+      }
+      var area = document.createElement("textarea");
+      if (!area) {
+        return false;
+      }
+      area.value = String(textVal);
+      if (typeof area.setAttribute === "function") {
+        area.setAttribute("readonly", "");
+      }
+      if (area.style) {
+        area.style.position = "fixed";
+        area.style.top = "-9999px";
+        area.style.left = "-9999px";
+        area.style.opacity = "0";
+      }
+      var parentEl = document.body || document.documentElement;
+      if (!parentEl || typeof parentEl.appendChild !== "function") {
+        return false;
+      }
+      parentEl.appendChild(area);
+      if (typeof area.focus === "function") {
+        area.focus();
+      }
+      if (typeof area.select === "function") {
+        area.select();
+      }
+      if (typeof area.setSelectionRange === "function") {
+        area.setSelectionRange(0, area.value.length);
+      }
+      var copied = false;
+      try {
+        copied = Boolean(document.execCommand("copy"));
+      } finally {
+        if (typeof parentEl.removeChild === "function") {
+          parentEl.removeChild(area);
+        }
+      }
+      return copied;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function writeClipboardText(textVal) {
+    var payload = String(textVal);
+    if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        return Promise.resolve(navigator.clipboard.writeText(payload))
+          .then(function() {
+            return true;
+          })
+          .catch(function() {
+            return copyViaTextareaFallback(payload);
+          });
+      } catch (err) {
+        return Promise.resolve(copyViaTextareaFallback(payload));
+      }
+    }
+    return Promise.resolve(copyViaTextareaFallback(payload));
+  }
+
+  function showCopyButtonFeedback(copyBtn, ok) {
+    if (!copyBtn) {
+      return;
+    }
+    if (copyResetTimerId !== null) {
+      clearTimeout(copyResetTimerId);
+      copyResetTimerId = null;
+    }
+    copyBtn.textContent = ok ? "Copied!" : "Copy Failed";
+    copyResetTimerId = setTimeout(function() {
+      copyResetTimerId = null;
+      copyBtn.textContent = "Copy Log";
+    }, 2000);
+  }
+
+  function handleCopyLogClick() {
+    var copyBtn = document.getElementById("copy-log-btn");
+    return fetchExportLogText()
+      .then(function(logText) {
+        return writeClipboardText(logText);
+      })
+      .then(function(ok) {
+        showCopyButtonFeedback(copyBtn, Boolean(ok));
+        return ok;
+      })
+      .catch(function() {
+        showCopyButtonFeedback(copyBtn, false);
+        return false;
+      });
+  }
+
+  function attachCopyLogListener() {
+    var copyBtn = document.getElementById("copy-log-btn");
+    if (!copyBtn || typeof copyBtn.addEventListener !== "function") {
+      return;
+    }
+    copyBtn.addEventListener("click", handleCopyLogClick);
+  }
+
+  function extractExportBasename(pathVal) {
+    var clean = String(pathVal === undefined || pathVal === null ? "" : pathVal).trim();
+    if (!clean) {
+      return "";
+    }
+    var parts = clean.split("/");
+    return parts[parts.length - 1].toLowerCase();
+  }
+
+  function hasValidExportImagePath(imagePath) {
+    var base = extractExportBasename(imagePath);
+    return base !== "" && base !== "none.png";
+  }
+
+  function hasValidExportFitsPath(fitsPath) {
+    var base = extractExportBasename(fitsPath);
+    return base !== "" && base !== "none.fits";
+  }
+
+  function buildExportAssetUrl(rawPath) {
+    var clean = String(rawPath === undefined || rawPath === null ? "" : rawPath).trim().replace(/\\/g, "/");
+    while (clean.charAt(0) === "/") {
+      clean = clean.slice(1);
+    }
+    if (clean.indexOf("exports/") === 0) {
+      clean = clean.slice("exports/".length);
+    }
+    if (!clean) {
+      return "";
+    }
+    var parts = clean.split("/");
+    var encoded = [];
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (!seg || seg === "." || seg === "..") {
+        continue;
+      }
+      encoded.push(encodeURIComponent(seg));
+    }
+    if (encoded.length === 0) {
+      return "";
+    }
+    return "/exports/" + encoded.join("/");
+  }
+
   window.fetchStatus = fetchStatus;
   window.fetchLog = fetchLog;
   window.fetchCandidates = fetchCandidates;
+  window.hasValidExportImagePath = hasValidExportImagePath;
+  window.hasValidExportFitsPath = hasValidExportFitsPath;
+  window.buildExportAssetUrl = buildExportAssetUrl;
 
   restoreScanFormFromStorage();
   attachFormPersistenceListeners();
+  attachCopyLogListener();
   if (typeof loadCatalogOptions === "function") {
     loadCatalogOptions(false);
   }

@@ -58,7 +58,8 @@ _UNSURE_DECISION_TOKENS = (
     "marginal_candidate",
     "mono_transit_candidate",
     "uncertain",
-    "marginal"
+    "marginal",
+    "manual_review"
 )
 
 
@@ -176,6 +177,45 @@ def classify_candidate_bucket(record):
     return "negative"
 
 
+def normalize_export_relpath(raw_path):
+    """Return safe relative path under exports/ (flat, permanent/, temp/) or empty string."""
+    clean = str(raw_path or "").strip().replace("\\", "/")
+    while clean.startswith("/"):
+        clean = clean[1:]
+    if clean.startswith("exports/"):
+        clean = clean[len("exports/"):]
+    if len(clean) == 0 or clean == "none.png" or clean == "none.fits":
+        return ""
+    if "\x00" in clean:
+        return ""
+    parts = clean.split("/")
+    for seg in parts:
+        if len(seg) == 0 or seg == "." or seg == ".." or ".." in seg:
+            return ""
+    if len(parts) == 1:
+        return parts[0]
+    if len(parts) == 2 and parts[0] in ("permanent", "temp"):
+        base_seg = parts[1]
+        if base_seg == "none.png" or base_seg == "none.fits":
+            return ""
+        return parts[0] + "/" + base_seg
+    return ""
+
+
+def resolve_safe_export_file(exports_dir, raw_path):
+    """Resolve an existing file strictly inside exports_dir across legacy, permanent/, and temp/."""
+    rel = normalize_export_relpath(raw_path)
+    if len(rel) == 0:
+        return ""
+    root_real = os.path.realpath(os.path.abspath(exports_dir))
+    cand_real = os.path.realpath(os.path.join(root_real, rel))
+    if not cand_real.startswith(root_real + os.sep):
+        return ""
+    if os.path.isfile(cand_real):
+        return cand_real
+    return ""
+
+
 # ---------------------------------------------------------------------
 # NAME: Static Offline HTML Discovery Report Builder
 # FORMULA: html_bytes = template(filter_tabs, cards_by_bucket, log).encode("utf-8")
@@ -280,27 +320,27 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
             lbl_sig = "BLS SDE"
             sig_val = html.escape(str(rec.get("sde", "")))
 
-        img_name = os.path.basename(str(rec.get("image_path", "")))
-        fits_name = os.path.basename(str(rec.get("fits_path", "")))
+        img_rel = normalize_export_relpath(rec.get("image_path", ""))
+        fits_rel = normalize_export_relpath(rec.get("fits_path", ""))
         img_html = ""
         fits_html = ""
 
         if relative_paths:
-            if len(img_name) > 0 and img_name != "none.png":
-                rel_img = "exports/" + html.escape(img_name)
+            if len(img_rel) > 0:
+                rel_img = "exports/" + html.escape(img_rel)
                 img_html = "<img class='plot-img' src='" + rel_img + "' alt='Diagnostic Plot'>"
-            if len(fits_name) > 0 and fits_name != "none.fits":
-                rel_fits = "exports/" + html.escape(fits_name)
+            if len(fits_rel) > 0:
+                rel_fits = "exports/" + html.escape(fits_rel)
                 fits_html = "<a class='file-link' href='" + rel_fits + "'>Download HLSP FITS</a>"
         else:
-            full_img_path = os.path.join(exports_dir, img_name)
-            if len(img_name) > 0 and os.path.exists(full_img_path):
+            full_img_path = resolve_safe_export_file(exports_dir, img_rel)
+            if len(full_img_path) > 0:
                 f_img = open(full_img_path, "rb")
                 img_b64 = base64.b64encode(f_img.read()).decode("ascii")
                 f_img.close()
                 img_html = "<img class='plot-img' src='data:image/png;base64," + img_b64 + "' alt='Diagnostic Plot'>"
-            if len(fits_name) > 0:
-                fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(fits_name) + "</span>"
+            if len(fits_rel) > 0:
+                fits_html = "<span class='file-link'>HLSP FITS: " + html.escape(os.path.basename(fits_rel)) + "</span>"
 
         src_esc = html.escape(str(rec.get("hlsp_source", "none")))
         teff_num = _safe_float(rec.get("teff_k"), 0.0)
@@ -351,6 +391,10 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
         if is_benchmark_target(target_raw):
             benchmark_html = "<span class='tag tag-benchmark'>Benchmark</span>"
 
+        links_html = ""
+        if len(fits_html) > 0:
+            links_html = "<div class='card-links'>" + fits_html + "</div>"
+
         card_block = (
             "<div class='" + card_cls + "' data-bucket='" + bucket + "'>"
             + "<div class='card-header'>"
@@ -370,7 +414,7 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
             + "<div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + html.escape(mode_raw) + " | " + teff_esc + "</span></div>"
             + "</div>"
             + img_html
-            + "<div class='card-links'>" + fits_html + "</div>"
+            + links_html
             + "</div>"
         )
         cards_html.append(card_block)

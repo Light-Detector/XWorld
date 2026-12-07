@@ -22,7 +22,7 @@ import datetime
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, SimpleHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 # Base project directory
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -870,9 +870,15 @@ def load_synchronized_state():
     if "doh_url" not in st:
         st["doh_url"] = ""
     else:
-        raw_doh = str(st.get("doh_url", "")).strip()
-        if "[" in raw_doh or "]" in raw_doh or (len(raw_doh) > 0 and not raw_doh.startswith("https://")):
+        raw_val = st.get("doh_url", "")
+        if raw_val is None:
+            raw_doh = ""
+        else:
+            raw_doh = str(raw_val)
+        if not catalog_index.is_valid_doh_url(raw_doh):
             st["doh_url"] = ""
+        else:
+            st["doh_url"] = raw_doh
 
     iso_ist = get_ist_iso_timestamp()
     if "last_update" not in st or str(st["last_update"]).endswith("Z"):
@@ -1017,8 +1023,23 @@ def save_state_updates(updates):
 #   st : Reconciled startup pipeline state dictionary (dict)
 # ---------------------------------------------------------------------
 def reconcile_startup_state():
+    raw_disk_doh = ""
+    if os.path.exists(STATE_JSON):
+        try:
+            f_raw = open(STATE_JSON, "r", encoding="utf-8")
+            raw_obj = json.load(f_raw)
+            f_raw.close()
+            if isinstance(raw_obj, dict):
+                raw_disk_val = raw_obj.get("doh_url", "")
+                if raw_disk_val is None:
+                    raw_disk_doh = ""
+                else:
+                    raw_disk_doh = str(raw_disk_val)
+        except Exception:
+            raw_disk_doh = ""
+
     st = load_synchronized_state()
-    changed = not os.path.exists(STATE_JSON)
+    changed = (not os.path.exists(STATE_JSON)) or (st.get("doh_url", "") != raw_disk_doh)
     if str(st.get("status", "")).strip() == "running":
         if not is_pid_alive(st.get("pid")):
             st["status"] = "idle"
@@ -1026,10 +1047,17 @@ def reconcile_startup_state():
             st["current_target"] = "none"
             changed = True
 
-    pref_doh = str(st.get("doh_url", "")).strip()
-    if "[" in pref_doh or "]" in pref_doh or (len(pref_doh) > 0 and not pref_doh.startswith("https://")):
+    raw_pref = st.get("doh_url", "")
+    if raw_pref is None:
+        pref_doh = ""
+    else:
+        pref_doh = str(raw_pref)
+    if not catalog_index.is_valid_doh_url(pref_doh):
         st["doh_url"] = ""
         pref_doh = ""
+        changed = True
+    elif raw_pref is None:
+        st["doh_url"] = ""
         changed = True
     catalog_index.set_preferred_doh_url(pref_doh)
 
@@ -1068,14 +1096,14 @@ def prefetch_sync_catalog_texts():
         catalog_index.EXOFOP_TOI_CSV_URL
     )
     prefetched = {}
-    executor = ThreadPoolExecutor(max_workers=5)
+    executor = ThreadPoolExecutor(max_workers=6)
     try:
         future_map = {}
         for probe_url in sync_urls:
-            fut = executor.submit(catalog_index.fetch_text_with_doh, probe_url, 8)
+            fut = executor.submit(catalog_index.fetch_text_with_doh, probe_url, 12)
             future_map[probe_url] = fut
 
-        deadline = time.time() + 14.0
+        deadline = time.time() + 20.0
         for probe_url in sync_urls:
             fut = future_map[probe_url]
             rem_s = max(0.2, deadline - time.time())
@@ -1093,9 +1121,9 @@ def prefetch_sync_catalog_texts():
             any_live = True
             break
 
-    if any_live:
-        working_doh = str(catalog_index.get_last_working_doh_url()).strip()
-        if working_doh != pref_doh:
+    working_doh = str(catalog_index.get_last_working_doh_url()).strip()
+    if working_doh != pref_doh:
+        if any_live or (len(working_doh) == 0 and len(pref_doh) > 0):
             save_state_updates({"doh_url": working_doh})
 
     return prefetched
@@ -1158,24 +1186,24 @@ def build_dynamic_zip_export():
     else:
         zf.writestr("worker_telemetry.log", read_worker_telemetry_text())
 
-    # Step 3: Add ONLY the PNG and FITS files referenced by candidates.csv (2*N files)
+    # Step 3: Add exported PNG/FITS files referenced by candidates.csv (including permanent/ and temp/)
     records = parse_candidates_dicts()
     added_arcs = []
     for rec in records:
-        img_name = os.path.basename(rec["image_path"])
-        fits_name = os.path.basename(rec["fits_path"])
+        img_rel = vetting.normalize_export_relpath(rec["image_path"])
+        fits_rel = vetting.normalize_export_relpath(rec["fits_path"])
 
-        if len(img_name) > 0 and img_name != "none.png":
-            img_src = os.path.join(config.EXPORTS_DIR, img_name)
-            img_arc = "exports/" + img_name
-            if os.path.exists(img_src) and img_arc not in added_arcs:
+        if len(img_rel) > 0:
+            img_src = vetting.resolve_safe_export_file(config.EXPORTS_DIR, img_rel)
+            img_arc = "exports/" + img_rel
+            if len(img_src) > 0 and img_arc not in added_arcs:
                 zf.write(img_src, arcname=img_arc)
                 added_arcs.append(img_arc)
 
-        if len(fits_name) > 0 and fits_name != "none.fits":
-            fits_src = os.path.join(config.EXPORTS_DIR, fits_name)
-            fits_arc = "exports/" + fits_name
-            if os.path.exists(fits_src) and fits_arc not in added_arcs:
+        if len(fits_rel) > 0:
+            fits_src = vetting.resolve_safe_export_file(config.EXPORTS_DIR, fits_rel)
+            fits_arc = "exports/" + fits_rel
+            if len(fits_src) > 0 and fits_arc not in added_arcs:
                 zf.write(fits_src, arcname=fits_arc)
                 added_arcs.append(fits_arc)
 
@@ -1687,7 +1715,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
             msg = "OK: Stopped active worker scan processes (" + str(killed_count) + ")\n"
             send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
 
-        # Route 10: Clear Candidate Cards With Automatic CSV Backup
+        # Route 10: Clear Candidate Cards, Backup CSV, and Empty temp/ Without Touching permanent/
         elif p == "/api/clear":
             if os.path.exists(CANDIDATES_CSV):
                 try:
@@ -1704,6 +1732,21 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 f_c = open(CANDIDATES_CSV, "w", encoding="utf-8")
                 f_c.write(header_line)
                 f_c.close()
+
+            temp_dir = os.path.join(config.EXPORTS_DIR, "temp")
+            os.makedirs(temp_dir, exist_ok=True)
+            for tmp_entry in os.listdir(temp_dir):
+                tmp_path = os.path.join(temp_dir, tmp_entry)
+                if os.path.islink(tmp_path) or os.path.isfile(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except Exception:
+                        pass
+                elif os.path.isdir(tmp_path):
+                    try:
+                        shutil.rmtree(tmp_path)
+                    except Exception:
+                        pass
 
             save_state_updates({"candidates_count": 0})
             send_bytes_response(self, "text/plain; charset=utf-8", b"OK: Cards cleared (backup saved)\n")
@@ -1752,19 +1795,42 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
         # Route 14: Serve Static Plots, FITS Files, and Web Assets Safely
         else:
-            filename = p.lstrip("/")
+            raw_norm = p.replace("\\", "/")
+            decoded_path = unquote(raw_norm)
+            if ".." in raw_norm or ".." in decoded_path or "\x00" in decoded_path:
+                if raw_norm.startswith("/exports/") or decoded_path.startswith("/exports/"):
+                    send_bytes_response(self, "text/plain; charset=utf-8", b"Forbidden\n", status_code=403)
+                else:
+                    send_bytes_response(self, "text/plain; charset=utf-8", b"Not Found\n", status_code=404)
+                return
+
+            filename = decoded_path.lstrip("/")
             if filename == "":
                 filename = "index.html"
-            if filename.startswith("exports/"):
-                filename = filename[len("exports/"):]
 
             target_path = None
-            for base_dir_cand in (config.EXPORTS_DIR, config.DATA_DIR, config.WEB_DIR):
-                root_abs = os.path.abspath(base_dir_cand)
-                cand_abs = os.path.abspath(os.path.join(root_abs, filename))
-                if cand_abs.startswith(root_abs + os.sep) and os.path.isfile(cand_abs):
-                    target_path = cand_abs
-                    break
+            if filename.startswith("exports/"):
+                rel_exp = vetting.normalize_export_relpath(filename)
+                if len(rel_exp) == 0:
+                    send_bytes_response(self, "text/plain; charset=utf-8", b"Forbidden\n", status_code=403)
+                    return
+                safe_exp = vetting.resolve_safe_export_file(config.EXPORTS_DIR, rel_exp)
+                if len(safe_exp) == 0:
+                    raw_probe = os.path.join(os.path.abspath(config.EXPORTS_DIR), rel_exp)
+                    if os.path.islink(raw_probe) or os.path.exists(raw_probe):
+                        send_bytes_response(self, "text/plain; charset=utf-8", b"Forbidden\n", status_code=403)
+                        return
+                    send_bytes_response(self, "text/plain; charset=utf-8", b"Not Found\n", status_code=404)
+                    return
+                target_path = safe_exp
+                filename = rel_exp
+            else:
+                for base_dir_cand in (config.EXPORTS_DIR, config.DATA_DIR, config.WEB_DIR):
+                    root_real = os.path.realpath(os.path.abspath(base_dir_cand))
+                    cand_real = os.path.realpath(os.path.join(root_real, filename))
+                    if cand_real.startswith(root_real + os.sep) and os.path.isfile(cand_real):
+                        target_path = cand_real
+                        break
 
             if target_path:
                 if filename.endswith(".png"):

@@ -12,6 +12,7 @@ import csv
 import math
 import json
 import time
+import shutil
 import resource
 import datetime
 import argparse
@@ -77,9 +78,13 @@ def build_output_paths(output_dir):
             "log_file": config.LOG_FILE,
         }
 
-    # Step 2: Create output directories safely
+    # Step 2: Create output and export tier directories safely
+    paths["permanent_dir"] = os.path.join(paths["exports_dir"], "permanent")
+    paths["temp_dir"] = os.path.join(paths["exports_dir"], "temp")
     os.makedirs(paths["data_dir"], exist_ok=True)
     os.makedirs(paths["exports_dir"], exist_ok=True)
+    os.makedirs(paths["permanent_dir"], exist_ok=True)
+    os.makedirs(paths["temp_dir"], exist_ok=True)
 
     return paths
 
@@ -379,15 +384,77 @@ def recompute_segmented_trend(t_work, f_work, gap_mids, window_days=0.50):
 #   log_path     : Worker pipeline log file path (string)
 #   epoch_diff_d : Time separation between matching monotransits (float, d)
 # ---------------------------------------------------------------------
+def is_candidate_export_decision(decision):
+    """Return True when disposition writes disk PNG and FITS files."""
+    return str(decision or "").strip() in config.CANDIDATE_EXPORT_DECISIONS
+
+
+def is_permanent_export_decision(decision):
+    """Return True when disposition routes to permanent/ PNG and FITS storage."""
+    return str(decision or "").strip().lower() in config.PERMANENT_EXPORT_DECISIONS
+
+
+def _remove_export_file_if_present(file_path):
+    """Remove an exported file from disk when present."""
+    if file_path and os.path.exists(file_path):
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+
+
+def _resolve_tier_dirs(output_paths):
+    """Return ensured permanent/ and temp/ directory paths inside exports_dir."""
+    exports_dir = output_paths["exports_dir"]
+    perm_dir = output_paths.get("permanent_dir", os.path.join(exports_dir, "permanent"))
+    temp_dir = output_paths.get("temp_dir", os.path.join(exports_dir, "temp"))
+    os.makedirs(exports_dir, exist_ok=True)
+    os.makedirs(perm_dir, exist_ok=True)
+    os.makedirs(temp_dir, exist_ok=True)
+    return exports_dir, perm_dir, temp_dir
+
+
 def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
-    # Step 1: Skip records already demoted or rejected
-    if rec.get("decision", "") != "monotransit_candidate":
+    # Step 1: Skip records already demoted or non-permanent/non-candidate
+    if rec.get("demoted", False):
+        return
+    cur_dec = str(rec.get("decision", "")).strip()
+    if cur_dec == "rejected_instrumental":
+        return
+    if (not is_permanent_export_decision(cur_dec)) and (not is_candidate_export_decision(cur_dec)):
         return
 
-    # Step 2: Update record disposition and FITS DISPOS header card
+    # Step 2: Move PNG from permanent/ to temp/, remove FITS, and update record
     rec["decision"] = "rejected_instrumental"
     rec["demoted"] = True
-    export_tools.update_fits_disposition_header(rec["fits_path"], "rejected_instrumental")
+    exports_dir, _, temp_dir = _resolve_tier_dirs(output_paths)
+    old_png_name = str(rec.get("png_name", "")).strip()
+    old_fits_name = str(rec.get("fits_name", "")).strip()
+    old_png_path = str(rec.get("png_path", "")).strip()
+    if (not old_png_path) and old_png_name and old_png_name != "none.png":
+        old_png_path = os.path.join(exports_dir, old_png_name.lstrip("/"))
+    old_fits_path = str(rec.get("fits_path", "")).strip()
+    if (not old_fits_path) and old_fits_name and old_fits_name != "none.fits":
+        old_fits_path = os.path.join(exports_dir, old_fits_name.lstrip("/"))
+
+    new_png_rel = "none.png"
+    new_png_path = ""
+    if old_png_path and os.path.isfile(old_png_path):
+        png_base = os.path.basename(old_png_path)
+        temp_png_path = os.path.join(temp_dir, png_base)
+        try:
+            if os.path.abspath(old_png_path) != os.path.abspath(temp_png_path):
+                shutil.move(old_png_path, temp_png_path)
+            new_png_rel = "temp/" + png_base
+            new_png_path = temp_png_path
+        except OSError:
+            new_png_rel = old_png_name
+            new_png_path = old_png_path
+    _remove_export_file_if_present(old_fits_path)
+    rec["png_name"] = new_png_rel
+    rec["fits_name"] = "none.fits"
+    rec["png_path"] = new_png_path
+    rec["fits_path"] = ""
 
     # Step 3: Rewrite deduplicated catalog CSV and ECSV with updated verdict
     export_tools.save_candidates_csv_row(
@@ -431,6 +498,77 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
         + rec["target_id"]
         + " -> rejected_instrumental"
     )
+
+
+def enforce_batch_synchronous_epoch_guard(
+    batch_records,
+    output_paths,
+    log_path,
+    tol_days=0.05,
+    min_targets=3
+):
+    """Demote positive candidates sharing t0 or t0+P within +/-tol_days across >=min_targets."""
+    if not batch_records:
+        return 0
+
+    active_entries = []
+    for rec in batch_records:
+        if rec.get("demoted", False):
+            continue
+        dec = str(rec.get("decision", "")).strip()
+        if (not is_permanent_export_decision(dec)) and (not is_candidate_export_decision(dec)):
+            continue
+        root_id = str(rec.get("target_id", "")).split("_TOI_")[0].strip()
+        if len(root_id) == 0:
+            continue
+        markers = []
+        best_t0_v = float(rec.get("best_t0", 0.0))
+        best_p_v = float(rec.get("best_p", 0.0))
+        mono_ep_v = float(rec.get("epoch", 0.0))
+        if best_t0_v > 0.0:
+            markers.append(best_t0_v)
+            if best_p_v > config.TOLERANCE_ZERO:
+                markers.append(best_t0_v + best_p_v)
+        if mono_ep_v > 0.0:
+            markers.append(mono_ep_v)
+        if len(markers) > 0:
+            active_entries.append((rec, root_id, markers))
+
+    if len(active_entries) < int(min_targets):
+        return 0
+
+    anchors = []
+    for _, _, mk_list in active_entries:
+        for mk_val in mk_list:
+            anchors.append(mk_val)
+
+    demote_indices = set()
+    tol_f = float(tol_days)
+    for anc in anchors:
+        matched_indices = []
+        matched_roots = set()
+        for e_idx in range(len(active_entries)):
+            _, r_id, mk_list = active_entries[e_idx]
+            hit = False
+            for mk_val in mk_list:
+                if abs(mk_val - anc) <= tol_f:
+                    hit = True
+                    break
+            if hit:
+                matched_indices.append(e_idx)
+                matched_roots.add(r_id)
+        if len(matched_roots) >= int(min_targets):
+            for m_i in matched_indices:
+                demote_indices.add(m_i)
+
+    demoted_count = 0
+    for d_idx in sorted(demote_indices):
+        target_rec = active_entries[d_idx][0]
+        if not target_rec.get("demoted", False):
+            reclassify_batch_instrumental(target_rec, output_paths, log_path, 0.0)
+            demoted_count = (demoted_count + 1)
+
+    return demoted_count
 
 
 # Expose Stage D vetting rule function at worker module namespace as well
@@ -731,7 +869,22 @@ def evaluate_transit_signal(
         trend_work = recompute_segmented_trend(t_work, f_work, gap_mids, window_days=0.50)
         detrended_work = (f_work - trend_work) + 1.0
 
-    # Step 4: Compute variability ratio on final per-orbit detrended residual flux
+    # Step 4: Trim 0.15d edge and >0.25d gap borders on >=10d curves before raw_var and BLS
+    bls_mask = transit_math.trim_pre_bls_edges_and_gaps(
+        t_work,
+        trim_days=0.15,
+        gap_days=0.25,
+        min_span_days=10.0,
+        min_points=config.MIN_POINTS_REQUIRED
+    )
+    if int(np.sum(bls_mask)) < len(t_work):
+        t_work = t_work[bls_mask]
+        f_work = f_work[bls_mask]
+        e_work = e_work[bls_mask]
+        trend_work = trend_work[bls_mask]
+        detrended_work = detrended_work[bls_mask]
+
+    # Step 4b: Compute variability ratio on final per-orbit detrended residual flux
     raw_var = transit_math.compute_raw_variability_ratio(detrended_work)
 
     # Step 5: Compute extended BLS spectrum from PERIOD_MIN (0.60 d) up to min(15.0, 0.55 * span)
@@ -846,6 +999,8 @@ def evaluate_transit_signal(
     shared_epoch_glitch = False
     if batch_mono_records is not None and (is_mono or is_inst_mono) and mono_epoch > 0.0:
         for prior_rec in batch_mono_records:
+            if not prior_rec.get("is_mono_signal", False):
+                continue
             epoch_diff = abs(mono_epoch - prior_rec["epoch"])
             if epoch_diff <= 1.0:
                 shared_epoch_glitch = True
@@ -1057,6 +1212,10 @@ def evaluate_transit_signal(
         + str(round(mono_snr, 2))
         + " | InstMono="
         + str(is_inst_mono)
+        + " | GapVeto="
+        + str(gap_veto_reason)
+        + " | FlatSNR="
+        + str(round(float(flat_snr), 2))
         + " | SIMBAD="
         + simbad_type
         + " | VSX="
@@ -1077,16 +1236,24 @@ def evaluate_transit_signal(
         + "s)"
     )
 
-    # Step 9: Compute centered orbital phase in hours for plots and FITS
+    # Step 9: Compute centered orbital phase and route PNG/FITS into permanent/ or temp/
     safe_tag = target_id.replace(" ", "_").replace("/", "_")
-    png_name = safe_tag + ".png"
-    png_path = os.path.join(output_paths["exports_dir"], png_name)
+    _, perm_dir, temp_dir = _resolve_tier_dirs(output_paths)
+    png_file = safe_tag + ".png"
+    is_perm = is_permanent_export_decision(decision)
 
     if best_p > config.TOLERANCE_ZERO:
         folded = np.mod((t_work - best_t0) + (0.5 * best_p), best_p) - (0.5 * best_p)
         phase_hr = (folded * 24.0)
     else:
         phase_hr = np.zeros_like(t_work, dtype=np.float64)
+
+    if is_perm:
+        png_name = "permanent/" + png_file
+        png_path = os.path.join(perm_dir, png_file)
+    else:
+        png_name = "temp/" + png_file
+        png_path = os.path.join(temp_dir, png_file)
 
     export_tools.save_three_panel_diagnostic_plot(
         t_work,
@@ -1105,45 +1272,49 @@ def evaluate_transit_signal(
         png_path
     )
 
-    # Step 10: Write standardized TESS FITS table with full metadata headers
-    fits_name = "hlsp_exo_" + safe_tag.lower() + ".fits"
-    fits_path = os.path.join(output_paths["exports_dir"], fits_name)
-    tess_cards = {
-        "TICID": tic_num,
-        "SECTOR": sector_num,
-        "RA_OBJ": round(ra_deg, 6),
-        "DEC_OBJ": round(dec_deg, 6),
-        "TEFF": round(teff_k, 1),
-        "RAD": round(rstar_sun, 3),
-        "PERIOD": round(best_p, 6),
-        "T0_BTJD": round(best_t0, 6),
-        "DUR_HR": round((best_dur * 24.0), 3),
-        "DEPTHPPM": round((best_depth * 1000000.0), 1),
-        "SDE": round(best_sde, 3),
-        "OERATIO": round(oe_ratio, 4),
-        "SHARPNES": round(sharpness, 3),
-        "MONOSNR": round(mono_snr, 2),
-        "RCOMP_RJ": round(r_comp_rjup, 3),
-        "SECSNR": round(sec_snr, 2),
-        "CENTSIG": round(shift_sig, 2),
-        "SIMBAD": simbad_type,
-        "VSXTYPE": vsx_type,
-        "EXOFOP": exofop_status,
-        "MSECSTAT": multisector_status,
-        "XSECTORS": int(extra_sectors_checked),
-        "HLSPSRC": src_hlsp,
-        "DISPOS": decision
-    }
-    export_tools.save_transit_fits_table(
-        fits_path,
-        t_work,
-        f_work,
-        e_work,
-        detrended_work,
-        phase_hr,
-        target_id,
-        header_cards=tess_cards
-    )
+    fits_name = "none.fits"
+    fits_path = ""
+    if is_perm:
+        # Step 10: Write standardized TESS FITS table inside permanent/ for Positives and Unsure
+        fits_file = "hlsp_exo_" + safe_tag.lower() + ".fits"
+        fits_name = "permanent/" + fits_file
+        fits_path = os.path.join(perm_dir, fits_file)
+        tess_cards = {
+            "TICID": tic_num,
+            "SECTOR": sector_num,
+            "RA_OBJ": round(ra_deg, 6),
+            "DEC_OBJ": round(dec_deg, 6),
+            "TEFF": round(teff_k, 1),
+            "RAD": round(rstar_sun, 3),
+            "PERIOD": round(best_p, 6),
+            "T0_BTJD": round(best_t0, 6),
+            "DUR_HR": round((best_dur * 24.0), 3),
+            "DEPTHPPM": round((best_depth * 1000000.0), 1),
+            "SDE": round(best_sde, 3),
+            "OERATIO": round(oe_ratio, 4),
+            "SHARPNES": round(sharpness, 3),
+            "MONOSNR": round(mono_snr, 2),
+            "RCOMP_RJ": round(r_comp_rjup, 3),
+            "SECSNR": round(sec_snr, 2),
+            "CENTSIG": round(shift_sig, 2),
+            "SIMBAD": simbad_type,
+            "VSXTYPE": vsx_type,
+            "EXOFOP": exofop_status,
+            "MSECSTAT": multisector_status,
+            "XSECTORS": int(extra_sectors_checked),
+            "HLSPSRC": src_hlsp,
+            "DISPOS": decision
+        }
+        export_tools.save_transit_fits_table(
+            fits_path,
+            t_work,
+            f_work,
+            e_work,
+            detrended_work,
+            phase_hr,
+            target_id,
+            header_cards=tess_cards
+        )
 
     # Step 11: Update deduplicated 26-column CSV and ECSV catalogs
     export_tools.save_candidates_csv_row(
@@ -1180,39 +1351,46 @@ def evaluate_transit_signal(
         output_paths["candidates_ecsv"]
     )
 
-    if batch_mono_records is not None and (is_mono or is_inst_mono) and mono_epoch > 0.0:
-        mono_rec = {
-            "target_id": target_id,
-            "epoch": float(mono_epoch),
-            "decision": decision,
-            "ra": ra_deg,
-            "dec": dec_deg,
-            "best_t0": best_t0,
-            "best_p": best_p,
-            "best_depth": best_depth,
-            "best_dur": best_dur,
-            "best_sde": best_sde,
-            "oe_ratio": oe_ratio,
-            "sharpness": sharpness,
-            "mono_snr": mono_snr,
-            "teff_k": teff_k,
-            "rstar_sun": rstar_sun,
-            "scan_mode": scan_mode,
-            "r_comp_rjup": r_comp_rjup,
-            "secondary_snr": sec_snr,
-            "centroid_sigma": shift_sig,
-            "simbad_type": simbad_type,
-            "vsx_type": vsx_type,
-            "exofop_status": exofop_status,
-            "multisector_status": multisector_status,
-            "extra_sectors_checked": int(extra_sectors_checked),
-            "hlsp_source": src_hlsp,
-            "png_name": png_name,
-            "fits_name": fits_name,
-            "fits_path": fits_path,
-            "demoted": False
-        }
-        batch_mono_records.append(mono_rec)
+    if batch_mono_records is not None:
+        is_mono_flag = bool((is_mono or is_inst_mono) and mono_epoch > 0.0)
+        if is_mono_flag or is_perm or is_candidate_export_decision(decision):
+            mono_rec = {
+                "target_id": target_id,
+                "epoch": float(mono_epoch),
+                "is_mono_signal": is_mono_flag,
+                "decision": decision,
+                "ra": ra_deg,
+                "dec": dec_deg,
+                "best_t0": best_t0,
+                "best_p": best_p,
+                "best_depth": best_depth,
+                "best_dur": best_dur,
+                "best_sde": best_sde,
+                "oe_ratio": oe_ratio,
+                "sharpness": sharpness,
+                "mono_snr": mono_snr,
+                "teff_k": teff_k,
+                "rstar_sun": rstar_sun,
+                "scan_mode": scan_mode,
+                "r_comp_rjup": r_comp_rjup,
+                "secondary_snr": sec_snr,
+                "centroid_sigma": shift_sig,
+                "simbad_type": simbad_type,
+                "vsx_type": vsx_type,
+                "exofop_status": exofop_status,
+                "multisector_status": multisector_status,
+                "extra_sectors_checked": int(extra_sectors_checked),
+                "hlsp_source": src_hlsp,
+                "png_name": png_name,
+                "fits_name": fits_name,
+                "png_path": png_path,
+                "fits_path": fits_path,
+                "demoted": False
+            }
+            batch_mono_records.append(mono_rec)
+            enforce_batch_synchronous_epoch_guard(batch_mono_records, output_paths, log_path)
+            if mono_rec.get("demoted", False):
+                decision = "rejected_instrumental"
 
     # Step 12: Delete arrays and invoke garbage collector to reclaim RAM
     del t_work
@@ -1220,7 +1398,8 @@ def evaluate_transit_signal(
     del e_work
     del trend_work
     del detrended_work
-    del phase_hr
+    if phase_hr is not None:
+        del phase_hr
     gc.collect()
 
     return decision
@@ -1346,8 +1525,8 @@ def run_live_preflight_probe(mode, log_path, offline=False):
         )
         return True
 
-    log_worker_event(
-        log_path,
+    err_detail = str(res.get("stderr_error", "")).strip()
+    warn_msg = (
         "Warning: Pre-flight probe failed for "
         + probe_url
         + " (rc="
@@ -1356,6 +1535,9 @@ def run_live_preflight_probe(mode, log_path, offline=False):
         + str(http_val)
         + ")."
     )
+    if rc_val != 0 and len(err_detail) > 0:
+        warn_msg = warn_msg + " Details: " + err_detail
+    log_worker_event(log_path, warn_msg)
     return False
 
 
@@ -1365,6 +1547,79 @@ def _resolve_active_skip_set(output_paths, skip_scanned, skip_targets):
     if skip_targets is not None:
         return skip_targets
     return data_fetch.load_scanned_targets_from_ecsv(output_paths.get("candidates_ecsv", ""))
+
+
+def _compute_refill_limits(targets_count, offset):
+    """Return safe target count, hard max_attempts ceiling, and starting offset."""
+    safe_targets = max(1, int(targets_count))
+    max_attempts = max((safe_targets * 3), (safe_targets + 10))
+    start_offset = max(0, int(offset))
+    return safe_targets, max_attempts, start_offset
+
+
+def _next_refill_count(safe_targets, completed_count, attempted_count, max_attempts):
+    """Return next bounded batch request count or zero when complete or capped."""
+    rem_targets = (int(safe_targets) - int(completed_count))
+    rem_attempts = (int(max_attempts) - int(attempted_count))
+    if rem_targets <= 0 or rem_attempts <= 0:
+        return 0
+    return min(rem_targets, rem_attempts)
+
+
+def _log_refill_pass(log_path, completed_count, safe_targets, remaining, current_offset):
+    """Write refill progress and requested replacement count to the worker log."""
+    if int(remaining) == 1:
+        target_word = "replacement target"
+    else:
+        target_word = "replacement targets"
+    log_worker_event(
+        log_path,
+        "Refilling batch: "
+        + str(int(completed_count))
+        + "/"
+        + str(int(safe_targets))
+        + " completed, requesting "
+        + str(int(remaining))
+        + " "
+        + target_word
+        + " from offset="
+        + str(int(current_offset))
+        + "..."
+    )
+
+
+def _has_worker_ram_headroom(log_path, context_label):
+    """Check RAM ceiling after garbage collection; log warning when exceeded."""
+    if config.check_ram_limit():
+        return True
+    gc.collect()
+    if config.check_ram_limit():
+        return True
+    log_worker_event(log_path, "Warning: Aborting " + str(context_label) + " due to RAM limit.")
+    return False
+
+
+def _advance_refill_offset_and_sync(slice_meta, prev_offset, total_skipped, scan_meta):
+    """Advance offset, accumulate skipped count, and update scan_meta in place."""
+    pass_skipped = int(slice_meta.get("skipped_count", 0))
+    new_total_skipped = (int(total_skipped) + pass_skipped)
+    raw_next = int(slice_meta.get("next_offset", prev_offset))
+    did_advance = (raw_next > int(prev_offset))
+    if did_advance:
+        next_offset = raw_next
+    else:
+        next_offset = int(prev_offset)
+    if isinstance(scan_meta, dict):
+        scan_meta.update(slice_meta)
+        scan_meta["next_offset"] = next_offset
+        scan_meta["skipped_count"] = new_total_skipped
+    return pass_skipped, new_total_skipped, next_offset, did_advance
+
+
+def _mark_target_completed(active_skip, skip_scanned, target_id):
+    """Record a completed target ID in active_skip when skip_scanned is active."""
+    if bool(skip_scanned) and isinstance(active_skip, set) and len(str(target_id)) > 0:
+        active_skip.add(str(target_id))
 
 
 def scan_toi_siblings(
@@ -1380,37 +1635,19 @@ def scan_toi_siblings(
     skip_scanned=True,
     scan_meta=None
 ):
-    # Step 1: Load requested specific TOI or dataset-resolved TOI catalog batch
+    # Step 1: Load requested TOI or dataset batch with bounded replacement refill
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
-    slice_meta = {"skipped_count": 0, "next_offset": max(0, int(offset)), "total_count": 0, "latest_release_id": ""}
-    if toi_override and len(toi_override.strip()) > 0:
-        log_worker_event(log_path, "Looking up target " + toi_override + "...")
-        one_item = data_fetch.fetch_single_toi_by_name(toi_override, offline=offline)
-        if one_item is not None:
-            toi_list = [one_item]
-        else:
-            toi_list = []
-    else:
-        log_worker_event(log_path, "Querying TOI catalog (limit=" + str(targets_count) + ")...")
-        active_skip = _resolve_active_skip_set(output_paths, skip_scanned, skip_targets)
-        toi_list = data_fetch.fetch_toi_targets_for_dataset(
-            limit=targets_count,
-            sector=sector,
-            dataset_url=dataset_url,
-            offline=offline,
-            offset=offset,
-            order=order,
-            skip_targets=active_skip,
-            scan_meta=slice_meta
-        )
-
-    skipped_n = int(slice_meta.get("skipped_count", 0))
-    _log_queue_summary(log_path, skip_scanned, skipped_n, len(toi_list), offset)
-    if isinstance(scan_meta, dict):
-        scan_meta.update(slice_meta)
+    safe_targets, max_attempts, current_offset = _compute_refill_limits(targets_count, offset)
+    has_override = bool(toi_override and len(str(toi_override).strip()) > 0)
+    allow_refill = (not offline) and (not has_override)
+    active_skip = set(_resolve_active_skip_set(output_paths, skip_scanned, skip_targets))
+    seen_in_run = set()
 
     found_count = 0
+    completed_count = 0
+    attempted_count = 0
+    total_skipped = 0
     seen_stars = _init_tess_pixel_seen_list(
         output_paths,
         "sibling",
@@ -1418,128 +1655,224 @@ def scan_toi_siblings(
         skip_scanned=skip_scanned
     )
     consecutive_timeouts = 0
-    for entry in toi_list:
-        tic_id = entry["tic_id"]
-        toi_id = entry["toi"]
-        label = tic_id + "_TOI_" + str(toi_id)
+    latest_total = 0
+    latest_release = ""
+    pass_idx = 0
+    timeout_stopped = False
+    ram_exceeded = False
 
-        update_pipeline_state(
-            "running",
-            label,
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "sibling"
-        )
+    while True:
+        remaining = _next_refill_count(safe_targets, completed_count, attempted_count, max_attempts)
+        if remaining <= 0:
+            break
 
-        # Step 2: Acquire real FITS light curve in live mode or 2-planet mock offline
-        if offline:
-            p_b = 3.20
-            t0_b = 1.15
-            dur_b = 0.11
-            t, f = generate_simulated_two_planet_star(
-                p_b, t0_b, dur_b,
-                7.90, 2.60, 0.009, 0.15, 0.0012
-            )
-            err = np.full_like(f, 0.0012, dtype=np.float64)
-            meta = {
-                "ra": entry["ra"],
-                "dec": entry["dec"],
-                "teff": entry.get("teff", 0.0),
-                "rstar": entry.get("rstar", 0.0),
-                "sector": 1,
-                "ticid": entry["tid"]
-            }
-            mask_list = [{"toi": toi_id, "period": p_b, "epoch": t0_b, "duration": dur_b}]
+        if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining TOI sibling batch")):
+            ram_exceeded = True
+            break
+
+        prev_offset = current_offset
+        slice_meta = {
+            "skipped_count": 0,
+            "next_offset": prev_offset,
+            "total_count": latest_total,
+            "latest_release_id": latest_release
+        }
+        did_advance = False
+
+        if has_override:
+            log_worker_event(log_path, "Looking up target " + toi_override + "...")
+            one_item = data_fetch.fetch_single_toi_by_name(toi_override, offline=offline)
+            if one_item is not None:
+                toi_list = [one_item]
+            else:
+                toi_list = []
+            _log_queue_summary(log_path, skip_scanned, 0, len(toi_list), prev_offset)
+            if isinstance(scan_meta, dict):
+                scan_meta.update(slice_meta)
         else:
-            fits_url = str(entry.get("fits_url", "")).strip()
-            if len(fits_url) == 0:
-                fits_url = data_fetch.resolve_tic_fits_url(tic_id, preferred_sector=sector)
-            if len(fits_url) == 0:
-                mast_err = data_fetch.get_last_mast_error()
-                if len(mast_err) == 0:
-                    log_worker_event(log_path, "Fetch failed (no public _lc.fits URL) for " + tic_id + ".")
-                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
-                    mast_err,
-                    consecutive_timeouts,
-                    log_path
-                )
-                if should_stop:
-                    break
-                continue
+            if pass_idx == 0:
+                log_worker_event(log_path, "Querying TOI catalog (limit=" + str(remaining) + ")...")
+            else:
+                _log_refill_pass(log_path, completed_count, safe_targets, remaining, current_offset)
+            fetch_skip = set(active_skip)
+            fetch_skip.update(seen_in_run)
+            toi_list = data_fetch.fetch_toi_targets_for_dataset(
+                limit=remaining,
+                sector=sector,
+                dataset_url=dataset_url,
+                offline=offline,
+                offset=prev_offset,
+                order=order,
+                skip_targets=fetch_skip,
+                scan_meta=slice_meta
+            )
+            latest_total = slice_meta.get("total_count", latest_total)
+            latest_release = slice_meta.get("latest_release_id", latest_release)
+            skipped_n, total_skipped, current_offset, did_advance = _advance_refill_offset_and_sync(
+                slice_meta,
+                prev_offset,
+                total_skipped,
+                scan_meta
+            )
+            _log_queue_summary(log_path, skip_scanned, skipped_n, len(toi_list), prev_offset)
+            if len(toi_list) == 0:
+                if pass_idx > 0:
+                    log_worker_event(
+                        log_path,
+                        "Refill stopped: TOI catalog returned 0 additional targets (offset=" + str(current_offset) + ")."
+                    )
+                break
 
-            log_worker_event(log_path, "Streaming FITS for " + label + ": " + fits_url)
+        for entry in toi_list:
+            if completed_count >= safe_targets or attempted_count >= max_attempts:
+                break
+            if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining TOI sibling batch")):
+                ram_exceeded = True
+                break
+            attempted_count = (attempted_count + 1)
+
+            tic_id = str(entry.get("tic_id", ""))
+            toi_id = str(entry.get("toi", ""))
+            label = tic_id + "_TOI_" + str(toi_id)
+            if label in seen_in_run or tic_id in seen_in_run:
+                continue
+            seen_in_run.add(label)
+            if len(tic_id) > 0:
+                seen_in_run.add(tic_id)
+
             update_pipeline_state(
                 "running",
                 label,
                 output_paths["candidates_csv"],
                 output_paths["state_json"],
-                "sibling",
-                extra_fields={"active_url": fits_url}
+                "sibling"
             )
-            stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(fits_url)
-            if stream is None:
-                log_worker_event(
-                    log_path,
-                    "Fetch failed (" + fetch_err + ") for " + label + " | URL=" + fits_url + "."
+
+            # Step 2: Acquire real FITS light curve in live mode or 2-planet mock offline
+            if offline:
+                p_b = 3.20
+                t0_b = 1.15
+                dur_b = 0.11
+                t, f = generate_simulated_two_planet_star(
+                    p_b, t0_b, dur_b,
+                    7.90, 2.60, 0.009, 0.15, 0.0012
                 )
-                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
-                    fetch_err,
-                    consecutive_timeouts,
-                    log_path
+                err = np.full_like(f, 0.0012, dtype=np.float64)
+                meta = {
+                    "ra": entry["ra"],
+                    "dec": entry["dec"],
+                    "teff": entry.get("teff", 0.0),
+                    "rstar": entry.get("rstar", 0.0),
+                    "sector": 1,
+                    "ticid": entry["tid"]
+                }
+                mask_list = [{"toi": toi_id, "period": p_b, "epoch": t0_b, "duration": dur_b}]
+            else:
+                fits_url = str(entry.get("fits_url", "")).strip()
+                if len(fits_url) == 0:
+                    fits_url = data_fetch.resolve_tic_fits_url(tic_id, preferred_sector=sector)
+                if len(fits_url) == 0:
+                    mast_err = data_fetch.get_last_mast_error()
+                    if len(mast_err) == 0:
+                        log_worker_event(log_path, "Fetch failed (no public _lc.fits URL) for " + tic_id + ".")
+                    consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                        mast_err,
+                        consecutive_timeouts,
+                        log_path
+                    )
+                    if should_stop:
+                        timeout_stopped = True
+                        break
+                    continue
+
+                log_worker_event(log_path, "Streaming FITS for " + label + ": " + fits_url)
+                update_pipeline_state(
+                    "running",
+                    label,
+                    output_paths["candidates_csv"],
+                    output_paths["state_json"],
+                    "sibling",
+                    extra_fields={"active_url": fits_url}
                 )
-                if should_stop:
-                    break
+                stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(fits_url)
+                if stream is None:
+                    log_worker_event(
+                        log_path,
+                        "Fetch failed (" + fetch_err + ") for " + label + " | URL=" + fits_url + "."
+                    )
+                    consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                        fetch_err,
+                        consecutive_timeouts,
+                        log_path
+                    )
+                    if should_stop:
+                        timeout_stopped = True
+                        break
+                    continue
+                consecutive_timeouts = 0
+                t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
+                stream.close()
+                del stream
+                if t is None or len(t) < config.MIN_POINTS_REQUIRED:
+                    log_worker_event(log_path, "Insufficient FITS cadences for " + label + " | URL=" + fits_url + ".")
+                    continue
+
+                if meta.get("ra", 0.0) == 0.0:
+                    meta["ra"] = entry["ra"]
+                if meta.get("dec", 0.0) == 0.0:
+                    meta["dec"] = entry["dec"]
+                if meta.get("teff", 0.0) == 0.0:
+                    meta["teff"] = entry.get("teff", 0.0)
+                if meta.get("rstar", 0.0) == 0.0:
+                    meta["rstar"] = entry.get("rstar", 0.0)
+                if meta.get("ticid", 0) == 0:
+                    meta["ticid"] = entry["tid"]
+
+                # Fetch ALL known TOIs belonging to this TIC star so all get masked cleanly
+                mask_list = data_fetch.fetch_all_tois_for_tic(entry["tid"], offline=offline)
+                if len(mask_list) == 0:
+                    mask_list = [entry]
+
+            if _check_and_log_pixel_duplicate(log_path, label, meta, seen_stars):
+                del t
+                del f
+                del err
+                gc.collect()
                 continue
-            consecutive_timeouts = 0
-            t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
-            stream.close()
-            del stream
-            if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "Insufficient FITS cadences for " + label + " | URL=" + fits_url + ".")
-                continue
 
-            if meta.get("ra", 0.0) == 0.0:
-                meta["ra"] = entry["ra"]
-            if meta.get("dec", 0.0) == 0.0:
-                meta["dec"] = entry["dec"]
-            if meta.get("teff", 0.0) == 0.0:
-                meta["teff"] = entry.get("teff", 0.0)
-            if meta.get("rstar", 0.0) == 0.0:
-                meta["rstar"] = entry.get("rstar", 0.0)
-            if meta.get("ticid", 0) == 0:
-                meta["ticid"] = entry["tid"]
-
-            # Fetch ALL known TOIs belonging to this TIC star so all get masked cleanly
-            mask_list = data_fetch.fetch_all_tois_for_tic(entry["tid"], offline=offline)
-            if len(mask_list) == 0:
-                mask_list = [entry]
-
-        if _check_and_log_pixel_duplicate(log_path, label, meta, seen_stars):
+            # Step 3: Evaluate masked residual light curve for outer siblings
+            decision = evaluate_transit_signal(
+                label,
+                meta,
+                t,
+                f,
+                err,
+                output_paths,
+                primary_mask_list=mask_list,
+                scan_mode="sibling",
+                offline=offline
+            )
             del t
             del f
             del err
             gc.collect()
-            continue
 
-        # Step 3: Evaluate masked residual light curve for outer siblings
-        decision = evaluate_transit_signal(
-            label,
-            meta,
-            t,
-            f,
-            err,
-            output_paths,
-            primary_mask_list=mask_list,
-            scan_mode="sibling",
-            offline=offline
-        )
-        del t
-        del f
-        del err
-        gc.collect()
+            completed_count = (completed_count + 1)
+            _mark_target_completed(active_skip, skip_scanned, tic_id)
+            if decision in ("sibling_candidate", "planet_candidate", "anomaly_candidate", "monotransit_candidate"):
+                found_count = (found_count + 1)
 
-        if decision in ("sibling_candidate", "planet_candidate", "anomaly_candidate", "monotransit_candidate"):
-            found_count = (found_count + 1)
+        if (not allow_refill) or timeout_stopped or ram_exceeded:
+            break
+        if completed_count >= safe_targets or attempted_count >= max_attempts:
+            break
+        if not did_advance:
+            log_worker_event(
+                log_path,
+                "Refill stopped: TOI catalog offset did not advance (offset=" + str(prev_offset) + ")."
+            )
+            break
+        pass_idx = (pass_idx + 1)
 
     return found_count
 
@@ -1571,56 +1904,19 @@ def scan_sector_targets(
     skip_scanned=True,
     scan_meta=None
 ):
-    # Step 1: Build target list from custom URL or attached sector dataset URL
+    # Step 1: Build target list with bounded replacement refill for skipped live stars
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
-    target_items = []
-    slice_meta = {"skipped_count": 0, "next_offset": max(0, int(offset)), "total_count": 0, "latest_release_id": int(sector)}
-    if custom_url and len(custom_url.strip()) > 0:
-        target_items.append(
-            {
-                "tic_id": "TIC_CUSTOM",
-                "url": custom_url.strip(),
-                "sector": sector,
-                "source": "custom_url"
-            }
-        )
-        _log_queue_summary(log_path, skip_scanned, 0, 1, offset)
-    else:
-        log_worker_event(
-            log_path,
-            "Slicing TESS Sector " + str(sector) + " manifest (offset=" + str(offset) + ", count=" + str(targets_count) + ")..."
-        )
-        active_skip = _resolve_active_skip_set(output_paths, skip_scanned, skip_targets)
-        target_items = data_fetch.fetch_sector_manifest_slice(
-            sector=sector,
-            offset=offset,
-            count=targets_count,
-            offline=offline,
-            dataset_url=dataset_url,
-            order=order,
-            skip_targets=active_skip,
-            scan_meta=slice_meta
-        )
-        skipped_n = int(slice_meta.get("skipped_count", 0))
-        _log_queue_summary(log_path, skip_scanned, skipped_n, len(target_items), offset)
-        if isinstance(scan_meta, dict):
-            scan_meta.update(slice_meta)
-        if not offline:
-            if len(target_items) == 0:
-                if skipped_n == 0:
-                    log_worker_event(
-                        log_path,
-                        "No TESS Sector " + str(sector) + " targets retrieved from MAST (network offline or empty); skipping synthetic fallback."
-                    )
-                return 0
-            src_used = str(target_items[0].get("source", "mast_manifest"))
-            log_worker_event(
-                log_path,
-                "Loaded " + str(len(target_items)) + " Sector " + str(sector) + " targets via " + src_used + "."
-            )
+    safe_targets, max_attempts, current_offset = _compute_refill_limits(targets_count, offset)
+    has_custom_url = bool(custom_url and len(str(custom_url).strip()) > 0)
+    allow_refill = (not offline) and (not has_custom_url)
+    active_skip = set(_resolve_active_skip_set(output_paths, skip_scanned, skip_targets))
+    seen_in_run = set()
 
     found_count = 0
+    completed_count = 0
+    attempted_count = 0
+    total_skipped = 0
     batch_mono_records = []
     seen_stars = _init_tess_pixel_seen_list(
         output_paths,
@@ -1629,99 +1925,214 @@ def scan_sector_targets(
         skip_scanned=skip_scanned
     )
     consecutive_timeouts = 0
-    for item in target_items:
-        tic_id = item["tic_id"]
-        update_pipeline_state(
-            "running",
-            tic_id,
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "sector",
-            extra_fields={"active_url": item.get("url", "")}
-        )
+    latest_total = 0
+    latest_release = int(sector)
+    pass_idx = 0
+    timeout_stopped = False
+    ram_exceeded = False
 
-        # Step 2: Acquire real FITS with metadata headers or offline benchmark
-        if offline:
-            bench_id = "TIC_987654321"
-            tic_id = bench_id
-            t, f = generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
-            err = np.full_like(f, 0.0015, dtype=np.float64)
-            meta = {
-                "ra": 271.8281,
-                "dec": -28.4590,
-                "teff": 5778.0,
-                "rstar": 1.0,
-                "sector": sector,
-                "ticid": 987654321
-            }
-            active_mode = "offline"
+    while True:
+        remaining = _next_refill_count(safe_targets, completed_count, attempted_count, max_attempts)
+        if remaining <= 0:
+            break
+
+        if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining Sector batch")):
+            ram_exceeded = True
+            break
+
+        prev_offset = current_offset
+        slice_meta = {
+            "skipped_count": 0,
+            "next_offset": prev_offset,
+            "total_count": latest_total,
+            "latest_release_id": latest_release
+        }
+        did_advance = False
+        target_items = []
+
+        if has_custom_url:
+            target_items.append(
+                {
+                    "tic_id": "TIC_CUSTOM",
+                    "url": custom_url.strip(),
+                    "sector": sector,
+                    "source": "custom_url"
+                }
+            )
+            _log_queue_summary(log_path, skip_scanned, 0, 1, prev_offset)
         else:
-            if item.get("source", "") != "custom_url":
-                is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
-                if not is_novel:
-                    log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
-                    continue
-
-            log_worker_event(log_path, "Streaming MAST URL: " + item["url"])
-            stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(item["url"])
-            if stream is None:
+            if pass_idx == 0:
                 log_worker_event(
                     log_path,
-                    "Fetch failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "."
+                    "Slicing TESS Sector " + str(sector) + " manifest (offset=" + str(prev_offset) + ", count=" + str(remaining) + ")..."
                 )
-                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
-                    fetch_err,
-                    consecutive_timeouts,
-                    log_path
-                )
-                if should_stop:
+            else:
+                _log_refill_pass(log_path, completed_count, safe_targets, remaining, current_offset)
+            fetch_skip = set(active_skip)
+            fetch_skip.update(seen_in_run)
+            target_items = data_fetch.fetch_sector_manifest_slice(
+                sector=sector,
+                offset=prev_offset,
+                count=remaining,
+                offline=offline,
+                dataset_url=dataset_url,
+                order=order,
+                skip_targets=fetch_skip,
+                scan_meta=slice_meta
+            )
+            latest_total = slice_meta.get("total_count", latest_total)
+            latest_release = slice_meta.get("latest_release_id", latest_release)
+            skipped_n, total_skipped, current_offset, did_advance = _advance_refill_offset_and_sync(
+                slice_meta,
+                prev_offset,
+                total_skipped,
+                scan_meta
+            )
+            _log_queue_summary(log_path, skip_scanned, skipped_n, len(target_items), prev_offset)
+            if not offline:
+                if len(target_items) == 0:
+                    if pass_idx == 0:
+                        if skipped_n == 0:
+                            log_worker_event(
+                                log_path,
+                                "No TESS Sector " + str(sector) + " targets retrieved from MAST (network offline or empty); skipping synthetic fallback."
+                            )
+                        return 0
+                    log_worker_event(
+                        log_path,
+                        "Refill stopped: Sector " + str(sector) + " manifest returned 0 additional targets (offset=" + str(current_offset) + ")."
+                    )
                     break
-                continue
-            consecutive_timeouts = 0
-            t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
-            stream.close()
-            del stream
-            if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "FITS stream empty or invalid for " + tic_id + " | URL=" + item["url"] + ".")
-                continue
-            if meta.get("sector", 0) == 0:
-                meta["sector"] = sector
-            if meta.get("ticid", 0) == 0:
-                clean_digits = tic_id.replace("TIC_", "")
-                if clean_digits.isdigit():
-                    meta["ticid"] = int(clean_digits)
-            if tic_id == "TIC_CUSTOM" and int(meta.get("ticid", 0)) > 0:
-                tic_id = "TIC_" + str(int(meta["ticid"]))
-            active_mode = "sector"
+                src_used = str(target_items[0].get("source", "mast_manifest"))
+                log_worker_event(
+                    log_path,
+                    "Loaded " + str(len(target_items)) + " Sector " + str(sector) + " targets via " + src_used + "."
+                )
+            elif len(target_items) == 0:
+                break
 
-        if _check_and_log_pixel_duplicate(log_path, tic_id, meta, seen_stars):
+        for item in target_items:
+            if completed_count >= safe_targets or attempted_count >= max_attempts:
+                break
+            if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining Sector batch")):
+                ram_exceeded = True
+                break
+            attempted_count = (attempted_count + 1)
+
+            tic_id = str(item.get("tic_id", ""))
+            if len(tic_id) > 0 and tic_id in seen_in_run:
+                continue
+            if len(tic_id) > 0:
+                seen_in_run.add(tic_id)
+            update_pipeline_state(
+                "running",
+                tic_id,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "sector",
+                extra_fields={"active_url": item.get("url", "")}
+            )
+
+            # Step 2: Acquire real FITS with metadata headers or offline benchmark
+            if offline:
+                bench_id = "TIC_987654321"
+                tic_id = bench_id
+                seen_in_run.add(tic_id)
+                t, f = generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0015)
+                err = np.full_like(f, 0.0015, dtype=np.float64)
+                meta = {
+                    "ra": 271.8281,
+                    "dec": -28.4590,
+                    "teff": 5778.0,
+                    "rstar": 1.0,
+                    "sector": sector,
+                    "ticid": 987654321
+                }
+                active_mode = "offline"
+            else:
+                if item.get("source", "") != "custom_url":
+                    is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
+                    if not is_novel:
+                        log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
+                        continue
+
+                log_worker_event(log_path, "Streaming MAST URL: " + item["url"])
+                stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(item["url"])
+                if stream is None:
+                    log_worker_event(
+                        log_path,
+                        "Fetch failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "."
+                    )
+                    consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                        fetch_err,
+                        consecutive_timeouts,
+                        log_path
+                    )
+                    if should_stop:
+                        timeout_stopped = True
+                        break
+                    continue
+                consecutive_timeouts = 0
+                t, f, err, meta = data_fetch.read_fits_light_curve_with_meta(stream)
+                stream.close()
+                del stream
+                if t is None or len(t) < config.MIN_POINTS_REQUIRED:
+                    log_worker_event(log_path, "FITS stream empty or invalid for " + tic_id + " | URL=" + item["url"] + ".")
+                    continue
+                if meta.get("sector", 0) == 0:
+                    meta["sector"] = sector
+                if meta.get("ticid", 0) == 0:
+                    clean_digits = tic_id.replace("TIC_", "")
+                    if clean_digits.isdigit():
+                        meta["ticid"] = int(clean_digits)
+                if tic_id == "TIC_CUSTOM" and int(meta.get("ticid", 0)) > 0:
+                    tic_id = "TIC_" + str(int(meta["ticid"]))
+                    seen_in_run.add(tic_id)
+                active_mode = "sector"
+
+            if _check_and_log_pixel_duplicate(log_path, tic_id, meta, seen_stars):
+                del t
+                del f
+                del err
+                gc.collect()
+                continue
+
+            # Step 3: Run full photometry and transit detection pipeline
+            decision = evaluate_transit_signal(
+                tic_id,
+                meta,
+                t,
+                f,
+                err,
+                output_paths,
+                primary_mask_list=None,
+                scan_mode=active_mode,
+                batch_mono_records=batch_mono_records,
+                offline=offline
+            )
             del t
             del f
             del err
             gc.collect()
-            continue
 
-        # Step 3: Run full photometry and transit detection pipeline
-        decision = evaluate_transit_signal(
-            tic_id,
-            meta,
-            t,
-            f,
-            err,
-            output_paths,
-            primary_mask_list=None,
-            scan_mode=active_mode,
-            batch_mono_records=batch_mono_records,
-            offline=offline
-        )
-        del t
-        del f
-        del err
-        gc.collect()
+            completed_count = (completed_count + 1)
+            _mark_target_completed(active_skip, skip_scanned, tic_id)
+            if decision in ("planet_candidate", "anomaly_candidate", "monotransit_candidate"):
+                found_count = (found_count + 1)
 
-        if decision in ("planet_candidate", "anomaly_candidate", "monotransit_candidate"):
-            found_count = (found_count + 1)
+        if (not allow_refill) or timeout_stopped or ram_exceeded:
+            break
+        if completed_count >= safe_targets or attempted_count >= max_attempts:
+            break
+        if not did_advance:
+            log_worker_event(
+                log_path,
+                "Refill stopped: Sector manifest offset did not advance (offset=" + str(prev_offset) + ")."
+            )
+            break
+        pass_idx = (pass_idx + 1)
 
+    enforce_batch_synchronous_epoch_guard(batch_mono_records, output_paths, log_path)
     for mono_rec in batch_mono_records:
         if mono_rec.get("demoted", False):
             found_count = max(0, (found_count - 1))
@@ -1756,178 +2167,259 @@ def scan_faint_hlsp_targets(
     skip_scanned=True,
     scan_meta=None
 ):
-    # Step 1: Resolve custom URL or attached QLP/TGLC dataset URL
+    # Step 1: Resolve custom URL or QLP/TGLC dataset with bounded replacement refill
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
-    target_items = []
-    slice_meta = {"skipped_count": 0, "next_offset": max(0, int(offset)), "total_count": 0, "latest_release_id": int(sector)}
-    if custom_url and len(custom_url.strip()) > 0:
-        target_items.append(
-            {
-                "tic_id": "TIC_CUSTOM",
-                "url": custom_url.strip(),
-                "sector": sector,
-                "hlsp_source": "QLP",
-                "source": "custom_url"
-            }
-        )
-        _log_queue_summary(log_path, skip_scanned, 0, 1, offset)
-    else:
-        log_worker_event(
-            log_path,
-            "Slicing Faint Star HLSP (QLP/TGLC) Sector "
-            + str(sector)
-            + " (offset="
-            + str(offset)
-            + ", count="
-            + str(targets_count)
-            + ")..."
-        )
-        active_skip = _resolve_active_skip_set(output_paths, skip_scanned, skip_targets)
-        target_items = data_fetch.fetch_faint_hlsp_targets(
-            sector=sector,
-            offset=offset,
-            count=targets_count,
-            offline=offline,
-            dataset_url=dataset_url,
-            order=order,
-            skip_targets=active_skip,
-            scan_meta=slice_meta
-        )
-        skipped_n = int(slice_meta.get("skipped_count", 0))
-        _log_queue_summary(log_path, skip_scanned, skipped_n, len(target_items), offset)
-        if isinstance(scan_meta, dict):
-            scan_meta.update(slice_meta)
-        if not offline:
-            if len(target_items) == 0:
-                if skipped_n == 0:
-                    log_worker_event(
-                        log_path,
-                        "No live QLP/TGLC HLSP targets retrieved (archive unreachable or empty); skipping synthetic fallback."
-                    )
-                return 0
-            fb_sec = int(target_items[0].get("fallback_from_sector", 0))
-            if fb_sec > 0:
-                log_worker_event(
-                    log_path,
-                    "No QLP/TGLC HLSP files released for Sector "
-                    + str(fb_sec)
-                    + "; auto-querying latest released HLSP sector (Sector 55)"
-                )
+    safe_targets, max_attempts, current_offset = _compute_refill_limits(targets_count, offset)
+    has_custom_url = bool(custom_url and len(str(custom_url).strip()) > 0)
+    allow_refill = (not offline) and (not has_custom_url)
+    active_skip = set(_resolve_active_skip_set(output_paths, skip_scanned, skip_targets))
+    seen_in_run = set()
 
     found_count = 0
+    completed_count = 0
+    attempted_count = 0
+    total_skipped = 0
     batch_mono_records = []
-    eff_faint_sec = sector
-    if len(target_items) > 0:
-        try:
-            eff_faint_sec = int(target_items[0].get("sector", sector))
-        except Exception:
-            eff_faint_sec = sector
-    seen_stars = _init_tess_pixel_seen_list(
-        output_paths,
-        "faint",
-        active_sector=eff_faint_sec,
-        skip_scanned=skip_scanned
-    )
+    seen_stars = None
     consecutive_timeouts = 0
-    for item in target_items:
-        tic_id = str(item.get("tic_id", "TIC_UNKNOWN"))
-        hlsp_src = str(item.get("hlsp_source", "QLP"))
-        actual_sec = int(item.get("sector", sector))
-        update_pipeline_state(
-            "running",
-            tic_id,
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "faint",
-            extra_fields={"active_url": item.get("url", "")}
-        )
+    latest_total = 0
+    latest_release = int(sector)
+    pass_idx = 0
+    timeout_stopped = False
+    ram_exceeded = False
 
-        # Step 2: Stream live HLSP FITS bytes into RAM or synthesize offline benchmark
-        if offline:
-            t, f = generate_simulated_star(4.15, 1.10, 0.014, 0.14, 0.0020)
-            err = np.full_like(f, 0.0020, dtype=np.float64)
-            meta = {
-                "ra": 269.4453,
-                "dec": 13.5436,
-                "teff": 4450.0,
-                "rstar": 0.72,
-                "sector": actual_sec,
-                "ticid": 5114860,
-                "hlsp_source": hlsp_src
-            }
-            if tic_id == "TIC_UNKNOWN":
-                tic_id = "TIC_5114860"
-            active_mode = "offline"
+    while True:
+        remaining = _next_refill_count(safe_targets, completed_count, attempted_count, max_attempts)
+        if remaining <= 0:
+            break
+
+        if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining Faint HLSP batch")):
+            ram_exceeded = True
+            break
+
+        prev_offset = current_offset
+        slice_meta = {
+            "skipped_count": 0,
+            "next_offset": prev_offset,
+            "total_count": latest_total,
+            "latest_release_id": latest_release
+        }
+        did_advance = False
+        target_items = []
+
+        if has_custom_url:
+            target_items.append(
+                {
+                    "tic_id": "TIC_CUSTOM",
+                    "url": custom_url.strip(),
+                    "sector": sector,
+                    "hlsp_source": "QLP",
+                    "source": "custom_url"
+                }
+            )
+            _log_queue_summary(log_path, skip_scanned, 0, 1, prev_offset)
         else:
-            if tic_id.startswith("TIC_") and item.get("source", "") != "custom_url":
-                is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
-                if not is_novel:
-                    log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
-                    continue
-
-            log_worker_event(log_path, "Streaming " + hlsp_src + " URL: " + item["url"])
-            stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(item["url"])
-            if stream is None:
+            if pass_idx == 0:
                 log_worker_event(
                     log_path,
-                    "Fetch failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "."
+                    "Slicing Faint Star HLSP (QLP/TGLC) Sector "
+                    + str(sector)
+                    + " (offset="
+                    + str(prev_offset)
+                    + ", count="
+                    + str(remaining)
+                    + ")..."
                 )
-                consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
-                    fetch_err,
-                    consecutive_timeouts,
-                    log_path
-                )
-                if should_stop:
-                    break
-                continue
-            consecutive_timeouts = 0
-            t, f, err, meta = data_fetch.parse_hlsp_lightcurve(stream)
-            stream.close()
-            del stream
-            if t is None or len(t) < config.MIN_POINTS_REQUIRED:
-                log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + " | URL=" + item["url"] + ".")
-                continue
-            if meta.get("sector", 0) == 0:
-                meta["sector"] = actual_sec
-            parsed_src = str(meta.get("hlsp_source", "")).strip()
-            if len(parsed_src) > 0:
-                hlsp_src = parsed_src
             else:
-                meta["hlsp_source"] = hlsp_src
-            if int(meta.get("ticid", 0)) > 0 and (tic_id.startswith("GAIA_") or tic_id == "TIC_CUSTOM" or tic_id == "TIC_UNKNOWN"):
-                tic_id = "TIC_" + str(int(meta["ticid"]))
-            active_mode = "faint"
+                _log_refill_pass(log_path, completed_count, safe_targets, remaining, current_offset)
+            fetch_skip = set(active_skip)
+            fetch_skip.update(seen_in_run)
+            target_items = data_fetch.fetch_faint_hlsp_targets(
+                sector=sector,
+                offset=prev_offset,
+                count=remaining,
+                offline=offline,
+                dataset_url=dataset_url,
+                order=order,
+                skip_targets=fetch_skip,
+                scan_meta=slice_meta
+            )
+            latest_total = slice_meta.get("total_count", latest_total)
+            latest_release = slice_meta.get("latest_release_id", latest_release)
+            skipped_n, total_skipped, current_offset, did_advance = _advance_refill_offset_and_sync(
+                slice_meta,
+                prev_offset,
+                total_skipped,
+                scan_meta
+            )
+            _log_queue_summary(log_path, skip_scanned, skipped_n, len(target_items), prev_offset)
+            if not offline:
+                if len(target_items) == 0:
+                    if pass_idx == 0:
+                        if skipped_n == 0:
+                            log_worker_event(
+                                log_path,
+                                "No live QLP/TGLC HLSP targets retrieved (archive unreachable or empty); skipping synthetic fallback."
+                            )
+                        return 0
+                    log_worker_event(
+                        log_path,
+                        "Refill stopped: HLSP catalog returned 0 additional targets (offset=" + str(current_offset) + ")."
+                    )
+                    break
+                if pass_idx == 0:
+                    fb_sec = int(target_items[0].get("fallback_from_sector", 0))
+                    if fb_sec > 0:
+                        log_worker_event(
+                            log_path,
+                            "No QLP/TGLC HLSP files released for Sector "
+                            + str(fb_sec)
+                            + "; auto-querying latest released HLSP sector (Sector 55)"
+                        )
+            elif len(target_items) == 0:
+                break
 
-        if _check_and_log_pixel_duplicate(log_path, tic_id, meta, seen_stars):
+        if seen_stars is None:
+            eff_faint_sec = sector
+            if len(target_items) > 0:
+                try:
+                    eff_faint_sec = int(target_items[0].get("sector", sector))
+                except Exception:
+                    eff_faint_sec = sector
+            seen_stars = _init_tess_pixel_seen_list(
+                output_paths,
+                "faint",
+                active_sector=eff_faint_sec,
+                skip_scanned=skip_scanned
+            )
+
+        for item in target_items:
+            if completed_count >= safe_targets or attempted_count >= max_attempts:
+                break
+            if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining Faint HLSP batch")):
+                ram_exceeded = True
+                break
+            attempted_count = (attempted_count + 1)
+
+            tic_id = str(item.get("tic_id", "TIC_UNKNOWN"))
+            if len(tic_id) > 0 and tic_id in seen_in_run:
+                continue
+            if len(tic_id) > 0:
+                seen_in_run.add(tic_id)
+            hlsp_src = str(item.get("hlsp_source", "QLP"))
+            actual_sec = int(item.get("sector", sector))
+            update_pipeline_state(
+                "running",
+                tic_id,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "faint",
+                extra_fields={"active_url": item.get("url", "")}
+            )
+
+            # Step 2: Stream live HLSP FITS bytes into RAM or synthesize offline benchmark
+            if offline:
+                t, f = generate_simulated_star(4.15, 1.10, 0.014, 0.14, 0.0020)
+                err = np.full_like(f, 0.0020, dtype=np.float64)
+                meta = {
+                    "ra": 269.4453,
+                    "dec": 13.5436,
+                    "teff": 4450.0,
+                    "rstar": 0.72,
+                    "sector": actual_sec,
+                    "ticid": 5114860,
+                    "hlsp_source": hlsp_src
+                }
+                if tic_id == "TIC_UNKNOWN":
+                    tic_id = "TIC_5114860"
+                active_mode = "offline"
+            else:
+                if tic_id.startswith("TIC_") and item.get("source", "") != "custom_url":
+                    is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
+                    if not is_novel:
+                        log_worker_event(log_path, tic_id + " is already in NASA catalog. Skipping.")
+                        continue
+
+                log_worker_event(log_path, "Streaming " + hlsp_src + " URL: " + item["url"])
+                stream, fetch_err = data_fetch.fetch_fits_to_ram_with_status(item["url"])
+                if stream is None:
+                    log_worker_event(
+                        log_path,
+                        "Fetch failed (" + fetch_err + ") for " + tic_id + " | URL=" + item["url"] + "."
+                    )
+                    consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                        fetch_err,
+                        consecutive_timeouts,
+                        log_path
+                    )
+                    if should_stop:
+                        timeout_stopped = True
+                        break
+                    continue
+                consecutive_timeouts = 0
+                t, f, err, meta = data_fetch.parse_hlsp_lightcurve(stream)
+                stream.close()
+                del stream
+                if t is None or len(t) < config.MIN_POINTS_REQUIRED:
+                    log_worker_event(log_path, "HLSP FITS empty or invalid for " + tic_id + " | URL=" + item["url"] + ".")
+                    continue
+                if meta.get("sector", 0) == 0:
+                    meta["sector"] = actual_sec
+                parsed_src = str(meta.get("hlsp_source", "")).strip()
+                if len(parsed_src) > 0:
+                    hlsp_src = parsed_src
+                else:
+                    meta["hlsp_source"] = hlsp_src
+                if int(meta.get("ticid", 0)) > 0 and (tic_id.startswith("GAIA_") or tic_id == "TIC_CUSTOM" or tic_id == "TIC_UNKNOWN"):
+                    tic_id = "TIC_" + str(int(meta["ticid"]))
+                    seen_in_run.add(tic_id)
+                active_mode = "faint"
+
+            if _check_and_log_pixel_duplicate(log_path, tic_id, meta, seen_stars):
+                del t
+                del f
+                del err
+                gc.collect()
+                continue
+
+            # Step 3: Run shared transit physics and vetting stages
+            decision = evaluate_transit_signal(
+                tic_id,
+                meta,
+                t,
+                f,
+                err,
+                output_paths,
+                primary_mask_list=None,
+                scan_mode=active_mode,
+                batch_mono_records=batch_mono_records,
+                offline=offline,
+                hlsp_source=hlsp_src
+            )
             del t
             del f
             del err
             gc.collect()
-            continue
 
-        # Step 3: Run shared transit physics and vetting stages
-        decision = evaluate_transit_signal(
-            tic_id,
-            meta,
-            t,
-            f,
-            err,
-            output_paths,
-            primary_mask_list=None,
-            scan_mode=active_mode,
-            batch_mono_records=batch_mono_records,
-            offline=offline,
-            hlsp_source=hlsp_src
-        )
-        del t
-        del f
-        del err
-        gc.collect()
+            completed_count = (completed_count + 1)
+            _mark_target_completed(active_skip, skip_scanned, tic_id)
+            if decision in ("planet_candidate", "known_ctoi_match", "anomaly_candidate", "monotransit_candidate"):
+                found_count = (found_count + 1)
 
-        if decision in ("planet_candidate", "known_ctoi_match", "anomaly_candidate", "monotransit_candidate"):
-            found_count = (found_count + 1)
+        if (not allow_refill) or timeout_stopped or ram_exceeded:
+            break
+        if completed_count >= safe_targets or attempted_count >= max_attempts:
+            break
+        if not did_advance:
+            log_worker_event(
+                log_path,
+                "Refill stopped: HLSP catalog offset did not advance (offset=" + str(prev_offset) + ")."
+            )
+            break
+        pass_idx = (pass_idx + 1)
 
+    enforce_batch_synchronous_epoch_guard(batch_mono_records, output_paths, log_path)
     for mono_rec in batch_mono_records:
         if mono_rec.get("demoted", False):
             found_count = max(0, (found_count - 1))
@@ -2052,9 +2544,17 @@ def scan_microlensing_targets(targets_count, output_paths, offline=False):
             + "s)"
         )
 
-        # Step 5: Export 3-panel plot, Roman FITS table, deduplicated CSV, and ECSV
-        png_name = event_id + ".png"
-        png_path = os.path.join(output_paths["exports_dir"], png_name)
+        # Step 5: Export 3-panel plot and Roman FITS table into permanent/ or temp/
+        _, perm_dir, temp_dir = _resolve_tier_dirs(output_paths)
+        png_file = event_id + ".png"
+        is_perm_mic = is_permanent_export_decision(decision)
+        if is_perm_mic:
+            png_name = "permanent/" + png_file
+            png_path = os.path.join(perm_dir, png_file)
+        else:
+            png_name = "temp/" + png_file
+            png_path = os.path.join(temp_dir, png_file)
+
         export_tools.save_microlensing_three_panel_plot(
             t,
             mag_obs,
@@ -2067,33 +2567,36 @@ def scan_microlensing_targets(targets_count, output_paths, offline=False):
             params=params
         )
 
-        fits_name = "hlsp_exo_" + event_id.lower() + ".fits"
-        fits_path = os.path.join(output_paths["exports_dir"], fits_name)
-        roman_cards = {
-            "OBJECT": event_id,
-            "RA_OBJ": 268.9102,
-            "DEC_OBJ": -28.1122,
-            "T0_D": round(params["t0_days"], 5),
-            "TE_D": round(params["tE_days"], 4),
-            "U0": round(params["u0"], 5),
-            "MAX_MAG": round(max_mag, 4),
-            "MAX_SIG": round(max_sigma, 2),
-            "ANOM_PTS": int(run_points),
-            "ANOM_HR": round(anom_hours, 3),
-            "BASE_MAD": 1.0,
-            "ANOM_CHI2": round(float(delta_chi2), 2),
-            "DISPOS": decision
-        }
-        export_tools.save_microlensing_fits_table(
-            fits_path,
-            t,
-            mag_obs,
-            mag_err,
-            pspl_model,
-            residuals,
-            event_id,
-            header_cards=roman_cards
-        )
+        fits_name = "none.fits"
+        if is_perm_mic:
+            fits_file = "hlsp_exo_" + event_id.lower() + ".fits"
+            fits_name = "permanent/" + fits_file
+            fits_path = os.path.join(perm_dir, fits_file)
+            roman_cards = {
+                "OBJECT": event_id,
+                "RA_OBJ": 268.9102,
+                "DEC_OBJ": -28.1122,
+                "T0_D": round(params["t0_days"], 5),
+                "TE_D": round(params["tE_days"], 4),
+                "U0": round(params["u0"], 5),
+                "MAX_MAG": round(max_mag, 4),
+                "MAX_SIG": round(max_sigma, 2),
+                "ANOM_PTS": int(run_points),
+                "ANOM_HR": round(anom_hours, 3),
+                "BASE_MAD": 1.0,
+                "ANOM_CHI2": round(float(delta_chi2), 2),
+                "DISPOS": decision
+            }
+            export_tools.save_microlensing_fits_table(
+                fits_path,
+                t,
+                mag_obs,
+                mag_err,
+                pspl_model,
+                residuals,
+                event_id,
+                header_cards=roman_cards
+            )
 
         export_tools.save_candidates_csv_row(
             output_paths["candidates_csv"],
@@ -2165,55 +2668,110 @@ def scan_ogle_microlensing_targets(
     skip_scanned=True,
     scan_meta=None
 ):
-    # Step 1: Resolve custom URL, attached OGLE EWS URL, or offline Roman benchmark
+    # Step 1: Resolve custom URL, OGLE EWS batch with bounded refill, or offline benchmark
     from lab.demonstration.simulate import simulate_light_curve
 
     log_path = output_paths["log_file"]
     data_fetch.set_telemetry_log_path(log_path)
+    safe_targets, max_attempts, current_offset = _compute_refill_limits(targets_count, offset)
+    has_custom_url = bool(custom_url and len(str(custom_url).strip()) > 0)
+    allow_refill = (not offline) and (not has_custom_url)
+    active_skip = set(_resolve_active_skip_set(output_paths, skip_scanned, skip_targets))
+    seen_in_run = set()
+
     found_count = 0
-    safe_count = max(1, int(targets_count))
-    slice_meta = {"skipped_count": 0, "next_offset": max(0, int(offset)), "total_count": 0, "latest_release_id": ""}
+    completed_count = 0
+    attempted_count = 0
+    total_skipped = 0
+    live_phot_requests = 0
+    consecutive_timeouts = 0
+    latest_total = 0
+    latest_release = ""
+    pass_idx = 0
+    timeout_stopped = False
+    ram_exceeded = False
 
-    alerts = []
-    if custom_url and len(custom_url.strip()) > 0:
-        alerts.append(
-            {
-                "event_id": "OGLE-CUSTOM",
-                "ra": 266.4168,
-                "dec": -29.0078,
-                "t0_guess": None,
-                "tE_guess": None,
-                "u0_guess": None,
-                "phot_url": custom_url.strip(),
-                "alt_phot_url": "",
-                "source": "ogle_custom"
-            }
-        )
-    elif not offline:
-        log_worker_event(log_path, "Fetching live OGLE-IV EWS microlensing alerts (count=" + str(safe_count) + ")...")
-        active_skip = _resolve_active_skip_set(output_paths, skip_scanned, skip_targets)
-        alerts = data_fetch.fetch_ogle_ews_alerts(
-            year=None,
-            count=safe_count,
-            dataset_url=dataset_url,
-            offset=offset,
-            order=order,
-            skip_targets=active_skip,
-            scan_meta=slice_meta
-        )
+    while True:
+        remaining = _next_refill_count(safe_targets, completed_count, attempted_count, max_attempts)
+        if remaining <= 0:
+            break
 
-    skipped_n = int(slice_meta.get("skipped_count", 0))
-    if isinstance(scan_meta, dict):
-        scan_meta.update(slice_meta)
+        if (not offline) and (not _has_worker_ram_headroom(log_path, "remaining OGLE batch")):
+            ram_exceeded = True
+            break
 
-    all_skipped = (not offline) and (len(alerts) == 0) and (skipped_n > 0)
-    if all_skipped:
-        _log_queue_summary(log_path, skip_scanned, skipped_n, 0, offset)
-        return 0
+        prev_offset = current_offset
+        slice_meta = {
+            "skipped_count": 0,
+            "next_offset": prev_offset,
+            "total_count": latest_total,
+            "latest_release_id": latest_release
+        }
+        did_advance = False
+        alerts = []
 
-    use_fallback = (len(alerts) == 0)
-    if use_fallback:
-        if offline:
+        if has_custom_url:
+            alerts.append(
+                {
+                    "event_id": "OGLE-CUSTOM",
+                    "ra": 266.4168,
+                    "dec": -29.0078,
+                    "t0_guess": None,
+                    "tE_guess": None,
+                    "u0_guess": None,
+                    "phot_url": custom_url.strip(),
+                    "alt_phot_url": "",
+                    "source": "ogle_custom"
+                }
+            )
+            _log_queue_summary(log_path, skip_scanned, 0, len(alerts), prev_offset)
+        elif not offline:
+            if pass_idx == 0:
+                log_worker_event(log_path, "Fetching live OGLE-IV EWS microlensing alerts (count=" + str(remaining) + ")...")
+            else:
+                _log_refill_pass(log_path, completed_count, safe_targets, remaining, current_offset)
+            fetch_skip = set(active_skip)
+            fetch_skip.update(seen_in_run)
+            alerts = data_fetch.fetch_ogle_ews_alerts(
+                year=None,
+                count=remaining,
+                dataset_url=dataset_url,
+                offset=prev_offset,
+                order=order,
+                skip_targets=fetch_skip,
+                scan_meta=slice_meta
+            )
+            latest_total = slice_meta.get("total_count", latest_total)
+            latest_release = slice_meta.get("latest_release_id", latest_release)
+            skipped_n, total_skipped, current_offset, did_advance = _advance_refill_offset_and_sync(
+                slice_meta,
+                prev_offset,
+                total_skipped,
+                scan_meta
+            )
+            if len(alerts) == 0:
+                if pass_idx == 0:
+                    if skipped_n > 0:
+                        _log_queue_summary(log_path, skip_scanned, skipped_n, 0, prev_offset)
+                        return 0
+                    ogle_err = data_fetch.get_last_ogle_error()
+                    log_worker_event(
+                        log_path,
+                        "Error: OGLE EWS unreachable; live scan stopped without synthetic fallback."
+                    )
+                    if len(ogle_err) > 0:
+                        log_worker_event(log_path, "OGLE EWS unreachable details: " + ogle_err)
+                    return 0
+                _log_queue_summary(log_path, skip_scanned, skipped_n, 0, prev_offset)
+                log_worker_event(
+                    log_path,
+                    "Refill stopped: OGLE EWS returned 0 additional events (offset=" + str(current_offset) + ")."
+                )
+                break
+            _log_queue_summary(log_path, skip_scanned, skipped_n, len(alerts), prev_offset)
+        else:
+            if isinstance(scan_meta, dict):
+                scan_meta.update(slice_meta)
             log_worker_event(log_path, "OGLE mode running offline Roman synthetic benchmark fallback (1 event)...")
             alerts.append(
                 {
@@ -2229,263 +2787,283 @@ def scan_ogle_microlensing_targets(
                     "seed": 42
                 }
             )
-        else:
-            ogle_err = data_fetch.get_last_ogle_error()
+            _log_queue_summary(log_path, skip_scanned, 0, len(alerts), prev_offset)
+
+        # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
+        for item in alerts:
+            if completed_count >= safe_targets or attempted_count >= max_attempts:
+                break
+            if not _has_worker_ram_headroom(log_path, "remaining OGLE batch"):
+                ram_exceeded = True
+                break
+            attempted_count = (attempted_count + 1)
+            fit_seed = (42 + (attempted_count - 1))
+
+            event_id = str(item.get("event_id", "OGLE_EVENT"))
+            if len(event_id) > 0 and event_id in seen_in_run:
+                continue
+            if len(event_id) > 0:
+                seen_in_run.add(event_id)
+            ev_source = str(item.get("source", "ogle_ews"))
+            active_url = str(item.get("phot_url", ""))
+            if len(active_url) == 0 and offline and ev_source == "roman_fallback":
+                active_url = "local://MulensModel/VBBL_Roman_Fallback"
+
+            update_pipeline_state(
+                "running",
+                event_id,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "ogle",
+                extra_fields={"active_url": active_url}
+            )
+
+            t_start = time.time()
+            see_in = None
+            sky_in = None
+            if offline and ev_source == "roman_fallback":
+                raw_t, raw_f, raw_e, quality, _ = simulate_light_curve(
+                    kind="planet",
+                    seed=int(item.get("seed", fit_seed)),
+                    cadence_minutes=30.0
+                )
+                valid = np.isfinite(raw_t) & np.isfinite(raw_f) & np.isfinite(raw_e) & (raw_e > 0.0) & (quality == 0)
+                t_in = raw_t[valid]
+                f_in = raw_f[valid]
+                e_in = raw_e[valid]
+                fit_telescop = "ROMAN"
+            else:
+                if (not offline) and (live_phot_requests > 0):
+                    # Pace live OGLE phot.dat downloads to prevent peer connection drops.
+                    time.sleep(0.6)
+                live_phot_requests = (live_phot_requests + 1)
+                data_fetch.clear_last_ogle_quality()
+                rel_p = item.get("rel_phot_url", "")
+                if len(str(rel_p)) > 0:
+                    t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
+                        item.get("phot_url", ""),
+                        alt_phot_url=item.get("alt_phot_url", ""),
+                        offline=offline,
+                        extra_urls=[rel_p]
+                    )
+                else:
+                    t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
+                        item.get("phot_url", ""),
+                        alt_phot_url=item.get("alt_phot_url", ""),
+                        offline=offline
+                    )
+                if t_in is None or len(t_in) < 20:
+                    err_det = str(data_fetch.get_last_ogle_error() or "").strip()
+                    if len(err_det) == 0:
+                        err_det = "rc=-1, http=0, no phot.dat data"
+                    log_worker_event(
+                        log_path,
+                        "Fetch failed (" + err_det + ") for OGLE " + event_id + " | URL=" + active_url + "."
+                    )
+                    if not offline:
+                        consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
+                            err_det,
+                            consecutive_timeouts,
+                            log_path
+                        )
+                        if should_stop:
+                            timeout_stopped = True
+                            break
+                    continue
+                if not offline:
+                    consecutive_timeouts = 0
+                q_info = data_fetch.get_last_ogle_quality()
+                see_in = q_info.get("seeing")
+                sky_in = q_info.get("sky")
+                fit_telescop = "OGLE"
+
+            fit_res = microlensing_math.fit_pspl_emcee(
+                t_in,
+                f_in,
+                e_in,
+                t0_init=item.get("t0_guess", None),
+                u0_init=item.get("u0_guess", None),
+                tE_init=item.get("tE_guess", None),
+                seed=fit_seed,
+                seeing=see_in,
+                sky=sky_in
+            )
+            cls_res = microlensing_math.classify_microlensing_event(
+                fit_res["t_sorted"],
+                fit_res["flux_norm"],
+                fit_res["err_norm"],
+                fit_res,
+                fit_res["pspl_model"],
+                seeing=fit_res.get("seeing_sorted"),
+                sky=fit_res.get("sky_sorted")
+            )
+
+            decision = cls_res["decision"]
+            if decision in ("microlensing_wing_anomaly", "ffp_candidate", "microlensing_anomaly"):
+                found_count = (found_count + 1)
+
+            elapsed_s = round(time.time() - t_start, 2)
+            ram_mb = round(get_worker_ram_mb(), 2)
+            max_mag = float(fit_res["max_mag"])
+            amp_excess = max_mag - 1.0
+            max_sigma = float(max(cls_res["max_sigma"], cls_res["wing_max_sigma"]))
+            run_pts = int(max(cls_res["run_points"], cls_res["wing_run_points"]))
+            anom_days = float(cls_res["anom_duration_days"])
+            anom_hours = float(cls_res["anom_hours"])
+            k_mad = float(cls_res.get("base_mad", 1.0))
+            see_r_val = float(cls_res.get("see_r", 0.0))
+
+            see_log_part = ""
+            if cls_res.get("has_seeing_data", False):
+                see_log_part = " | SeeR=" + format(see_r_val, "+.3f")
+
             log_worker_event(
                 log_path,
-                "Error: OGLE EWS unreachable; live scan stopped without synthetic fallback."
+                event_id
+                + " -> "
+                + decision
+                + " | Tel="
+                + fit_telescop
+                + " | tE="
+                + str(round(fit_res["tE_days"], 2))
+                + "+-"
+                + str(round(fit_res["tE_err"], 2))
+                + "d | u0="
+                + str(round(fit_res["u0"], 4))
+                + " | BaseMAD="
+                + format(k_mad, ".2f")
+                + see_log_part
+                + " | WingSig="
+                + str(round(cls_res["wing_max_sigma"], 2))
+                + " | PeakSig="
+                + str(round(max_sigma, 2))
+                + " | RAM="
+                + str(ram_mb)
+                + "MB ("
+                + str(elapsed_s)
+                + "s)"
             )
-            if len(ogle_err) > 0:
-                log_worker_event(log_path, "OGLE EWS unreachable details: " + ogle_err)
-            return 0
 
-    _log_queue_summary(log_path, skip_scanned, skipped_n, len(alerts), offset)
-
-    # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
-    live_phot_requests = 0
-    consecutive_timeouts = 0
-    for idx, item in enumerate(alerts):
-        if not config.check_ram_limit():
-            gc.collect()
-            if not config.check_ram_limit():
-                log_worker_event(log_path, "Warning: Aborting remaining OGLE batch due to RAM limit.")
-                break
-
-        event_id = str(item.get("event_id", "OGLE_EVENT"))
-        ev_source = str(item.get("source", "ogle_ews"))
-        active_url = str(item.get("phot_url", ""))
-        if len(active_url) == 0 and offline and ev_source == "roman_fallback":
-            active_url = "local://MulensModel/VBBL_Roman_Fallback"
-
-        update_pipeline_state(
-            "running",
-            event_id,
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "ogle",
-            extra_fields={"active_url": active_url}
-        )
-
-        t_start = time.time()
-        see_in = None
-        sky_in = None
-        if offline and ev_source == "roman_fallback":
-            raw_t, raw_f, raw_e, quality, _ = simulate_light_curve(
-                kind="planet",
-                seed=int(item.get("seed", 42 + idx)),
-                cadence_minutes=30.0
-            )
-            valid = np.isfinite(raw_t) & np.isfinite(raw_f) & np.isfinite(raw_e) & (raw_e > 0.0) & (quality == 0)
-            t_in = raw_t[valid]
-            f_in = raw_f[valid]
-            e_in = raw_e[valid]
-            fit_telescop = "ROMAN"
-        else:
-            if (not offline) and (live_phot_requests > 0):
-                # Pace live OGLE phot.dat downloads to prevent peer connection drops.
-                time.sleep(0.6)
-            live_phot_requests = (live_phot_requests + 1)
-            data_fetch.clear_last_ogle_quality()
-            rel_p = item.get("rel_phot_url", "")
-            if len(str(rel_p)) > 0:
-                t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
-                    item.get("phot_url", ""),
-                    alt_phot_url=item.get("alt_phot_url", ""),
-                    offline=offline,
-                    extra_urls=[rel_p]
-                )
+            # Step 3: Export 3-panel plot and OGLE/ROMAN FITS into permanent/ or temp/
+            ra_val = float(item.get("ra", 268.9102))
+            dec_val = float(item.get("dec", -28.1122))
+            safe_tag = event_id.replace(" ", "_").replace("/", "_")
+            _, perm_dir, temp_dir = _resolve_tier_dirs(output_paths)
+            png_file = safe_tag + ".png"
+            is_perm_ogle = is_permanent_export_decision(decision)
+            if is_perm_ogle:
+                png_name = "permanent/" + png_file
+                png_path = os.path.join(perm_dir, png_file)
             else:
-                t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
-                    item.get("phot_url", ""),
-                    alt_phot_url=item.get("alt_phot_url", ""),
-                    offline=offline
+                png_name = "temp/" + png_file
+                png_path = os.path.join(temp_dir, png_file)
+
+            t_rel_d = fit_res["t_sorted"] - float(fit_res["t0_days"])
+            plot_params = {
+                "t0_days": 0.0,
+                "u0": fit_res["u0"],
+                "tE_days": fit_res["tE_days"],
+                "delta_chi2": cls_res["delta_chi2"],
+                "base_mad": k_mad,
+                "source": fit_telescop
+            }
+            export_tools.save_microlensing_three_panel_plot(
+                t_rel_d,
+                fit_res["flux_norm"],
+                fit_res["err_norm"],
+                fit_res["pspl_model"],
+                cls_res["resid_sigma"],
+                event_id,
+                decision,
+                png_path,
+                params=plot_params,
+                source=fit_telescop,
+                base_mad=k_mad
+            )
+
+            fits_name = "none.fits"
+            if is_perm_ogle:
+                fits_file = "hlsp_exo_" + safe_tag.lower() + ".fits"
+                fits_name = "permanent/" + fits_file
+                fits_path = os.path.join(perm_dir, fits_file)
+                ogle_cards = {
+                    "OBJECT": event_id,
+                    "RA_OBJ": ra_val,
+                    "DEC_OBJ": dec_val,
+                    "T0_D": round(float(fit_res["t0_days"]), 5),
+                    "TE_D": round(float(fit_res["tE_days"]), 4),
+                    "U0": round(float(fit_res["u0"]), 5),
+                    "MAX_MAG": round(max_mag, 4),
+                    "MAX_SIG": round(max_sigma, 2),
+                    "BASE_MAD": round(k_mad, 3),
+                    "ANOM_CHI2": round(float(cls_res.get("anom_chi2", cls_res["delta_chi2"])), 2),
+                    "ANOM_PTS": run_pts,
+                    "ANOM_HR": round(anom_hours, 3),
+                    "HLSPSRC": fit_telescop,
+                    "DISPOS": decision
+                }
+                export_tools.save_microlensing_fits_table(
+                    fits_path,
+                    t_rel_d,
+                    fit_res["flux_norm"],
+                    fit_res["err_norm"],
+                    fit_res["pspl_model"],
+                    cls_res["resid_sigma"],
+                    event_id,
+                    header_cards=ogle_cards,
+                    telescop=fit_telescop
                 )
-            if t_in is None or len(t_in) < 20:
-                err_det = str(data_fetch.get_last_ogle_error() or "").strip()
-                if len(err_det) == 0:
-                    err_det = "rc=-1, http=0, no phot.dat data"
-                log_worker_event(
-                    log_path,
-                    "Fetch failed (" + err_det + ") for OGLE " + event_id + " | URL=" + active_url + "."
-                )
-                if not offline:
-                    consecutive_timeouts, should_stop = _record_target_timeout_and_should_stop(
-                        err_det,
-                        consecutive_timeouts,
-                        log_path
-                    )
-                    if should_stop:
-                        break
-                continue
-            if not offline:
-                consecutive_timeouts = 0
-            q_info = data_fetch.get_last_ogle_quality()
-            see_in = q_info.get("seeing")
-            sky_in = q_info.get("sky")
-            fit_telescop = "OGLE"
 
-        fit_res = microlensing_math.fit_pspl_emcee(
-            t_in,
-            f_in,
-            e_in,
-            t0_init=item.get("t0_guess", None),
-            u0_init=item.get("u0_guess", None),
-            tE_init=item.get("tE_guess", None),
-            seed=(42 + idx),
-            seeing=see_in,
-            sky=sky_in
-        )
-        cls_res = microlensing_math.classify_microlensing_event(
-            fit_res["t_sorted"],
-            fit_res["flux_norm"],
-            fit_res["err_norm"],
-            fit_res,
-            fit_res["pspl_model"],
-            seeing=fit_res.get("seeing_sorted"),
-            sky=fit_res.get("sky_sorted")
-        )
+            export_tools.save_candidates_csv_row(
+                output_paths["candidates_csv"],
+                event_id,
+                ra_val,
+                dec_val,
+                fit_res["t0_days"],
+                fit_res["tE_days"],
+                amp_excess,
+                anom_days,
+                max_sigma,
+                decision,
+                png_name,
+                fits_name,
+                oe_ratio=1.0,
+                box_sharpness=1.0,
+                mono_snr=max_sigma,
+                teff_k=0.0,
+                rstar_rsun=0.0,
+                scan_mode="ogle",
+                r_comp_rjup=0.0,
+                secondary_snr=cls_res["wing_max_sigma"],
+                centroid_sigma=0.0,
+                simbad_type="skipped",
+                vsx_type="skipped",
+                exofop_status="skipped",
+                multisector_status="skipped",
+                extra_sectors_checked=0,
+                hlsp_source=fit_telescop
+            )
+            export_tools.export_ecsv_catalog(
+                output_paths["candidates_csv"],
+                output_paths["candidates_ecsv"]
+            )
 
-        decision = cls_res["decision"]
-        if decision in ("microlensing_wing_anomaly", "ffp_candidate", "microlensing_anomaly"):
-            found_count = (found_count + 1)
+            del t_in, f_in, e_in, fit_res, cls_res
+            gc.collect()
+            completed_count = (completed_count + 1)
+            _mark_target_completed(active_skip, skip_scanned, event_id)
 
-        elapsed_s = round(time.time() - t_start, 2)
-        ram_mb = round(get_worker_ram_mb(), 2)
-        max_mag = float(fit_res["max_mag"])
-        amp_excess = max_mag - 1.0
-        max_sigma = float(max(cls_res["max_sigma"], cls_res["wing_max_sigma"]))
-        run_pts = int(max(cls_res["run_points"], cls_res["wing_run_points"]))
-        anom_days = float(cls_res["anom_duration_days"])
-        anom_hours = float(cls_res["anom_hours"])
-        k_mad = float(cls_res.get("base_mad", 1.0))
-        see_r_val = float(cls_res.get("see_r", 0.0))
-
-        see_log_part = ""
-        if cls_res.get("has_seeing_data", False):
-            see_log_part = " | SeeR=" + format(see_r_val, "+.3f")
-
-        log_worker_event(
-            log_path,
-            event_id
-            + " -> "
-            + decision
-            + " | Tel="
-            + fit_telescop
-            + " | tE="
-            + str(round(fit_res["tE_days"], 2))
-            + "+-"
-            + str(round(fit_res["tE_err"], 2))
-            + "d | u0="
-            + str(round(fit_res["u0"], 4))
-            + " | BaseMAD="
-            + format(k_mad, ".2f")
-            + see_log_part
-            + " | WingSig="
-            + str(round(cls_res["wing_max_sigma"], 2))
-            + " | PeakSig="
-            + str(round(max_sigma, 2))
-            + " | RAM="
-            + str(ram_mb)
-            + "MB ("
-            + str(elapsed_s)
-            + "s)"
-        )
-
-        # Step 3: Export 3-panel plot, OGLE/ROMAN FITS, CSV, and ECSV
-        safe_tag = event_id.replace(" ", "_").replace("/", "_")
-        png_name = safe_tag + ".png"
-        png_path = os.path.join(output_paths["exports_dir"], png_name)
-        t_rel_d = fit_res["t_sorted"] - float(fit_res["t0_days"])
-        plot_params = {
-            "t0_days": 0.0,
-            "u0": fit_res["u0"],
-            "tE_days": fit_res["tE_days"],
-            "delta_chi2": cls_res["delta_chi2"],
-            "base_mad": k_mad,
-            "source": fit_telescop
-        }
-        export_tools.save_microlensing_three_panel_plot(
-            t_rel_d,
-            fit_res["flux_norm"],
-            fit_res["err_norm"],
-            fit_res["pspl_model"],
-            cls_res["resid_sigma"],
-            event_id,
-            decision,
-            png_path,
-            params=plot_params,
-            source=fit_telescop,
-            base_mad=k_mad
-        )
-
-        fits_name = "hlsp_exo_" + safe_tag.lower() + ".fits"
-        fits_path = os.path.join(output_paths["exports_dir"], fits_name)
-        ra_val = float(item.get("ra", 268.9102))
-        dec_val = float(item.get("dec", -28.1122))
-        ogle_cards = {
-            "OBJECT": event_id,
-            "RA_OBJ": ra_val,
-            "DEC_OBJ": dec_val,
-            "T0_D": round(float(fit_res["t0_days"]), 5),
-            "TE_D": round(float(fit_res["tE_days"]), 4),
-            "U0": round(float(fit_res["u0"]), 5),
-            "MAX_MAG": round(max_mag, 4),
-            "MAX_SIG": round(max_sigma, 2),
-            "BASE_MAD": round(k_mad, 3),
-            "ANOM_CHI2": round(float(cls_res.get("anom_chi2", cls_res["delta_chi2"])), 2),
-            "ANOM_PTS": run_pts,
-            "ANOM_HR": round(anom_hours, 3),
-            "HLSPSRC": fit_telescop,
-            "DISPOS": decision
-        }
-        export_tools.save_microlensing_fits_table(
-            fits_path,
-            t_rel_d,
-            fit_res["flux_norm"],
-            fit_res["err_norm"],
-            fit_res["pspl_model"],
-            cls_res["resid_sigma"],
-            event_id,
-            header_cards=ogle_cards,
-            telescop=fit_telescop
-        )
-
-        export_tools.save_candidates_csv_row(
-            output_paths["candidates_csv"],
-            event_id,
-            ra_val,
-            dec_val,
-            fit_res["t0_days"],
-            fit_res["tE_days"],
-            amp_excess,
-            anom_days,
-            max_sigma,
-            decision,
-            png_name,
-            fits_name,
-            oe_ratio=1.0,
-            box_sharpness=1.0,
-            mono_snr=max_sigma,
-            teff_k=0.0,
-            rstar_rsun=0.0,
-            scan_mode="ogle",
-            r_comp_rjup=0.0,
-            secondary_snr=cls_res["wing_max_sigma"],
-            centroid_sigma=0.0,
-            simbad_type="skipped",
-            vsx_type="skipped",
-            exofop_status="skipped",
-            multisector_status="skipped",
-            extra_sectors_checked=0,
-            hlsp_source=fit_telescop
-        )
-        export_tools.export_ecsv_catalog(
-            output_paths["candidates_csv"],
-            output_paths["candidates_ecsv"]
-        )
-
-        del t_in, f_in, e_in, fit_res, cls_res
-        gc.collect()
+        if (not allow_refill) or timeout_stopped or ram_exceeded:
+            break
+        if completed_count >= safe_targets or attempted_count >= max_attempts:
+            break
+        if not did_advance:
+            log_worker_event(
+                log_path,
+                "Refill stopped: OGLE EWS offset did not advance (offset=" + str(prev_offset) + ")."
+            )
+            break
+        pass_idx = (pass_idx + 1)
 
     return found_count
 

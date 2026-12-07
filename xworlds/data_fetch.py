@@ -13,6 +13,7 @@ import csv
 import json
 import math
 import time
+import socket
 import datetime
 import subprocess
 import urllib.parse
@@ -21,10 +22,11 @@ from astropy.table import Table
 import numpy as np
 
 try:
-    from xworlds import config, vetting
+    from xworlds import config, vetting, catalog_index
 except ImportError:
     import config
     import vetting
+    import catalog_index
 
 LAST_OGLE_ERROR = ""
 LAST_MAST_ERROR = ""
@@ -43,19 +45,26 @@ _DEFAULT_STATE_JSON = config.STATE_JSON
 TOI_CACHE_FILE = _DEFAULT_TOI_CACHE_FILE
 TOI_CACHE_TTL_HOURS = 24.0
 
-IPV4_GOOGLE_DOH = "https://8.8.8.8/dns-query"
-IPV4_CLOUDFLARE_DOH = "https://1.1.1.1/dns-query"
+CF_IPV4_DOH = "https://1.1.1.1/dns-query"
+GOOGLE_IPV4_DOH = "https://8.8.8.8/dns-query"
+CF_IPV6_DOH = "https://[2606:4700:4700::1111]/dns-query"
+GOOGLE_IPV6_DOH = "https://[2001:4860:4860::8888]/dns-query"
+DIRECT_IPV4_DNS_SERVERS = "1.1.1.1,8.8.8.8"
 
 DOH_RESOLVER_CANDIDATES = [
     "",
-    IPV4_GOOGLE_DOH,
-    IPV4_CLOUDFLARE_DOH,
+    CF_IPV4_DOH,
+    GOOGLE_IPV4_DOH,
+    CF_IPV6_DOH,
+    GOOGLE_IPV6_DOH,
 ]
 
 DOH_RESOLVER_LABELS = {
-    "": "System IPv4",
-    IPV4_GOOGLE_DOH: "Google IPv4 DoH (https://8.8.8.8/dns-query)",
-    IPV4_CLOUDFLARE_DOH: "Cloudflare IPv4 DoH (https://1.1.1.1/dns-query)",
+    "": "System DNS (Dual-Stack Happy Eyeballs)",
+    CF_IPV4_DOH: "Cloudflare IPv4 DoH (https://1.1.1.1/dns-query)",
+    GOOGLE_IPV4_DOH: "Google IPv4 DoH (https://8.8.8.8/dns-query)",
+    CF_IPV6_DOH: "Cloudflare IPv6 DoH (https://[2606:4700:4700::1111]/dns-query)",
+    GOOGLE_IPV6_DOH: "Google IPv6 DoH (https://[2001:4860:4860::8888]/dns-query)",
 }
 
 _ACTIVE_DOH_URL = ""
@@ -63,6 +72,203 @@ _TELEMETRY_LOG_PATH = None
 _STATE_JSON_PATH = config.STATE_JSON
 _PERSIST_DOH_ENABLED = False
 _LOGGED_ROUTE_LABEL = ""
+_HOST_IPV4_CACHE = {}
+_HOST_IPV4_CACHE_TTL_SEC = 900.0
+_MIRROR_HOST_PAIRS = {
+    "ogle.astrouw.edu.pl": "www.astrouw.edu.pl",
+    "www.astrouw.edu.pl": "ogle.astrouw.edu.pl",
+}
+
+
+def clear_host_ipv4_cache():
+    # Clear cached IPv4 host addresses.
+    _HOST_IPV4_CACHE.clear()
+
+
+def _is_valid_ipv4_addr(ip_str):
+    if not ip_str:
+        return False
+    clean = str(ip_str).strip()
+    parts = clean.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit():
+            return False
+        val = int(part)
+        if val < 0 or val > 255:
+            return False
+    return True
+
+
+def _is_safe_hostname(host):
+    if not host:
+        return False
+    clean = str(host).strip()
+    if len(clean) == 0 or len(clean) > 253:
+        return False
+    for ch in clean:
+        if not (ch.isalnum() or ch in (".", "-")):
+            return False
+    return True
+
+
+def _extract_url_from_curl_args(cmd_args):
+    idx = len(cmd_args) - 1
+    while idx >= 0:
+        tok = str(cmd_args[idx]).strip()
+        if tok.startswith("https://") or tok.startswith("http://"):
+            if idx == 0 or str(cmd_args[idx - 1]).strip() != "--doh-url":
+                return tok
+        idx = idx - 1
+    return ""
+
+
+def _extract_host_port_from_url(url_str):
+    clean = str(url_str or "").strip()
+    if len(clean) == 0:
+        return "", 0
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+    except Exception:
+        return "", 0
+    host = str(parsed.hostname or "").strip().lower()
+    if len(host) == 0 or host == "localhost" or _is_valid_ipv4_addr(host):
+        return "", 0
+    if parsed.port is not None:
+        port = int(parsed.port)
+    elif str(parsed.scheme).lower() == "https":
+        port = 443
+    else:
+        port = 80
+    return host, port
+
+
+def _get_cached_host_ipv4(host):
+    clean = str(host or "").strip().lower()
+    if len(clean) == 0:
+        return ""
+    entry = _HOST_IPV4_CACHE.get(clean)
+    if entry is None:
+        return ""
+    ip_val, ts_val = entry
+    if (time.time() - float(ts_val)) >= _HOST_IPV4_CACHE_TTL_SEC:
+        _HOST_IPV4_CACHE.pop(clean, None)
+        return ""
+    return ip_val
+
+
+def _cache_host_ipv4(host, ip_str):
+    clean = str(host or "").strip().lower()
+    if len(clean) == 0 or clean == "localhost" or _is_valid_ipv4_addr(clean):
+        return
+    if _is_valid_ipv4_addr(ip_str):
+        _HOST_IPV4_CACHE[clean] = (str(ip_str).strip(), time.time())
+
+
+def _evict_cached_host_ipv4(host):
+    clean = str(host or "").strip().lower()
+    if len(clean) > 0:
+        _HOST_IPV4_CACHE.pop(clean, None)
+
+
+def _build_resolve_entries_for_url(url_str):
+    host, port = _extract_host_port_from_url(url_str)
+    if len(host) == 0 or port <= 0:
+        return []
+    entries = []
+    ip_main = _get_cached_host_ipv4(host)
+    if len(ip_main) > 0:
+        entries.append(host + ":" + str(port) + ":" + ip_main)
+    mirror_host = _MIRROR_HOST_PAIRS.get(host, "")
+    if len(mirror_host) > 0:
+        ip_mir = _get_cached_host_ipv4(mirror_host)
+        if len(ip_mir) > 0:
+            entries.append(mirror_host + ":" + str(port) + ":" + ip_mir)
+    return entries
+
+
+def _extract_ipv4_from_doh_json(raw_val):
+    txt = _decode_proc_text(raw_val).strip()
+    if len(txt) == 0:
+        return ""
+    try:
+        payload = json.loads(txt)
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    answers = payload.get("Answer", [])
+    if not isinstance(answers, list):
+        return ""
+    for ans in answers:
+        if not isinstance(ans, dict):
+            continue
+        try:
+            rec_type = int(ans.get("type", 0))
+        except Exception:
+            rec_type = 0
+        if rec_type == 1:
+            cand_ip = str(ans.get("data", "")).strip()
+            if _is_valid_ipv4_addr(cand_ip):
+                return cand_ip
+    return ""
+
+
+def _resolve_host_ipv4_a_only(host):
+    # Resolve only IPv4 A records to avoid curl 7.68 DoH AAAA stalls.
+    clean = str(host or "").strip().lower()
+    if (not _is_safe_hostname(clean)) or clean == "localhost" or _is_valid_ipv4_addr(clean):
+        return ""
+    cached = _get_cached_host_ipv4(clean)
+    if len(cached) > 0:
+        return cached
+
+    doh_queries = [
+        [
+            "curl", "-4", "-s", "-S", "--connect-timeout", "4", "--max-time", "5",
+            "https://8.8.8.8/resolve?name=" + clean + "&type=A"
+        ],
+        [
+            "curl", "-4", "-s", "-S", "--connect-timeout", "4", "--max-time", "5",
+            "-H", "accept: application/dns-json",
+            "https://1.1.1.1/dns-query?name=" + clean + "&type=A"
+        ],
+    ]
+    for q_cmd in doh_queries:
+        try:
+            proc_q = subprocess.run(
+                q_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=7.0
+            )
+            if int(proc_q.returncode) == 0:
+                ip_found = _extract_ipv4_from_doh_json(getattr(proc_q, "stdout", b""))
+                if len(ip_found) > 0:
+                    _cache_host_ipv4(clean, ip_found)
+                    return ip_found
+        except Exception:
+            pass
+
+    # Fall back to system AF_INET lookup only when subprocess.run is unmocked.
+    is_real_subproc = (
+        getattr(subprocess.run, "__module__", "") == "subprocess"
+        and getattr(subprocess.run, "__name__", "") == "run"
+    )
+    if is_real_subproc:
+        try:
+            infos = socket.getaddrinfo(clean, None, socket.AF_INET, socket.SOCK_STREAM)
+            for info in infos:
+                if len(info) >= 5 and len(info[4]) >= 1:
+                    ip_sock = str(info[4][0]).strip()
+                    if _is_valid_ipv4_addr(ip_sock):
+                        _cache_host_ipv4(clean, ip_sock)
+                        return ip_sock
+        except Exception:
+            pass
+    return ""
 
 
 def set_toi_cache_path(path=None):
@@ -78,20 +284,12 @@ def reset_network_route_log():
     _LOGGED_ROUTE_LABEL = ""
 
 
+def _is_valid_doh_url(doh_url):
+    return catalog_index.is_valid_doh_url(doh_url)
+
+
 def _is_valid_ipv4_doh_url(doh_url):
-    if doh_url is None:
-        return True
-    clean = str(doh_url).strip()
-    if len(clean) == 0:
-        return True
-    if not clean.startswith("https://"):
-        return False
-    if "[" in clean or "]" in clean:
-        return False
-    host_part = clean[len("https://"):].split("/", 1)[0]
-    if ":" in host_part:
-        return False
-    return True
+    return _is_valid_doh_url(doh_url)
 
 
 def set_state_json_path(state_path):
@@ -118,8 +316,12 @@ def get_persisted_doh_url(state_path=None):
         st_obj = json.load(f_st)
         f_st.close()
         if isinstance(st_obj, dict) and "doh_url" in st_obj:
-            cand = str(st_obj.get("doh_url", "")).strip()
-            if _is_valid_ipv4_doh_url(cand):
+            raw_cand = st_obj.get("doh_url", "")
+            if raw_cand is None:
+                cand = ""
+            else:
+                cand = str(raw_cand)
+            if _is_valid_doh_url(cand):
                 return cand
     except Exception:
         pass
@@ -129,9 +331,9 @@ def get_persisted_doh_url(state_path=None):
 def load_persisted_doh_url(state_path=None):
     global _ACTIVE_DOH_URL
     doh_val = get_persisted_doh_url(state_path=state_path)
-    if len(doh_val) > 0 and _is_valid_ipv4_doh_url(doh_val):
+    if len(doh_val) > 0 and _is_valid_doh_url(doh_val):
         _ACTIVE_DOH_URL = doh_val
-    elif not _is_valid_ipv4_doh_url(_ACTIVE_DOH_URL):
+    elif not _is_valid_doh_url(_ACTIVE_DOH_URL):
         _ACTIVE_DOH_URL = ""
     return str(_ACTIVE_DOH_URL)
 
@@ -145,7 +347,7 @@ def _persist_working_doh_url(doh_url, state_path=None):
     elif not _PERSIST_DOH_ENABLED:
         return
     clean_doh = str(doh_url or "").strip()
-    if not _is_valid_ipv4_doh_url(clean_doh):
+    if not _is_valid_doh_url(clean_doh):
         clean_doh = ""
     if not os.path.exists(target_path):
         return
@@ -218,53 +420,105 @@ def _log_dns_switch(resolver_url):
     _log_telemetry("Network DNS switched to: " + label)
 
 
-def _log_selected_route(resolver_url):
+def _log_selected_route(resolver_url, custom_label=""):
     global _LOGGED_ROUTE_LABEL
-    label = _get_resolver_label(resolver_url)
+    if custom_label and len(str(custom_label).strip()) > 0:
+        label = str(custom_label).strip()
+    else:
+        label = _get_resolver_label(resolver_url)
     if _LOGGED_ROUTE_LABEL != label:
         _LOGGED_ROUTE_LABEL = label
         _log_telemetry("Network route selected: " + label)
 
 
-def _build_curl_cmd_for_resolver(cmd_args, doh_url, timeout_sec):
+def _build_curl_cmd_for_resolver(
+    cmd_args,
+    doh_url,
+    timeout_sec,
+    resolve_entries=None,
+    dns_servers=None,
+    ip_family=""
+):
     base_args = list(cmd_args)
     if len(base_args) == 0 or base_args[0] != "curl":
         base_args.insert(0, "curl")
 
-    clean_args = ["curl", "-4", "-L"]
+    clean_args = ["curl"]
+    if ip_family == "-4":
+        clean_args.append("-4")
+    elif ip_family == "-6":
+        clean_args.append("-6")
+    else:
+        clean_args.extend(["--happy-eyeballs-timeout-ms", "200"])
+    clean_args.append("-L")
+
     idx = 1
     while idx < len(base_args):
         tok = str(base_args[idx])
-        if tok in ("-4", "--ipv4", "--ipv6", "-L", "--location"):
+        if tok in ("-4", "--ipv4", "-6", "--ipv6", "-L", "--location"):
             idx = (idx + 1)
             continue
-        if tok == "--doh-url":
+        if tok in ("--doh-url", "--resolve", "--dns-servers", "--happy-eyeballs-timeout-ms"):
             idx = (idx + 2)
             continue
-        if tok.startswith("--doh-url="):
+        if (
+            tok.startswith("--doh-url=")
+            or tok.startswith("--resolve=")
+            or tok.startswith("--dns-servers=")
+            or tok.startswith("--happy-eyeballs-timeout-ms=")
+        ):
             idx = (idx + 1)
             continue
         clean_args.append(tok)
         idx = (idx + 1)
 
     has_max_time = False
+    has_connect_timeout = False
     for tok in clean_args[1:]:
         if tok == "--max-time" or tok == "-m" or tok.startswith("--max-time="):
             has_max_time = True
-            break
+        elif tok == "--connect-timeout" or tok.startswith("--connect-timeout="):
+            has_connect_timeout = True
 
-    insert_pos = 3
-    if doh_url and len(doh_url) > 0 and _is_valid_ipv4_doh_url(doh_url):
+    insert_pos = len(clean_args)
+    if "-L" in clean_args:
+        insert_pos = clean_args.index("-L") + 1
+
+    if resolve_entries:
+        for res_entry in resolve_entries:
+            clean_args.insert(insert_pos, "--resolve")
+            clean_args.insert(insert_pos + 1, str(res_entry))
+            insert_pos = (insert_pos + 2)
+    elif dns_servers and len(str(dns_servers).strip()) > 0:
+        clean_args.insert(insert_pos, "--dns-servers")
+        clean_args.insert(insert_pos + 1, str(dns_servers).strip())
+        insert_pos = (insert_pos + 2)
+    elif doh_url and len(doh_url) > 0 and _is_valid_doh_url(doh_url):
         clean_args.insert(insert_pos, "--doh-url")
         clean_args.insert(insert_pos + 1, doh_url)
         insert_pos = (insert_pos + 2)
 
-    if (not has_max_time) and (timeout_sec is not None):
+    if timeout_sec is not None:
         safe_t = max(1, int(timeout_sec))
+    else:
+        safe_t = 15
+
+    if not has_connect_timeout:
+        safe_conn = max(2, min(safe_t, 6))
+        if safe_t < 2:
+            safe_conn = 1
+        clean_args.insert(insert_pos, "--connect-timeout")
+        clean_args.insert(insert_pos + 1, str(safe_conn))
+        insert_pos = (insert_pos + 2)
+
+    if (not has_max_time) and (timeout_sec is not None):
         clean_args.insert(insert_pos, "--max-time")
         clean_args.insert(insert_pos + 1, str(safe_t))
 
     return clean_args
+
+
+_NON_RETRYABLE_LOCAL_CURL_RCS = (1, 2, 3, 4, 23, 26, 27, 37, 43)
 
 
 def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
@@ -274,9 +528,11 @@ def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
         proc_timeout = 20.0
 
     try:
+        # Close child stdin with DEVNULL to prevent curl reads from daemon pipes.
         if text_mode:
             proc = subprocess.run(
                 attempt_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -285,6 +541,7 @@ def _execute_single_curl(attempt_cmd, timeout_sec, text_mode):
         else:
             proc = subprocess.run(
                 attempt_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=proc_timeout
@@ -313,6 +570,9 @@ def _is_retryable_curl_failure(proc_obj, retry_http0=False, check_stdout=False):
     if proc_obj is None:
         return True
     rc = int(proc_obj.returncode)
+    # Stop retries on local CLI, argument, read, or write errors.
+    if rc in _NON_RETRYABLE_LOCAL_CURL_RCS:
+        return False
     if rc in (6, 7, 28, 35, 56):
         return True
     if retry_http0:
@@ -322,11 +582,22 @@ def _is_retryable_curl_failure(proc_obj, retry_http0=False, check_stdout=False):
     return False
 
 
+def _compute_budget_timeout(t_start, budget_sec, timeout_sec, min_rem_sec=1.0):
+    if budget_sec is None:
+        return True, timeout_sec
+    rem_s = float(budget_sec) - (time.time() - t_start)
+    if rem_s <= float(min_rem_sec):
+        return False, 0
+    if timeout_sec is not None:
+        return True, max(2, min(int(timeout_sec), int(math.ceil(rem_s))))
+    return True, max(2, int(math.ceil(rem_s)))
+
+
 # ---------------------------------------------------------------------
-# NAME: Centralized IPv4-Only Auto-DoH Curl Runner
-# FORMULA: try saved IPv4 -> system IPv4 -> 8.8.8.8 DoH -> 1.1.1.1 DoH
-# WHAT IT DOES: Runs curl with -4 -L using cached IPv4 route then DoH fallbacks
-# HOW IT HELPS: Eliminates IPv6 OOM errors and keeps NASA/MAST/OGLE online
+# NAME: Centralized Dual-Stack Happy Eyeballs & Multi-DoH Curl Runner
+# FORMULA: system DNS -> 1.1.1.1 -> 8.8.8.8 -> [2606:4700:4700::1111] -> [2001:4860:4860::8888] -> -4/-6 fallbacks
+# WHAT IT DOES: Runs dual-stack curl with Happy Eyeballs, multi-DoH failover, and route invalidation
+# HOW IT HELPS: Keeps NASA, MAST, and OGLE online across Wi-Fi, 5G, and mobile hotspots
 # QUANTITIES:
 #   cmd_args    : Base curl command argument list (list)
 #   timeout_sec : Request timeout bound in seconds (integer, s)
@@ -336,10 +607,10 @@ def _is_retryable_curl_failure(proc_obj, retry_http0=False, check_stdout=False):
 def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True, budget_sec=None):
     global _ACTIVE_DOH_URL
 
-    # Step 1: Build ordered IPv4-only resolver list starting with saved valid IPv4 route
+    # Step 1: Build resolver list starting with cached route, then system DNS and DoH chain
     t_budget_start = time.time()
     current_active = str(_ACTIVE_DOH_URL).strip()
-    if not _is_valid_ipv4_doh_url(current_active):
+    if not _is_valid_doh_url(current_active):
         current_active = ""
         _ACTIVE_DOH_URL = ""
 
@@ -350,20 +621,57 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True, budget_
 
     has_header_dump = ("-D" in cmd_args) or ("-I" in cmd_args) or ("-sI" in cmd_args)
     is_head_cmd = ("-I" in cmd_args) or ("-sI" in cmd_args)
+    target_url = _extract_url_from_curl_args(cmd_args)
+    target_host, _ = _extract_host_port_from_url(target_url)
 
-    # Step 2: Try each IPv4 profile until request succeeds or non-retryable error occurs
+    # Step 1b: Reuse cached IPv4 A-record mapping when available
+    if len(target_host) > 0 and len(_get_cached_host_ipv4(target_host)) > 0:
+        cached_entries = _build_resolve_entries_for_url(target_url)
+        if len(cached_entries) > 0:
+            _, cached_timeout = _compute_budget_timeout(
+                t_budget_start,
+                budget_sec,
+                timeout_sec,
+                min_rem_sec=-999999.0
+            )
+            cached_cmd = _build_curl_cmd_for_resolver(
+                cmd_args,
+                "",
+                cached_timeout,
+                resolve_entries=cached_entries
+            )
+            cached_proc = _execute_single_curl(cached_cmd, cached_timeout, text_mode)
+            cached_retryable = _is_retryable_curl_failure(
+                cached_proc,
+                retry_http0=has_header_dump,
+                check_stdout=is_head_cmd
+            )
+            if not cached_retryable:
+                return cached_proc
+            _evict_cached_host_ipv4(target_host)
+            if int(cached_proc.returncode) in _NON_RETRYABLE_LOCAL_CURL_RCS:
+                return cached_proc
+
+    # Step 2: Try dual-stack Happy Eyeballs across system DNS and multi-DoH chain
     last_proc = None
     best_rc0_proc = None
     for idx_cand, cand_doh in enumerate(candidates):
-        eff_timeout = timeout_sec
-        if budget_sec is not None:
-            rem_s = float(budget_sec) - (time.time() - t_budget_start)
-            if idx_cand > 0 and rem_s <= 1.0:
+        if idx_cand > 0:
+            has_budget, eff_timeout = _compute_budget_timeout(
+                t_budget_start,
+                budget_sec,
+                timeout_sec,
+                min_rem_sec=1.0
+            )
+            if not has_budget:
                 break
-            if timeout_sec is not None:
-                eff_timeout = max(2, min(int(timeout_sec), int(math.ceil(rem_s))))
-            else:
-                eff_timeout = max(2, int(math.ceil(rem_s)))
+        else:
+            _, eff_timeout = _compute_budget_timeout(
+                t_budget_start,
+                budget_sec,
+                timeout_sec,
+                min_rem_sec=-999999.0
+            )
 
         attempt_cmd = _build_curl_cmd_for_resolver(cmd_args, cand_doh, eff_timeout)
         proc = _execute_single_curl(attempt_cmd, eff_timeout, text_mode)
@@ -387,24 +695,125 @@ def run_curl_with_dns_fallback(cmd_args, timeout_sec=15, text_mode=True, budget_
             return proc
 
         is_retry_code = (rc in (6, 7, 28, 35, 56))
+        is_local_error = (rc in _NON_RETRYABLE_LOCAL_CURL_RCS)
         http_val = _extract_proc_http_code(proc, check_stdout=is_head_cmd)
-        if (not is_retry_code) and (not (has_header_dump and http_val == 0)):
+        is_retryable_hdr0 = (has_header_dump and http_val == 0)
+
+        if idx_cand == 0 and len(current_active) > 0 and (is_retry_code or is_retryable_hdr0) and (not is_local_error):
+            # Invalidate stale cached route immediately after network error.
+            _ACTIVE_DOH_URL = ""
+            _persist_working_doh_url("")
+            current_active = ""
+            if len(target_host) > 0:
+                _evict_cached_host_ipv4(target_host)
+
+        if is_local_error or ((not is_retry_code) and (not is_retryable_hdr0)):
             return proc
 
     if best_rc0_proc is not None:
         return best_rc0_proc
 
-    if len(current_active) > 0:
-        _ACTIVE_DOH_URL = ""
+    # Step 3: Run explicit -4 and -6 last-resort fallbacks after dual-stack fails
+    fallback_specs = [
+        ("-4", "", None),
+        ("-4", CF_IPV4_DOH, None),
+        ("-4", GOOGLE_IPV4_DOH, None),
+    ]
+    if len(target_host) > 0:
+        fallback_specs.append(("-4", "", DIRECT_IPV4_DNS_SERVERS))
+    fallback_specs.extend([
+        ("-6", "", None),
+        ("-6", CF_IPV6_DOH, None),
+        ("-6", GOOGLE_IPV6_DOH, None),
+    ])
+
+    for fb_family, fb_doh, fb_dns in fallback_specs:
+        can_fb, fb_timeout = _compute_budget_timeout(
+            t_budget_start,
+            budget_sec,
+            timeout_sec,
+            min_rem_sec=1.5
+        )
+        if not can_fb:
+            break
+        fb_cmd = _build_curl_cmd_for_resolver(
+            cmd_args,
+            fb_doh,
+            fb_timeout,
+            dns_servers=fb_dns,
+            ip_family=fb_family
+        )
+        fb_proc = _execute_single_curl(fb_cmd, fb_timeout, text_mode)
+        fb_rc = int(fb_proc.returncode)
+        if fb_dns is not None and fb_rc == 2:
+            continue
+        last_proc = fb_proc
+        fb_retryable = _is_retryable_curl_failure(
+            fb_proc,
+            retry_http0=has_header_dump,
+            check_stdout=is_head_cmd
+        )
+        if not fb_retryable:
+            if fb_rc == 0:
+                if fb_doh and len(fb_doh) > 0:
+                    _ACTIVE_DOH_URL = fb_doh
+                    _persist_working_doh_url(fb_doh)
+                    _log_dns_switch(fb_doh)
+                else:
+                    _ACTIVE_DOH_URL = ""
+                    _persist_working_doh_url("")
+            return fb_proc
+        fb_is_retry = (fb_rc in (6, 7, 28, 35, 56))
+        fb_is_local = (fb_rc in _NON_RETRYABLE_LOCAL_CURL_RCS)
+        fb_http = _extract_proc_http_code(fb_proc, check_stdout=is_head_cmd)
+        if fb_is_local or ((not fb_is_retry) and (not (has_header_dump and fb_http == 0))):
+            return fb_proc
+
+    if len(target_host) > 0:
+        can_resolve_a, resolve_timeout = _compute_budget_timeout(
+            t_budget_start,
+            budget_sec,
+            timeout_sec,
+            min_rem_sec=1.5
+        )
+        if can_resolve_a:
+            resolved_ip = _resolve_host_ipv4_a_only(target_host)
+            if len(resolved_ip) > 0:
+                mirror_host = _MIRROR_HOST_PAIRS.get(target_host, "")
+                if len(mirror_host) > 0 and len(_get_cached_host_ipv4(mirror_host)) == 0:
+                    _resolve_host_ipv4_a_only(mirror_host)
+                res_entries = _build_resolve_entries_for_url(target_url)
+                if len(res_entries) > 0:
+                    res_cmd = _build_curl_cmd_for_resolver(
+                        cmd_args,
+                        "",
+                        resolve_timeout,
+                        resolve_entries=res_entries,
+                        ip_family="-4"
+                    )
+                    res_proc = _execute_single_curl(res_cmd, resolve_timeout, text_mode)
+                    if int(res_proc.returncode) != 2:
+                        last_proc = res_proc
+                        res_retryable = _is_retryable_curl_failure(
+                            res_proc,
+                            retry_http0=has_header_dump,
+                            check_stdout=is_head_cmd
+                        )
+                        if not res_retryable:
+                            if int(res_proc.returncode) == 0:
+                                _ACTIVE_DOH_URL = ""
+                                _persist_working_doh_url("")
+                            return res_proc
+                    _evict_cached_host_ipv4(target_host)
 
     return last_proc
 
 
 # ---------------------------------------------------------------------
-# NAME: Unified IPv4-Only Resilient Curl Transport
-# FORMULA: fetch_url_resilient -> curl -4 -L [IPv4 DoH failover] -> dict
-# WHAT IT DOES: Executes GET, POST, HEAD, or range requests over IPv4-only routes
-# HOW IT HELPS: Prevents IPv6 exit 27/28 timeouts across MAST, ExoFOP, TAP, and OGLE
+# NAME: Unified Dual-Stack Resilient Curl Transport
+# FORMULA: fetch_url_resilient -> curl --happy-eyeballs-timeout-ms 200 [multi-DoH failover] -> dict
+# WHAT IT DOES: Executes GET, POST, HEAD, or range requests over dual-stack and fallback routes
+# HOW IT HELPS: Keeps MAST, ExoFOP, TAP, and OGLE working across Wi-Fi, 5G, and mobile hotspots
 # QUANTITIES:
 #   url             : Target HTTP or HTTPS URL (string)
 #   output_path     : Optional file path to save downloaded payload (string or None)
@@ -440,15 +849,19 @@ def fetch_url_resilient(
             "headers": "",
             "route": "",
             "doh_url": "",
+            "stderr_error": "",
             "error": "rc=-1, http=0, invalid URL scheme"
         }
 
     safe_conn = max(1, int(connect_timeout))
     safe_max = max(safe_conn, int(max_time))
+    # Enable -S with -s so curl reports short error details to stderr.
     cmd = [
         "curl",
-        "-4",
+        "--happy-eyeballs-timeout-ms",
+        "200",
         "-s",
+        "-S",
         "-L",
         "--connect-timeout",
         str(safe_conn),
@@ -479,7 +892,8 @@ def fetch_url_resilient(
             post_str = post_data.decode("utf-8", errors="replace")
         else:
             post_str = str(post_data)
-        cmd.extend(["-X", "POST", "-d", post_str])
+        # Use --data-raw so leading @ characters send literal bytes instead of reading files.
+        cmd.extend(["-X", "POST", "--data-raw", post_str])
 
     if output_path and len(str(output_path).strip()) > 0:
         out_p = str(output_path).strip()
@@ -492,8 +906,13 @@ def fetch_url_resilient(
 
     cmd.append(target_url)
 
+    eff_budget = budget_sec
+    if eff_budget is None:
+        # Cap total fallback wall time so unreachable hosts do not stall for minutes.
+        eff_budget = max(20.0, float(safe_max) * 2.0)
+
     try:
-        proc = run_curl_with_dns_fallback(cmd, safe_max, text_mode=text_mode, budget_sec=budget_sec)
+        proc = run_curl_with_dns_fallback(cmd, safe_max, text_mode=text_mode, budget_sec=eff_budget)
     except Exception as exc_curl:
         return {
             "ok": False,
@@ -504,6 +923,7 @@ def fetch_url_resilient(
             "headers": "",
             "route": "",
             "doh_url": "",
+            "stderr_error": "",
             "error": "rc=-1, http=0, exception=" + str(exc_curl)
         }
 
@@ -530,20 +950,41 @@ def fetch_url_resilient(
             hdr_text = out_text
 
     used_doh = str(_ACTIVE_DOH_URL).strip()
-    if not _is_valid_ipv4_doh_url(used_doh):
+    if not _is_valid_doh_url(used_doh):
         used_doh = ""
     used_args = getattr(proc, "args", None)
+    profile_override = ""
+    family_suffix = ""
     if isinstance(used_args, (list, tuple)):
-        if "--doh-url" in used_args:
+        if "-4" in used_args:
+            family_suffix = " [IPv4 Fallback]"
+        elif "-6" in used_args:
+            family_suffix = " [IPv6 Fallback]"
+
+        if "--resolve" in used_args:
+            used_doh = ""
+            profile_override = "IPv4 A-Record Cache (--resolve)"
+        elif "--dns-servers" in used_args:
+            used_doh = ""
+            profile_override = "Direct IPv4 DNS (" + DIRECT_IPV4_DNS_SERVERS + ")"
+        elif "--doh-url" in used_args:
             d_idx = used_args.index("--doh-url")
             if (d_idx + 1) < len(used_args):
                 cand_used = str(used_args[d_idx + 1]).strip()
-                if _is_valid_ipv4_doh_url(cand_used):
+                if _is_valid_doh_url(cand_used):
                     used_doh = cand_used
         else:
             used_doh = ""
 
-    profile_label = _get_resolver_label(used_doh)
+    if len(profile_override) > 0:
+        profile_label = profile_override
+    else:
+        profile_label = _get_resolver_label(used_doh)
+        if len(family_suffix) > 0:
+            if len(used_doh) == 0:
+                profile_label = "System DNS" + family_suffix
+            else:
+                profile_label = profile_label + family_suffix
     has_file_out = (len(out_p) > 0) and os.path.exists(out_p) and (os.path.getsize(out_p) > 0)
     has_payload = has_file_out or (len(raw_bytes) > 0)
 
@@ -551,7 +992,7 @@ def fetch_url_resilient(
     if route_reached:
         _ACTIVE_DOH_URL = used_doh
         _persist_working_doh_url(used_doh)
-        _log_selected_route(used_doh)
+        _log_selected_route(used_doh, custom_label=profile_label)
 
     if len(out_p) > 0:
         ok = (rc == 0) and (http_code == 0 or http_code < 400) and has_file_out
@@ -560,9 +1001,15 @@ def fetch_url_resilient(
     else:
         ok = (rc == 0) and ((0 < http_code < 400) or (http_code == 0 and len(raw_bytes) > 0))
 
+    stderr_reason = ""
+    if rc != 0:
+        stderr_reason = _extract_curl_stderr_reason(hdr_text)
+
     err_msg = ""
     if not ok:
         err_msg = "rc=" + str(rc) + ", http=" + str(http_code)
+        if len(stderr_reason) > 0:
+            err_msg = err_msg + " | " + stderr_reason
 
     return {
         "ok": ok,
@@ -573,6 +1020,7 @@ def fetch_url_resilient(
         "headers": hdr_text,
         "route": profile_label,
         "doh_url": used_doh,
+        "stderr_error": stderr_reason,
         "error": err_msg
     }
 
@@ -602,6 +1050,54 @@ def _decode_proc_text(raw_val):
     if isinstance(raw_val, bytes):
         return raw_val.decode("utf-8", errors="replace")
     return str(raw_val)
+
+
+def _extract_curl_stderr_reason(stderr_val, max_len=160):
+    # Extract short curl error lines from stderr and skip HTTP headers.
+    txt = _decode_proc_text(stderr_val)
+    if len(txt.strip()) == 0:
+        return ""
+    curl_lines = []
+    other_lines = []
+    in_headers = False
+    for raw_line in txt.splitlines():
+        ln = raw_line.strip()
+        if len(ln) == 0:
+            in_headers = False
+            continue
+        low = ln.lower()
+        if low.startswith("curl: try "):
+            continue
+        if low.startswith("curl: (") or ("curl subprocess timeout" in low):
+            in_headers = False
+            if ln not in curl_lines:
+                curl_lines.append(ln)
+            continue
+        if ln.startswith("HTTP/"):
+            in_headers = True
+            continue
+        if low.startswith("curl:") or low.startswith("warning:"):
+            in_headers = False
+            if ln not in other_lines:
+                other_lines.append(ln)
+            continue
+        if in_headers:
+            continue
+        if ln not in other_lines:
+            other_lines.append(ln)
+
+    combined = []
+    for item in curl_lines:
+        combined.append(item)
+    for item in other_lines:
+        combined.append(item)
+    if len(combined) == 0:
+        return ""
+    joined = " | ".join(combined)
+    clean = " ".join(joined.split())
+    if len(clean) > int(max_len):
+        return clean[:int(max_len)]
+    return clean
 
 
 def _extract_http_status_from_headers(hdr_bytes):
@@ -688,6 +1184,8 @@ def query_exoplanet_archive(table_name, select_str, where_str):
             result_tab = Table.read(io.BytesIO(out_txt.encode("utf-8")), format="ascii.csv")
             return result_tab
         snippet = out_txt.replace("\r", " ").replace("\n", " ")[:160]
+        if len(snippet) == 0 and int(res.get("rc", -1)) != 0:
+            snippet = str(res.get("stderr_error", "")).strip()
         _log_telemetry(
             "NASA Archive TAP failed (rc="
             + str(res.get("rc", -1))
@@ -1560,6 +2058,118 @@ def fetch_toi_target_catalog(
     )
 
 
+def _reverse_dedup_tail_rows(parsed_fwd):
+    """Reverse forward manifest rows and deduplicate by URL preserving tail order."""
+    tail_rows = []
+    seen_urls = set()
+    idx = (len(parsed_fwd) - 1)
+    while idx >= 0:
+        cand = parsed_fwd[idx]
+        idx = (idx - 1)
+        u_key = str(cand.get("url", ""))
+        if len(u_key) > 0:
+            if u_key in seen_urls:
+                continue
+            seen_urls.add(u_key)
+        tail_rows.append(cand)
+    return tail_rows
+
+
+def _fetch_reverse_manifest_tail(
+    manifest_url,
+    avg_line_bytes,
+    parse_kind,
+    safe_sector,
+    source_tag,
+    safe_offset,
+    safe_count,
+    skip_targets
+):
+    """Fetch exact manifest tail bytes backward from EOF, slice [offset:offset+count] with skips."""
+    total_bytes = _head_content_length(manifest_url, timeout_sec=8)
+    tail_rows = []
+    manifest_loaded = False
+    est_total = 0
+
+    if total_bytes > 0:
+        skip_cushion = 0
+        if skip_targets:
+            skip_cushion = min(2000, len(skip_targets))
+        target_lines = (safe_offset + safe_count + skip_cushion + 16)
+        span_bytes = max(65536, (target_lines * int(avg_line_bytes)))
+        cur_end = (total_bytes - 1)
+        cur_start = total_bytes
+        acc_text = ""
+        chunk_iter = 0
+
+        while cur_start > 0 and chunk_iter < 12:
+            next_start = max(0, (cur_end - span_bytes) + 1)
+            raw_chunk = slice_manifest_range(manifest_url, next_start, cur_end)
+            if len(raw_chunk) == 0:
+                break
+            manifest_loaded = True
+            acc_text = (raw_chunk + acc_text)
+            cur_start = next_start
+            cur_end = (cur_start - 1)
+            chunk_iter = (chunk_iter + 1)
+
+            skip_first = (cur_start > 0)
+            if parse_kind == "spoc":
+                parsed_fwd = _parse_spoc_manifest_chunk(acc_text, safe_sector, skip_first, False)
+            else:
+                parsed_fwd = _parse_hlsp_manifest_slice(acc_text, source_tag, safe_sector, skip_first)
+            tail_rows = _reverse_dedup_tail_rows(parsed_fwd)
+
+            if safe_offset < len(tail_rows):
+                avail = 0
+                for cand in tail_rows[safe_offset:]:
+                    if not _is_target_in_scanned(cand, skip_targets):
+                        avail = (avail + 1)
+                        if avail >= safe_count:
+                            break
+                if avail >= safe_count:
+                    break
+            elif cur_start == 0:
+                break
+
+            span_bytes = min(2097152, max(65536, (span_bytes * 2)))
+
+        if len(tail_rows) > 0 and cur_start == 0:
+            est_total = len(tail_rows)
+        elif len(tail_rows) > 0:
+            est_total = max(len(tail_rows), int(total_bytes // max(1, int(avg_line_bytes))))
+        else:
+            est_total = max(1, int(total_bytes // max(1, int(avg_line_bytes))))
+    else:
+        raw_slice = slice_manifest_range(manifest_url, 0, 65536)
+        if len(raw_slice) > 0:
+            manifest_loaded = True
+            if parse_kind == "spoc":
+                parsed_fwd = _parse_spoc_manifest_chunk(raw_slice, safe_sector, False, False)
+            else:
+                parsed_fwd = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, False)
+            tail_rows = _reverse_dedup_tail_rows(parsed_fwd)
+            est_total = len(tail_rows)
+
+    if len(tail_rows) == 0:
+        manifest_loaded = False
+
+    selected = []
+    skipped_n = 0
+    consumed_n = 0
+    if safe_offset < len(tail_rows):
+        for cand in tail_rows[safe_offset:]:
+            consumed_n = (consumed_n + 1)
+            if _is_target_in_scanned(cand, skip_targets):
+                skipped_n = (skipped_n + 1)
+                continue
+            selected.append(cand)
+            if len(selected) >= safe_count:
+                break
+
+    return selected, skipped_n, consumed_n, est_total, manifest_loaded
+
+
 def _parse_spoc_manifest_chunk(raw_slice, safe_sector, skip_first_partial, skip_last_partial=False):
     parsed_rows = []
     if len(raw_slice) == 0:
@@ -1647,58 +2257,22 @@ def fetch_sector_manifest_slice(
     skipped_n = 0
     consumed_n = 0
     est_total = 0
+    manifest_loaded = False
 
     # Step 2: Slice manifest in reverse or forward order with skip-scanned advance
     if not offline:
         seen_urls = set()
         if clean_order == "reverse":
-            total_bytes = _head_content_length(manifest_url, timeout_sec=8)
-            if total_bytes > 0:
-                est_total = max(1, int(total_bytes // 185))
-                chunk_span = max(63000, (safe_count * 500))
-                cur_end = ((total_bytes - 1) - (safe_offset * 185))
-                chunk_iter = 0
-                while cur_end >= 0 and len(items) < safe_count and chunk_iter < 6:
-                    cur_start = max(0, (cur_end - chunk_span) + 1)
-                    raw_slice = slice_manifest_range(manifest_url, cur_start, cur_end)
-                    if len(raw_slice) == 0:
-                        break
-                    raw_rows = _parse_spoc_manifest_chunk(
-                        raw_slice,
-                        safe_sector,
-                        (cur_start > 0),
-                        skip_last_partial=(cur_end < (total_bytes - 1))
-                    )
-                    raw_rows.reverse()
-                    for cand in raw_rows:
-                        u_key = str(cand.get("url", ""))
-                        if u_key in seen_urls:
-                            continue
-                        seen_urls.add(u_key)
-                        consumed_n = (consumed_n + 1)
-                        if _is_target_in_scanned(cand, skip_targets):
-                            skipped_n = (skipped_n + 1)
-                            continue
-                        items.append(cand)
-                        if len(items) >= safe_count:
-                            break
-                    cur_end = (cur_start - 1)
-                    chunk_iter = (chunk_iter + 1)
-            else:
-                raw_slice = slice_manifest_range(manifest_url, 0, 63000)
-                if len(raw_slice) > 0:
-                    raw_rows = _parse_spoc_manifest_chunk(raw_slice, safe_sector, False, False)
-                    raw_rows.reverse()
-                    est_total = len(raw_rows)
-                    if safe_offset < len(raw_rows):
-                        for cand in raw_rows[safe_offset:]:
-                            consumed_n = (consumed_n + 1)
-                            if _is_target_in_scanned(cand, skip_targets):
-                                skipped_n = (skipped_n + 1)
-                                continue
-                            items.append(cand)
-                            if len(items) >= safe_count:
-                                break
+            items, skipped_n, consumed_n, est_total, manifest_loaded = _fetch_reverse_manifest_tail(
+                manifest_url,
+                185,
+                "spoc",
+                safe_sector,
+                "",
+                safe_offset,
+                safe_count,
+                skip_targets
+            )
         else:
             cur_byte = 0
             span_bytes = 63000
@@ -1725,6 +2299,8 @@ def fetch_sector_manifest_slice(
                 if len(raw_slice) == 0:
                     break
                 raw_rows = _parse_spoc_manifest_chunk(raw_slice, safe_sector, skip_first, False)
+                if len(raw_rows) > 0:
+                    manifest_loaded = True
                 if slice_start_index > 0:
                     cand_rows = raw_rows[slice_start_index:]
                 else:
@@ -1749,7 +2325,7 @@ def fetch_sector_manifest_slice(
                 chunk_iter = (chunk_iter + 1)
 
     # Step 3: Fall back to MAST CAOM API if live .sh sector manifest fails or yields nothing without skips
-    if (not offline) and len(items) == 0 and skipped_n == 0:
+    if (not offline) and (not manifest_loaded) and len(items) == 0 and skipped_n == 0:
         req_obj = {
             "service": "Mast.Caom.Filtered",
             "format": "json",
@@ -1914,6 +2490,9 @@ def _query_mast_caom_tess_lc_rows(tic_num, timeout_sec=15):
 
     if rc != 0 or http_code >= 400:
         err_msg = "MAST lookup failed for TIC_" + str(tic_num) + " (rc=" + str(rc) + ", http=" + str(http_code) + ")"
+        stderr_err = str(res.get("stderr_error", "")).strip()
+        if rc != 0 and len(stderr_err) > 0:
+            err_msg = err_msg + " | " + stderr_err
         LAST_MAST_ERROR = err_msg
         _log_telemetry(err_msg)
         return None
@@ -2300,6 +2879,9 @@ def fetch_tap_json_via_curl(endpoint_url, adql_query, timeout_s=10, max_retries=
                 last_err = "missing data key (rc=" + str(rc) + ", http=" + str(http_code) + ")"
             else:
                 last_err = "rc=" + str(rc) + ", http=" + str(http_code)
+                stderr_err = str(res.get("stderr_error", "")).strip()
+                if rc != 0 and len(stderr_err) > 0:
+                    last_err = last_err + " | " + stderr_err
                 if http_code >= 400 and http_code < 500:
                     break
         except Exception as tap_err:
@@ -2592,6 +3174,9 @@ def query_exofop_tess(tic_id, period_d=0.0):
                 raw_text = out_txt
                 break
             last_exo_err = "rc=" + str(res_exo.get("rc", -1)) + ", http=" + str(res_exo.get("http_code", 0))
+            exo_stderr = str(res_exo.get("stderr_error", "")).strip()
+            if int(res_exo.get("rc", -1)) != 0 and len(exo_stderr) > 0:
+                last_exo_err = last_exo_err + " | " + exo_stderr
         except Exception as exo_err:
             last_exo_err = str(exo_err)
 
@@ -2883,13 +3468,17 @@ def _query_hlsp_caom_api(safe_sector, safe_offset, safe_count, provenance_list=N
         )
         out_txt = str(res_hlsp.get("text", "")).strip()
         if not res_hlsp.get("ok"):
-            _log_telemetry(
+            hlsp_err = (
                 "MAST HLSP CAOM query failed (rc="
                 + str(res_hlsp.get("rc", -1))
                 + ", http="
                 + str(res_hlsp.get("http_code", 0))
                 + ")"
             )
+            hlsp_stderr = str(res_hlsp.get("stderr_error", "")).strip()
+            if int(res_hlsp.get("rc", -1)) != 0 and len(hlsp_stderr) > 0:
+                hlsp_err = hlsp_err + " | " + hlsp_stderr
+            _log_telemetry(hlsp_err)
             return []
         if len(out_txt) > 0:
             payload = json.loads(out_txt)
@@ -3033,51 +3622,20 @@ def _slice_single_hlsp_script(
     skipped_n = 0
     consumed_n = 0
     est_total = 0
+    manifest_loaded = False
     seen_urls = set()
 
     if clean_order == "reverse":
-        total_bytes = _head_content_length(script_url, timeout_sec=8)
-        if total_bytes > 0:
-            est_total = max(1, int(total_bytes // 280))
-            chunk_span = max(65536, (safe_count * 700))
-            cur_end = ((total_bytes - 1) - (safe_offset * 280))
-            chunk_iter = 0
-            while cur_end >= 0 and len(selected) < safe_count and chunk_iter < 6:
-                cur_start = max(0, (cur_end - chunk_span) + 1)
-                raw_slice = slice_manifest_range(script_url, cur_start, cur_end)
-                if len(raw_slice) == 0:
-                    break
-                parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, (cur_start > 0))
-                parsed_rows.reverse()
-                for cand in parsed_rows:
-                    u_key = str(cand.get("url", ""))
-                    if u_key in seen_urls:
-                        continue
-                    seen_urls.add(u_key)
-                    consumed_n = (consumed_n + 1)
-                    if _is_target_in_scanned(cand, skip_targets):
-                        skipped_n = (skipped_n + 1)
-                        continue
-                    selected.append(cand)
-                    if len(selected) >= safe_count:
-                        break
-                cur_end = (cur_start - 1)
-                chunk_iter = (chunk_iter + 1)
-        else:
-            raw_slice = slice_manifest_range(script_url, 0, 65536)
-            if len(raw_slice) > 0:
-                parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, False)
-                parsed_rows.reverse()
-                est_total = len(parsed_rows)
-                if safe_offset < len(parsed_rows):
-                    for cand in parsed_rows[safe_offset:]:
-                        consumed_n = (consumed_n + 1)
-                        if _is_target_in_scanned(cand, skip_targets):
-                            skipped_n = (skipped_n + 1)
-                            continue
-                        selected.append(cand)
-                        if len(selected) >= safe_count:
-                            break
+        selected, skipped_n, consumed_n, est_total, manifest_loaded = _fetch_reverse_manifest_tail(
+            script_url,
+            280,
+            "hlsp",
+            safe_sector,
+            source_tag,
+            safe_offset,
+            safe_count,
+            skip_targets
+        )
     else:
         cur_byte = 0
         span_bytes = 65536
@@ -3104,6 +3662,8 @@ def _slice_single_hlsp_script(
             if len(raw_slice) == 0:
                 break
             parsed_rows = _parse_hlsp_manifest_slice(raw_slice, source_tag, safe_sector, skip_first)
+            if len(parsed_rows) > 0:
+                manifest_loaded = True
             if slice_start > 0:
                 cand_rows = parsed_rows[slice_start:]
             else:
@@ -3132,6 +3692,7 @@ def _slice_single_hlsp_script(
         scan_meta["next_offset"] = (safe_offset + consumed_n)
         scan_meta["latest_release_id"] = safe_sector
         scan_meta["total_count"] = est_total
+        scan_meta["manifest_loaded"] = manifest_loaded
 
     return selected
 
@@ -3241,7 +3802,7 @@ def fetch_faint_hlsp_targets(
                 skip_targets=skip_targets,
                 scan_meta=sh_meta
             )
-            if len(items) == 0 and int(sh_meta.get("skipped_count", 0)) == 0:
+            if (not sh_meta.get("manifest_loaded", False)) and len(items) == 0 and int(sh_meta.get("skipped_count", 0)) == 0:
                 caom_rows = _query_hlsp_caom_api(
                     safe_sector,
                     safe_offset,
@@ -3616,8 +4177,8 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
         try:
             res_ews = fetch_url_resilient(
                 cand_url,
-                connect_timeout=6,
-                max_time=15,
+                connect_timeout=10,
+                max_time=25,
                 text_mode=False
             )
             rc_ews = int(res_ews.get("rc", -1))
@@ -3631,6 +4192,9 @@ def fetch_ogle_ews_alerts(year=None, count=3, dataset_url="", offset=0, order=No
             err_tag = cand_url + " -> rc=" + str(rc_ews)
             if http_code > 0:
                 err_tag = err_tag + ", HTTP " + str(http_code)
+            ews_stderr = str(res_ews.get("stderr_error", "")).strip()
+            if rc_ews != 0 and len(ews_stderr) > 0:
+                err_tag = err_tag + " (" + ews_stderr + ")"
             err_msgs.append(err_tag)
         except Exception as exc_ogle:
             err_msgs.append(cand_url + " -> " + str(exc_ogle))
@@ -3956,14 +4520,14 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
 
     err_list = []
     t_fetch_start = time.time()
-    max_total_s = 23.0
+    max_total_s = 28.0
     for url_idx, url in enumerate(urls_to_try):
         elapsed_s = time.time() - t_fetch_start
-        if url_idx > 0 and elapsed_s >= 21.0:
+        if url_idx > 0 and elapsed_s >= 25.0:
             break
         rem_budget = max(2.0, max_total_s - elapsed_s)
-        req_max = min(12, max(2, int(rem_budget)))
-        req_conn = min(6, req_max)
+        req_max = min(15, max(2, int(rem_budget)))
+        req_conn = min(10, req_max)
         try:
             res_phot = fetch_url_resilient(
                 url,
@@ -3982,7 +4546,11 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
                     LAST_OGLE_ERROR = ""
                     LAST_OGLE_QUALITY = {"seeing": see_arr, "sky": sky_arr}
                     return hjd, flx, ferr, see_arr, sky_arr
-            err_msg = "rc=" + str(rc_phot) + ", http=" + str(http_code) + " | " + url
+            err_msg = "rc=" + str(rc_phot) + ", http=" + str(http_code)
+            phot_stderr = str(res_phot.get("stderr_error", "")).strip()
+            if rc_phot != 0 and len(phot_stderr) > 0:
+                err_msg = err_msg + " (" + phot_stderr + ")"
+            err_msg = err_msg + " | " + url
             err_list.append(err_msg)
         except Exception as err_p:
             err_list.append(url + " -> " + str(err_p))

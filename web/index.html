@@ -174,18 +174,27 @@
       color: #c9d1d9;
       border: 1px solid #30363d;
       border-radius: 5px;
-      padding: 4px 10px;
+      padding: 5px 10px;
       font-size: 11px;
       font-weight: 600;
       cursor: pointer;
-      min-height: 28px;
+      min-height: 32px;
+      white-space: nowrap;
     }
     .btn-sm:active { opacity: 0.85; }
     .log-header-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
       margin: 6px 0 4px 0;
+    }
+    .log-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
     }
     .log-title {
       font-size: 11px;
@@ -412,7 +421,10 @@
 
       <div class="log-header-row">
         <span class="log-title">Worker Telemetry Log</span>
-        <button id="clear-log-btn" class="btn-sm" type="button" onclick="clearLog()">Clear Log</button>
+        <div class="log-actions">
+          <button id="copy-log-btn" class="btn-sm" type="button">Copy Log</button>
+          <button id="clear-log-btn" class="btn-sm" type="button" onclick="clearLog()">Clear Log</button>
+        </div>
       </div>
       <pre id="worker-log" class="log-box">Loading worker telemetry...</pre>
     </div>
@@ -1004,7 +1016,7 @@
       };
       var unsureDecisions = {
         "unsure": true, "marginal_candidate": true, "mono_transit_candidate": true,
-        "uncertain": true, "marginal": true
+        "uncertain": true, "marginal": true, "manual_review": true
       };
 
       if (knownDecisions[dec] || !neutralCatalog[exofop] || !neutralCatalog[vsx] || !neutralSimbad[simbad]) {
@@ -1173,20 +1185,45 @@
         htmlOut += "    <div class='metric-item'><span class='metric-label'>Mode | Teff (K)</span><span class='metric-val'>" + escapeHtml(scanMode) + " | " + escapeHtml(teffVal) + "</span></div>";
         htmlOut += "  </div>";
 
-        if (item.image_path && item.image_path !== "none.png") {
-          htmlOut += "  <a href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>";
-          htmlOut += "    <img class='plot-img' src='/" + encodeURIComponent(item.image_path) + "' alt='Diagnostic Plot' loading='lazy'>";
+        var rawImgPath = (item.image_path !== undefined && item.image_path !== null) ? String(item.image_path).trim() : "";
+        var rawFitsPath = (item.fits_path !== undefined && item.fits_path !== null) ? String(item.fits_path).trim() : "";
+        var imgBase = rawImgPath.split("/").pop().toLowerCase();
+        var fitsBase = rawFitsPath.split("/").pop().toLowerCase();
+        var showImg = (typeof window.hasValidExportImagePath === "function")
+          ? window.hasValidExportImagePath(rawImgPath)
+          : (rawImgPath !== "" && imgBase !== "none.png");
+        var showFits = (typeof window.hasValidExportFitsPath === "function")
+          ? window.hasValidExportFitsPath(rawFitsPath)
+          : (rawFitsPath !== "" && fitsBase !== "none.fits");
+        var imgUrl = "";
+        var fitsUrl = "";
+        if (showImg) {
+          imgUrl = (typeof window.buildExportAssetUrl === "function")
+            ? window.buildExportAssetUrl(rawImgPath)
+            : ("/exports/" + rawImgPath.split("/").map(encodeURIComponent).join("/"));
+        }
+        if (showFits) {
+          fitsUrl = (typeof window.buildExportAssetUrl === "function")
+            ? window.buildExportAssetUrl(rawFitsPath)
+            : ("/exports/" + rawFitsPath.split("/").map(encodeURIComponent).join("/"));
+        }
+
+        if (showImg && imgUrl) {
+          htmlOut += "  <a href='" + escapeHtml(imgUrl) + "' target='_blank'>";
+          htmlOut += "    <img class='plot-img' src='" + escapeHtml(imgUrl) + "' alt='Diagnostic Plot' loading='lazy'>";
           htmlOut += "  </a>";
         }
 
-        htmlOut += "  <div class='card-links'>";
-        if (item.image_path && item.image_path !== "none.png") {
-          htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.image_path) + "' target='_blank'>View Plot</a>";
+        if ((showImg && imgUrl) || (showFits && fitsUrl)) {
+          htmlOut += "  <div class='card-links'>";
+          if (showImg && imgUrl) {
+            htmlOut += "    <a class='file-link' href='" + escapeHtml(imgUrl) + "' target='_blank'>View Plot</a>";
+          }
+          if (showFits && fitsUrl) {
+            htmlOut += "    <a class='file-link' href='" + escapeHtml(fitsUrl) + "'>Download FITS</a>";
+          }
+          htmlOut += "  </div>";
         }
-        if (item.fits_path && item.fits_path !== "none.fits") {
-          htmlOut += "    <a class='file-link' href='/" + encodeURIComponent(item.fits_path) + "'>Download FITS</a>";
-        }
-        htmlOut += "  </div>";
         htmlOut += "</div>";
       }
       container.innerHTML = htmlOut;
