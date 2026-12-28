@@ -8,7 +8,9 @@ PORT="${EXO_PORT:-8080}"
 
 SHUTDOWN_CODE="$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 -X POST "http://127.0.0.1:${PORT}/api/shutdown" 2>/dev/null || true)"
 
-python3 - "$SCRIPT_DIR" "$SHUTDOWN_CODE" <<'PY'
+PY="$SCRIPT_DIR/.venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+"$PY" - "$SCRIPT_DIR" "$SHUTDOWN_CODE" <<'PY'
 import os
 import signal
 import sys

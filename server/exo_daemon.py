@@ -42,6 +42,8 @@ WORKER_TELEMETRY_LOG = os.path.join(config.DATA_DIR, "worker_telemetry.log")
 CATALOG_CACHE_FILE = os.path.join(config.DATA_DIR, "catalog_index.json")
 SCAN_PROGRESS_JSON = config.SCAN_PROGRESS_JSON
 TOI_CACHE_CSV = config.TOI_CACHE_CSV
+MICROLENSING_META_JSON = os.path.join(config.DATA_DIR, "microlensing_meta.json")
+_DEFAULT_MICROLENSING_META_JSON = MICROLENSING_META_JSON
 
 # Process management PID and token paths
 PID_DAEMON = config.PID_DAEMON
@@ -63,6 +65,7 @@ if len(_CUSTOM_DATA_DIR) > 0:
     CATALOG_CACHE_FILE = os.path.join(_ACTIVE_DATA_DIR, "catalog_index.json")
     SCAN_PROGRESS_JSON = os.path.join(_ACTIVE_DATA_DIR, "scan_progress.json")
     TOI_CACHE_CSV = os.path.join(_ACTIVE_DATA_DIR, "toi_cache.csv")
+    MICROLENSING_META_JSON = os.path.join(_ACTIVE_DATA_DIR, "microlensing_meta.json")
     PID_DAEMON = os.path.join(_ACTIVE_DATA_DIR, "tmp_exo_daemon.pid")
     LOCAL_PID_DAEMON = os.path.join(_ACTIVE_DATA_DIR, ".exo_daemon.pid")
     PID_WORKER = os.path.join(_ACTIVE_DATA_DIR, "tmp_exo_worker.pid")
@@ -606,6 +609,14 @@ def stop_previous_daemon_instances():
 # QUANTITIES:
 #   records : List of normalized candidate dictionaries (list)
 # ---------------------------------------------------------------------
+def _resolve_active_microlensing_meta_path():
+    if MICROLENSING_META_JSON != _DEFAULT_MICROLENSING_META_JSON:
+        return MICROLENSING_META_JSON
+    if CANDIDATES_CSV != config.CANDIDATES_CSV:
+        return os.path.join(os.path.dirname(os.path.abspath(CANDIDATES_CSV)), "microlensing_meta.json")
+    return MICROLENSING_META_JSON
+
+
 def parse_candidates_dicts():
     # Step 1: Return empty list if catalog file is missing
     if not os.path.exists(CANDIDATES_CSV):
@@ -814,7 +825,160 @@ def parse_candidates_dicts():
         records.append(rec)
 
     f_in.close()
+
+    meta_map = vetting.load_microlensing_meta_map(_resolve_active_microlensing_meta_path())
+    for rec in records:
+        t_clean = str(rec.get("target", "")).strip().replace(" ", "_")
+        m_entry = meta_map.get(t_clean, {})
+        if not isinstance(m_entry, dict):
+            m_entry = {}
+        raw_corner = str(m_entry.get("corner_path", "")).strip()
+        corner_rel = vetting.normalize_export_relpath(raw_corner)
+        if len(corner_rel) > 0:
+            resolved_c = vetting.resolve_safe_export_file(config.EXPORTS_DIR, corner_rel)
+            if len(resolved_c) == 0:
+                corner_rel = ""
+        if len(corner_rel) == 0:
+            img_rel = vetting.normalize_export_relpath(rec.get("image_path", ""))
+            if len(img_rel) > 0 and img_rel.lower().endswith(".png"):
+                probe_rel = img_rel[:-4] + "_corner.png"
+                if len(vetting.resolve_safe_export_file(config.EXPORTS_DIR, probe_rel)) > 0:
+                    corner_rel = probe_rel
+        rec["corner_path"] = corner_rel
+        rec["sampler_used"] = str(m_entry.get("sampler_used", "")).strip()
+        rec["logz"] = str(m_entry.get("logz", "")).strip()
+        rec["logz_err"] = str(m_entry.get("logz_err", "")).strip()
+        rec["reduced_chi2"] = str(m_entry.get("reduced_chi2", "")).strip()
+        rec["auto_z"] = str(m_entry.get("auto_z", "")).strip()
+        rec["dchi2_pie"] = str(m_entry.get("dchi2_pie", "")).strip()
+        rec["pien"] = str(m_entry.get("pien", "")).strip()
+        rec["piee"] = str(m_entry.get("piee", "")).strip()
+
     return records
+
+
+def _resolve_permanent_fits_path(raw_rel_path):
+    """Validate and resolve a permanent FITS path strictly inside permanent/{ogle,tess,simulated}/."""
+    if raw_rel_path is None:
+        return "", "", "", "invalid"
+    clean = str(raw_rel_path).strip().replace("\\", "/")
+    while clean.startswith("/"):
+        clean = clean[1:]
+    if len(clean) == 0 or ("\x00" in clean):
+        return "", "", "", "invalid"
+    if clean.startswith("exports/"):
+        clean = clean[len("exports/"):]
+    if clean.startswith("permanent/"):
+        clean = clean[len("permanent/"):]
+
+    parts = clean.split("/")
+    for seg in parts:
+        if len(seg) == 0 or seg == "." or seg == ".." or (".." in seg):
+            return "", "", "", "forbidden"
+
+    if len(parts) != 2:
+        return "", "", "", "forbidden"
+    cat_name = parts[0]
+    file_name = parts[1]
+    if cat_name not in config.PERMANENT_SUBDIRS:
+        return "", "", "", "forbidden"
+    if not file_name.lower().endswith(".fits"):
+        return "", "", "", "forbidden"
+
+    perm_root = os.path.realpath(os.path.abspath(os.path.join(config.EXPORTS_DIR, "permanent")))
+    cand_abs = os.path.join(perm_root, cat_name, file_name)
+    if os.path.islink(cand_abs):
+        cand_real_chk = os.path.realpath(cand_abs)
+        if not cand_real_chk.startswith(perm_root + os.sep):
+            return "", "", "", "forbidden"
+    cand_real = os.path.realpath(cand_abs)
+    if not cand_real.startswith(perm_root + os.sep):
+        return "", "", "", "forbidden"
+    if not os.path.isfile(cand_real):
+        return cand_real, cat_name, file_name, "not_found"
+    return cand_real, cat_name, file_name, "ok"
+
+
+def list_permanent_fits_files():
+    """List saved permanent FITS files grouped by ogle, tess, and simulated categories."""
+    perm_dir = os.path.join(config.EXPORTS_DIR, "permanent")
+    perm_root = os.path.realpath(os.path.abspath(perm_dir))
+
+    csv_lookup = {}
+    for rec in parse_candidates_dicts():
+        f_rel = vetting.normalize_export_relpath(rec.get("fits_path", ""))
+        if len(f_rel) > 0:
+            csv_lookup[f_rel.lower()] = {
+                "image_path": vetting.normalize_export_relpath(rec.get("image_path", "")),
+                "corner_path": vetting.normalize_export_relpath(rec.get("corner_path", ""))
+            }
+
+    grouped = {}
+    all_items = []
+    for cat in config.PERMANENT_SUBDIRS:
+        grouped[cat] = []
+        cat_dir = os.path.join(perm_dir, cat)
+        if not os.path.isdir(cat_dir):
+            continue
+        entries = sorted(os.listdir(cat_dir))
+        png_map = {}
+        for entry in entries:
+            if entry.lower().endswith(".png"):
+                png_abs = os.path.join(cat_dir, entry)
+                if (not os.path.islink(png_abs)) or os.path.realpath(png_abs).startswith(perm_root + os.sep):
+                    if os.path.isfile(png_abs):
+                        png_map[entry.lower()] = "permanent/" + cat + "/" + entry
+
+        for fname in entries:
+            if not fname.lower().endswith(".fits"):
+                continue
+            abs_f = os.path.join(cat_dir, fname)
+            if os.path.islink(abs_f) and (not os.path.realpath(abs_f).startswith(perm_root + os.sep)):
+                continue
+            if not os.path.realpath(abs_f).startswith(perm_root + os.sep):
+                continue
+            if not os.path.isfile(abs_f):
+                continue
+
+            low_stem = fname.lower()[:-5]
+            if low_stem.startswith("hlsp_exo_"):
+                stem = low_stem[len("hlsp_exo_"):]
+            else:
+                stem = low_stem
+
+            img_rel = png_map.get(stem + ".png", "")
+            corner_rel = png_map.get(stem + "_corner.png", "")
+            dl_rel = "permanent/" + cat + "/" + fname
+            if (len(img_rel) == 0 or len(corner_rel) == 0) and (dl_rel.lower() in csv_lookup):
+                fb = csv_lookup[dl_rel.lower()]
+                if len(img_rel) == 0 and len(fb["image_path"]) > 0:
+                    if len(vetting.resolve_safe_export_file(config.EXPORTS_DIR, fb["image_path"])) > 0:
+                        img_rel = fb["image_path"]
+                if len(corner_rel) == 0 and len(fb["corner_path"]) > 0:
+                    if len(vetting.resolve_safe_export_file(config.EXPORTS_DIR, fb["corner_path"])) > 0:
+                        corner_rel = fb["corner_path"]
+
+            size_kb = round(float(os.path.getsize(abs_f)) / 1024.0, 2)
+            item_obj = {
+                "rel_path": cat + "/" + fname,
+                "download_path": dl_rel,
+                "filename": fname,
+                "category": cat,
+                "size_kb": size_kb,
+                "image_path": img_rel,
+                "corner_path": corner_rel
+            }
+            grouped[cat].append(item_obj)
+            all_items.append(item_obj)
+
+    return {
+        "categories": grouped,
+        "ogle": grouped.get("ogle", []),
+        "tess": grouped.get("tess", []),
+        "simulated": grouped.get("simulated", []),
+        "items": all_items,
+        "total": len(all_items)
+    }
 
 
 # ---------------------------------------------------------------------
@@ -867,6 +1031,8 @@ def load_synchronized_state():
         st["order"] = "reverse"
     if "skip_scanned" not in st:
         st["skip_scanned"] = True
+    if "candidate_type" not in st or str(st.get("candidate_type", "")).strip().lower() not in ("ogle", "tess", "simulated"):
+        st["candidate_type"] = "ogle"
     if "doh_url" not in st:
         st["doh_url"] = ""
     else:
@@ -1207,6 +1373,14 @@ def build_dynamic_zip_export():
                 zf.write(fits_src, arcname=fits_arc)
                 added_arcs.append(fits_arc)
 
+        corner_rel = vetting.normalize_export_relpath(rec.get("corner_path", ""))
+        if len(corner_rel) > 0:
+            corner_src = vetting.resolve_safe_export_file(config.EXPORTS_DIR, corner_rel)
+            corner_arc = "exports/" + corner_rel
+            if len(corner_src) > 0 and corner_arc not in added_arcs:
+                zf.write(corner_src, arcname=corner_arc)
+                added_arcs.append(corner_arc)
+
     zf.close()
     zip_bytes = buf.getvalue()
     return zip_bytes
@@ -1299,8 +1473,24 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
     def _validate_and_resolve_scan(self, params):
         raw_mode = str(params.get("mode", ["sibling"])[0]).strip()
-        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle"):
+        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle", "candidates"):
             return None, ("Error: Unsupported discovery mode: " + raw_mode + "\n")
+
+        raw_sampler = str(params.get("ml_sampler", ["emcee"])[0]).strip().lower()
+        if len(raw_sampler) == 0:
+            raw_sampler = "emcee"
+        if raw_sampler not in ("emcee", "nested"):
+            return None, ("Error: Unsupported ml_sampler: " + raw_sampler + "\n")
+
+        raw_ctype = str(params.get("candidate_type", ["ogle"])[0]).strip().lower()
+        if len(raw_ctype) == 0:
+            raw_ctype = "ogle"
+        if raw_ctype not in ("ogle", "tess", "simulated"):
+            return None, ("Error: Unsupported candidate_type: " + raw_ctype + "\n")
+
+        raw_filter = str(params.get("target_filter", [""])[0]).strip()
+        if ("\x00" in raw_filter) or ("\r" in raw_filter) or ("\n" in raw_filter) or (len(raw_filter) > 512):
+            return None, "Error: Invalid target_filter value.\n"
 
         raw_sector = str(params.get("sector", [""])[0]).strip()
         dataset_url = str(params.get("dataset_url", [""])[0]).strip()
@@ -1324,13 +1514,16 @@ class ExoHandler(SimpleHTTPRequestHandler):
         except Exception:
             scan_offset = 0
 
+        max_targets_cap = 50
+        if raw_mode == "candidates":
+            max_targets_cap = 200
         try:
-            scan_targets = max(1, min(50, int(params.get("targets", ["15"])[0])))
+            scan_targets = max(1, min(max_targets_cap, int(params.get("targets", ["15"])[0])))
         except Exception:
             scan_targets = 15
 
         scan_sector = 108
-        if (not use_offline) and (len(custom_url) == 0):
+        if (not use_offline) and (len(custom_url) == 0) and (raw_mode != "candidates"):
             catalog_data = catalog_index.discover_live_catalog_options(
                 CATALOG_CACHE_FILE,
                 force_refresh=False,
@@ -1416,6 +1609,9 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "offline": use_offline,
             "order": raw_order,
             "skip_scanned": skip_scanned,
+            "ml_sampler": raw_sampler,
+            "candidate_type": raw_ctype,
+            "target_filter": raw_filter,
             "dataset_id": dataset_id,
             "dataset_url": dataset_url,
             "dataset_source": dataset_source,
@@ -1459,6 +1655,9 @@ class ExoHandler(SimpleHTTPRequestHandler):
                 "targets": resolved["targets"],
                 "order": resolved["order"],
                 "skip_scanned": resolved["skip_scanned"],
+                "ml_sampler": resolved["ml_sampler"],
+                "candidate_type": resolved["candidate_type"],
+                "target_filter": resolved["target_filter"],
                 "custom_url": resolved["custom_url"],
                 "offline": resolved["offline"],
                 "dataset_url": resolved["dataset_url"],
@@ -1481,8 +1680,14 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "--targets",
             str(resolved["targets"]),
             "--order",
-            resolved["order"]
+            resolved["order"],
+            "--ml-sampler",
+            resolved["ml_sampler"],
+            "--candidate-type",
+            resolved["candidate_type"]
         ]
+        if len(resolved["target_filter"]) > 0:
+            cmd.extend(["--target-filter", resolved["target_filter"]])
         if resolved["skip_scanned"]:
             cmd.append("--skip-scanned")
         else:
@@ -1513,7 +1718,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
         touch_activity_timestamp()
         u = urlparse(self.path)
         p = u.path
-        if p == "/api/scan":
+        if p in ("/api/scan", "/api/start"):
             params = self._parse_post_params(u.query)
             self._execute_scan_request(params)
         elif p == "/api/sync-catalog":
@@ -1705,7 +1910,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
             )
 
         # Route 8: Launch Worker Discovery Scan
-        elif p == "/api/scan":
+        elif p in ("/api/scan", "/api/start"):
             params = parse_qs(u.query)
             self._execute_scan_request(params)
 
@@ -1751,6 +1956,64 @@ class ExoHandler(SimpleHTTPRequestHandler):
             save_state_updates({"candidates_count": 0})
             send_bytes_response(self, "text/plain; charset=utf-8", b"OK: Cards cleared (backup saved)\n")
 
+        # Route 10b: Clear Only Negative Candidate Cards, Backup CSV, and Remove Unreferenced temp/ Files
+        elif p == "/api/clear_negatives":
+            kept_records = []
+            removed_records = []
+            if os.path.exists(CANDIDATES_CSV):
+                try:
+                    shutil.copy2(CANDIDATES_CSV, CANDIDATES_BACKUP_CSV)
+                except Exception:
+                    pass
+                all_records = parse_candidates_dicts()
+                for rec in all_records:
+                    if vetting.classify_candidate_bucket(rec) == "negative":
+                        removed_records.append(rec)
+                    else:
+                        kept_records.append(rec)
+
+                csv_cols = [
+                    "target", "ra", "dec", "t0_days", "period_days", "depth", "duration_days", "sde",
+                    "oe_ratio", "box_sharpness", "mono_snr", "teff_k", "rstar_rsun",
+                    "scan_mode", "decision", "image_path", "fits_path",
+                    "r_comp_rjup", "secondary_snr", "centroid_sigma", "simbad_type", "vsx_type",
+                    "exofop_status", "multisector_status", "extra_sectors_checked", "hlsp_source"
+                ]
+                with open(CANDIDATES_CSV, "w", newline="", encoding="utf-8") as f_c:
+                    writer = csv.writer(f_c)
+                    writer.writerow(csv_cols)
+                    for rec in kept_records:
+                        row_vals = []
+                        for col in csv_cols:
+                            row_vals.append(rec.get(col, ""))
+                        writer.writerow(row_vals)
+
+            kept_relpaths = set()
+            for rec in kept_records:
+                for path_key in ("image_path", "fits_path"):
+                    rel = vetting.normalize_export_relpath(rec.get(path_key, ""))
+                    if rel:
+                        kept_relpaths.add(rel)
+
+            temp_root = os.path.realpath(os.path.join(config.EXPORTS_DIR, "temp"))
+            for rec in removed_records:
+                for path_key in ("image_path", "fits_path"):
+                    rel = vetting.normalize_export_relpath(rec.get(path_key, ""))
+                    if not rel or not rel.startswith("temp/") or rel in kept_relpaths:
+                        continue
+                    target_path = os.path.join(config.EXPORTS_DIR, rel)
+                    parent_real = os.path.realpath(os.path.dirname(target_path))
+                    if parent_real == temp_root or parent_real.startswith(temp_root + os.sep):
+                        if os.path.islink(target_path) or os.path.isfile(target_path):
+                            try:
+                                os.unlink(target_path)
+                            except Exception:
+                                pass
+
+            save_state_updates({"candidates_count": len(kept_records)})
+            msg = "OK: Cleared " + str(len(removed_records)) + " negative cards (kept " + str(len(kept_records)) + ")\n"
+            send_bytes_response(self, "text/plain; charset=utf-8", msg.encode("utf-8"))
+
         # Route 11: Restore Previous Candidate Cards From Backup CSV
         elif p == "/api/restore":
             if os.path.exists(CANDIDATES_BACKUP_CSV):
@@ -1776,6 +2039,44 @@ class ExoHandler(SimpleHTTPRequestHandler):
             else:
                 log_text = "No worker logs recorded. Start a scan to view IST telemetry.\n"
             send_bytes_response(self, "text/plain; charset=utf-8", log_text.encode("utf-8"))
+
+        # Route 12b: Read-Only Saved FITS List and Inspection APIs
+        elif p == "/api/fits/list":
+            payload = json.dumps(list_permanent_fits_files()).encode("utf-8")
+            send_bytes_response(self, "application/json; charset=utf-8", payload)
+
+        elif p == "/api/fits/inspect":
+            params = parse_qs(u.query)
+            raw_path = params.get("path", [""])[0]
+            if len(str(raw_path).strip()) == 0:
+                err_b = json.dumps({"error": "Missing path query parameter."}).encode("utf-8")
+                send_bytes_response(self, "application/json; charset=utf-8", err_b, status_code=400)
+                return
+
+            abs_path, cat_name, file_name, status_tag = _resolve_permanent_fits_path(raw_path)
+            if status_tag in ("invalid", "forbidden"):
+                err_b = json.dumps({"error": "Forbidden FITS path."}).encode("utf-8")
+                send_bytes_response(self, "application/json; charset=utf-8", err_b, status_code=403)
+                return
+            if status_tag == "not_found":
+                err_b = json.dumps({"error": "FITS file not found."}).encode("utf-8")
+                send_bytes_response(self, "application/json; charset=utf-8", err_b, status_code=404)
+                return
+
+            try:
+                from xworlds import export_tools
+                insp_data = export_tools.inspect_fits_file(abs_path)
+            except Exception as exc_fits:
+                err_b = json.dumps({"error": "Failed to inspect FITS file: " + str(exc_fits)}).encode("utf-8")
+                send_bytes_response(self, "application/json; charset=utf-8", err_b, status_code=500)
+                return
+
+            insp_data["rel_path"] = cat_name + "/" + file_name
+            insp_data["download_path"] = "permanent/" + cat_name + "/" + file_name
+            insp_data["filename"] = file_name
+            insp_data["category"] = cat_name
+            payload = json.dumps(insp_data).encode("utf-8")
+            send_bytes_response(self, "application/json; charset=utf-8", payload)
 
         # Route 13: Graceful Daemon Shutdown
         elif p == "/api/stop":

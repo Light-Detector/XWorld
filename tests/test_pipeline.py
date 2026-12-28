@@ -201,8 +201,8 @@ def test_dual_mode_exo_worker_offline(tmp_path, mode, expected_verdict):
     assert state_obj["status"] == "idle"
     assert state_obj["mode"] == mode
     assert state_obj["candidates_count"] == 1
-    png_files = list((tmp_path / "exports" / "permanent").glob("*.png"))
-    fits_files = list((tmp_path / "exports" / "permanent").glob("*.fits"))
+    png_files = list((tmp_path / "exports" / "permanent").rglob("*.png"))
+    fits_files = list((tmp_path / "exports" / "permanent").rglob("*.fits"))
     assert len(png_files) == 1
     assert len(fits_files) == 1
 

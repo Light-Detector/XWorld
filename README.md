@@ -68,14 +68,23 @@ graph TD
 
 ## Quick Start
 
-### 1. Launch the Control Center Daemon
-Start the background daemon with the unified launcher shortcut:
+### 1. Launch, Restart, and Stop the Control Center Daemon
+Start the background daemon with the unified launcher shortcut (`EXO_IDLE_TIMEOUT_SEC=0`, detached to `/tmp/exo_daemon.log`):
 ```bash
 exo
 ```
-The command prompt returns immediately, and the daemon runs in the background at:
+The command prompt returns immediately with zero daemon log noise, and the daemon runs until stopped at:
 ```
-http://localhost:8080/
+http://127.0.0.1:8080/
+```
+Restart or stop the daemon and any active worker process:
+```bash
+exo --restart
+exoend
+```
+To recreate `/usr/local/bin/exo`, `/usr/local/bin/exoend`, and the low-RAM shell exports (`PATH`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, `MPLBACKEND=Agg`) after a backup restore:
+```bash
+bash scripts/install_cli.sh
 ```
 
 ### 2. Run a 1-Star Scientific Discovery Scan

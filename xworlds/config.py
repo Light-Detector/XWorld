@@ -14,6 +14,10 @@ BASE_DIR = os.path.dirname(PACKAGE_DIR)
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
 EXPORTS_DIR = os.path.join(DATA_DIR, "exports")
+PERMANENT_EXPORTS_DIR = os.path.join(EXPORTS_DIR, "permanent")
+TEMP_EXPORTS_DIR = os.path.join(EXPORTS_DIR, "temp")
+PERMANENT_SUBDIRS = ("ogle", "tess", "simulated")
+SYNTHETIC_TARGET_IDS = ("TIC_987654321",)
 WEB_DIR = os.path.join(BASE_DIR, "web")
 SERVER_DIR = os.path.join(BASE_DIR, "server")
 
@@ -64,6 +68,7 @@ CANDIDATE_EXPORT_DECISIONS = (
     "known_ctoi_match",
     "microlensing_anomaly",
     "microlensing_wing_anomaly",
+    "microlensing_parallax_anomaly",
     "ffp_candidate",
 )
 
@@ -75,6 +80,7 @@ PERMANENT_EXPORT_DECISIONS = (
     "anomaly_candidate",
     "microlensing_anomaly",
     "microlensing_wing_anomaly",
+    "microlensing_parallax_anomaly",
     "microlensing_ffp_candidate",
     "ffp_candidate",
     "unsure",

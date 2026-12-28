@@ -1,4 +1,4 @@
-const CACHE_NAME = "xworlds-shell-v6";
+const CACHE_NAME = "xworlds-shell-v9";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

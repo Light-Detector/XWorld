@@ -14,6 +14,312 @@ try:
 except ImportError:
     import config
 
+# Active detrending, BLS search, and transit-vetting constants
+EDGE_MARGIN_DAYS = 0.25
+GAP_THRESHOLD_DAYS = 0.20
+OUTLIER_SIGMA_MAX = 5.0
+GLITCH_SIGMA_MIN = 6.0
+MAD_SCALE_FACTOR = 1.4826
+DETREND_GAP_DAYS = 0.3
+DETREND_TRIM_DAYS = 0.35
+DETREND_MIN_TRIM_DUR_DAYS = 1.2
+DETREND_KERNEL_SIZE = 101
+PRE_BLS_TRIM_DAYS = 0.15
+PRE_BLS_GAP_DAYS = 0.25
+PRE_BLS_MIN_SPAN_DAYS = 10.0
+BLS_SPAN_PERIOD_FRAC = 0.55
+BLS_FREQ_FACTOR = 3.0
+GAP_VETO_TOL_DAYS = 0.35
+GAP_VETO_FRAC_MAX = 0.50
+WING_RATIO_MIN = 0.35
+OE_RATIO_MIN = 0.65
+RJUP_PER_RSUN = 9.73116
+CENTROID_SIGMA_MAX = 5.0
+SEC_ECLIPSE_SNR_MAX = 5.0
+FLATNESS_SNR_MIN = 1.5
+FLATNESS_ASYM_MIN = 1.8
+MONO_ERR_RATIO_MAX = 1.6
+MONO_BRIGHT_SIGMA_MAX = 4.0
+CAUSTIC_DCHI2_MIN = 500.0
+CAUSTIC_RUN_POINTS_MIN = 5
+
+MATH_SPEC = {
+    "title": "Transit Math Mathematical Specification",
+    "flow_functions": [
+        "extract_orbit_gap_edges",
+        "detrend_tess_orbit_segments",
+        "refine_local_ephemeris",
+        "mask_primary_transits_with_error",
+        "trim_pre_bls_edges_and_gaps",
+        "compute_raw_variability_ratio",
+        "box_least_squares_spectrum",
+        "check_gap_artifact_vetoes",
+        "check_odd_even_metrics",
+        "calc_box_sharpness",
+        "check_baseline_flatness",
+        "calc_companion_radius_rjup",
+        "calc_secondary_eclipse_snr",
+        "calc_centroid_shift_sigma",
+        "check_monotransit_vetted",
+        "apply_stage_d_catalog_vetting",
+        "apply_exofop_vetting",
+        "evaluate_multisector_candidate",
+    ],
+    "flow_lines": [
+        "Input light curve (t, F, σ_F)",
+        "  ↓",
+        "extract_orbit_gap_edges()",
+        "detrend_tess_orbit_segments()",
+        "  ↓",
+        "refine_local_ephemeris()",
+        "mask_primary_transits_with_error()",
+        "  ↓",
+        "trim_pre_bls_edges_and_gaps()",
+        "  ↓",
+        "compute_raw_variability_ratio()",
+        "box_least_squares_spectrum() → (P, t₀, δ, SDE)",
+        "  ↓",
+        "check_gap_artifact_vetoes()",
+        "  ├─ [vetoed] → no_transit",
+        "  └─ [ok]",
+        "       ↓",
+        "     check_odd_even_metrics()",
+        "     calc_box_sharpness()",
+        "     check_baseline_flatness()",
+        "     calc_companion_radius_rjup()",
+        "     calc_secondary_eclipse_snr()",
+        "     calc_centroid_shift_sigma()",
+        "       ├─ [EB or centroid > 5σ] → rejected",
+        "       ├─ [SDE≥7, r_OE≥0.65, S_box≥1.05, flat]",
+        "       │    ↓",
+        "       │  apply_stage_d_catalog_vetting()",
+        "       │  apply_exofop_vetting()",
+        "       │  evaluate_multisector_candidate()",
+        "       └─ [else] → check_monotransit_vetted()",
+        "            ├─ [valid] → Stage D/E1/E2 vetting",
+        "            └─ [invalid] → rejected / no_transit",
+    ],
+    "sections": [
+        {
+            "func": "normalize_flux_and_error",
+            "purpose": "Rescales observed flux and uncertainty arrays by the median stellar flux.",
+            "equations": [
+                "                F_i                    σ_F,i\nf_norm,i = ────────── ,  σ_norm,i = ──────────\n            median(F)                median(F)",
+            ],
+            "variables": [
+                ("F_i", "e-/s", "Raw observed stellar flux."),
+                ("σ_F,i", "e-/s", "Raw photometric uncertainty."),
+                ("f_norm,i", "dimensionless", "Median-normalized flux."),
+            ],
+        },
+        {
+            "func": "detrend_tess_orbit_segments",
+            "purpose": "Splits light curves at downlink gaps, trims orbit-edge ramps, clips upward outliers, and subtracts a median trend per segment.",
+            "equations": [
+                "f_det,i = (f_seg,i − medfilt_K(f_seg)_i) + 1.0",
+                "f_seg,i ≤ median(f_seg) + 5.0 · 1.4826 · MAD(f_seg)",
+            ],
+            "variables": [
+                ("K", "cadences", "Odd median-filter kernel size."),
+                ("f_det,i", "dimensionless", "Detrended residual flux centered at 1.0."),
+            ],
+        },
+        {
+            "func": "trim_pre_bls_edges_and_gaps",
+            "purpose": "Excludes cadences within the exclusion margin of sector ends and gap boundaries prior to BLS.",
+            "equations": [
+                "|t_i − t_edge| > Δt_trim   (for t_span ≥ 10.0 d)",
+            ],
+            "variables": [
+                ("Δt_trim", "d", "Exclusion margin around ends and gap borders."),
+                ("t_span", "d", "Total observation baseline."),
+            ],
+        },
+        {
+            "func": "compute_raw_variability_ratio",
+            "purpose": "Measures coherent stellar variability relative to white pairwise cadence scatter.",
+            "equations": [
+                "          1.4826 · median(|f − median(f)|)\nR_var = ───────────────────────────────────\n        (1.4826 / √2) · median(|Δf|)",
+            ],
+            "variables": [
+                ("R_var", "dimensionless", "Global dispersion to pairwise CDPP noise ratio."),
+            ],
+        },
+        {
+            "func": "box_least_squares_spectrum",
+            "purpose": "Computes the Box Least Squares (BLS) periodogram and normalizes power into Signal Detection Efficiency.",
+            "equations": [
+                "          P(P) − <P>\nSDE(P) = ────────────\n             σ_P\n\nP_max,eff = min(P_max, 0.55 · (t_max − t_min))",
+            ],
+            "variables": [
+                ("P", "d", "Trial orbital period."),
+                ("P(P)", "dimensionless", "BLS periodogram power at period P."),
+                ("SDE", "dimensionless", "Normalized Signal Detection Efficiency score."),
+            ],
+        },
+        {
+            "func": "calc_companion_radius_rjup",
+            "purpose": "Converts fractional transit depth and host stellar radius into companion radius in Jupiter radii.",
+            "equations": [
+                "R_comp = R_★ · √δ · 9.73116  (R_Jup / R_⊙)",
+            ],
+            "variables": [
+                ("R_★", "R_sun", "Host stellar radius."),
+                ("δ", "dimensionless", "Fractional transit depth."),
+                ("R_comp", "R_Jup", "Implied companion radius."),
+            ],
+        },
+        {
+            "func": "check_odd_even_metrics",
+            "purpose": "Compares odd-numbered and even-numbered transit depths to reject eclipsing-binary half-period aliases.",
+            "equations": [
+                "       min(δ_odd, δ_even)\nr_OE = ──────────────────────\n       max(|δ_odd|, |δ_even|)",
+                "           |δ_odd − δ_even|\nσ_OE = ────────────────────────\n       √(σ_odd² + σ_even²)",
+            ],
+            "variables": [
+                ("δ_odd, δ_even", "dimensionless", "Mean transit depths of odd and even cycles."),
+                ("r_OE", "dimensionless", "Minor-to-major parity depth ratio."),
+                ("σ_OE", "sigma", "Odd-even depth difference significance."),
+            ],
+        },
+        {
+            "func": "calc_secondary_eclipse_snr",
+            "purpose": "Measures the flux deficit and statistical significance at orbital phase 0.5.",
+            "equations": [
+                "            1.0 − mean(f_sec)\nSNR_sec = ─────────────────────\n           σ_flat / √N_sec",
+            ],
+            "variables": [
+                ("N_sec", "cadences", "Cadence count within phase 0.5 secondary window."),
+                ("SNR_sec", "sigma", "Secondary eclipse signal-to-noise ratio."),
+            ],
+        },
+        {
+            "func": "calc_centroid_shift_sigma",
+            "purpose": "Evaluates Euclidean photocenter shift significance during transit relative to out-of-transit scatter.",
+            "equations": [
+                "Δr = √((c̄₁,in − c̄₁,oot)² + (c̄₂,in − c̄₂,oot)²)",
+                "                    Δr\nσ_cent = ─────────────────────────────\n         √((σ²_c1,oot + σ²_c2,oot) / N_in)",
+            ],
+            "variables": [
+                ("c₁, c₂", "px", "Column and row photocenter centroids."),
+                ("Δr", "px", "Euclidean in-transit centroid shift."),
+                ("σ_cent", "sigma", "Centroid shift significance."),
+            ],
+        },
+        {
+            "func": "calc_box_sharpness",
+            "purpose": "Computes the transit core-to-shoulder depth ratio with a baseline dispersion floor.",
+            "equations": [
+                "                    δ_core\nS_box = ───────────────────────────────────\n        max(|δ_shoulder|, 0.5·σ_flat, 1e-4)",
+            ],
+            "variables": [
+                ("δ_core", "dimensionless", "Mean depth within |phase| ≤ 0.20 T_dur."),
+                ("δ_shoulder", "dimensionless", "Mean depth within 0.20 < |phase|/T_dur ≤ 0.50."),
+                ("S_box", "dimensionless", "Box sharpness metric."),
+            ],
+        },
+        {
+            "func": "check_baseline_flatness",
+            "purpose": "Compares transit depth against out-of-transit dispersion and 95th-percentile upward swings.",
+            "equations": [
+                "             δ                 δ\nSNR_flat = ───── ,  A = ───────────────────────\n           σ_oot        P_95(f_oot) − med(f_oot)",
+            ],
+            "variables": [
+                ("SNR_flat", "dimensionless", "Depth-to-baseline RMS ratio."),
+                ("A", "dimensionless", "Downward dip to upward swing asymmetry."),
+            ],
+        },
+        {
+            "func": "check_gap_artifact_vetoes",
+            "purpose": "Vetoes BLS detections whose folded epochs overlap downlink gaps or exhibit asymmetric phase wings.",
+            "equations": [
+                "         N_near                min(N_L, N_R)\nf_gap = ──────── > 0.50 ,  r = ───────────── < 0.35\n        N_epochs               max(N_L, N_R)",
+            ],
+            "variables": [
+                ("f_gap", "dimensionless", "Fraction of transit epochs within gap_tol_days of a gap edge."),
+                ("r_wing", "dimensionless", "Pre-transit vs. post-transit wing coverage ratio."),
+            ],
+        },
+        {
+            "func": "check_monotransit_vetted",
+            "purpose": "Detects bracketed contiguous single-transit dips and flags uncertainty-spike or scattered-light artifacts.",
+            "equations": [
+                "                δ_dip\nSNR_mono = ───────────────────────\n           1.4826·MAD(f) / √N_run\n\n        median(σ_dip)\nr_err = ─────────────\n        median(σ_all)",
+            ],
+            "variables": [
+                ("N_run", "cadences", "Contiguous low-flux cadence count (< median − 2 MAD)."),
+                ("r_err", "dimensionless", "In-dip to global flux-error median ratio."),
+            ],
+        },
+        {
+            "func": "refine_local_ephemeris",
+            "purpose": "Aligns catalog period and epoch to observed sector dips before masking known primary transits.",
+            "equations": [
+                "φ(t) = ((t − t₀ + 0.5·P) mod P) − 0.5·P",
+            ],
+            "variables": [
+                ("φ(t)", "d", "Zero-centered orbital phase offset."),
+                ("P, t₀", "d", "Orbital period and transit midpoint epoch."),
+            ],
+        },
+        {
+            "func": "paczynski_magnification",
+            "purpose": "Evaluates the analytic single-lens Paczynski magnification and screens PSPL residual runs.",
+            "equations": [
+                "u(t) = √( u₀² + ((t − t₀) / t_E)² )\n\n           u² + 2\nA(u) = ─────────────\n       u · √(u² + 4)",
+            ],
+            "variables": [
+                ("u(t)", "R_E", "Projected source-lens separation in Einstein radii."),
+                ("A(u)", "dimensionless", "Single-lens magnification factor."),
+            ],
+        },
+    ],
+    "parameters": [
+        ("config.PERIOD_MIN", "P_min", "d", "Minimum BLS search orbital period."),
+        ("config.PERIOD_MAX", "P_max", "d", "Maximum BLS search orbital period."),
+        ("config.DURATION_MIN", "T_dur,min", "d", "Minimum BLS trial transit duration."),
+        ("config.DURATION_MAX", "T_dur,max", "d", "Maximum BLS trial transit duration."),
+        ("config.SDE_THRESHOLD", "SDE_min", "dimensionless", "Minimum BLS Signal Detection Efficiency."),
+        ("config.ODD_EVEN_SIGMA_MAX", "σ_OE,max", "sigma", "Maximum allowed odd/even depth discrepancy."),
+        ("OE_RATIO_MIN", "r_OE,min", "dimensionless", "Minimum allowed odd/even depth ratio."),
+        ("config.DEPTH_MIN", "δ_min", "dimensionless", "Minimum planetary transit depth."),
+        ("config.DEPTH_MAX", "δ_max", "dimensionless", "Maximum planetary transit depth."),
+        ("config.ECLIPSE_DEPTH_MAX", "δ_EB,max", "dimensionless", "Eclipsing-binary depth cutoff."),
+        ("config.COMPANION_RJUP_MAX", "R_comp,max", "R_Jup", "Maximum planetary companion radius."),
+        ("config.SHARPNESS_MIN", "S_box,min", "dimensionless", "Minimum transit box sharpness ratio."),
+        ("config.MIN_POINTS_REQUIRED", "N_min", "points", "Minimum cadence count for BLS search."),
+        ("DETREND_GAP_DAYS", "Δt_gap", "d", "Downlink gap orbit split threshold."),
+        ("DETREND_TRIM_DAYS", "Δt_ramp", "d", "Orbit-edge ramp trim margin."),
+        ("DETREND_KERNEL_SIZE", "K_med", "cadences", "Default running median filter width."),
+        ("PRE_BLS_TRIM_DAYS", "Δt_pre-BLS", "d", "Pre-BLS edge and gap exclusion margin."),
+        ("GAP_VETO_TOL_DAYS", "Δt_veto", "d", "Gap-epoch overlap proximity radius."),
+        ("GAP_VETO_FRAC_MAX", "f_gap,max", "dimensionless", "Maximum fraction of gap-overlapping epochs."),
+        ("WING_RATIO_MIN", "r_wing,min", "dimensionless", "Minimum left/right phase-wing coverage ratio."),
+        ("CENTROID_SIGMA_MAX", "σ_cent,max", "sigma", "Background eclipsing-binary centroid limit."),
+        ("SEC_ECLIPSE_SNR_MAX", "SNR_sec,max", "sigma", "Phase 0.5 secondary eclipse veto threshold."),
+        ("FLATNESS_SNR_MIN", "SNR_flat,min", "dimensionless", "Minimum depth-to-OOT-RMS ratio."),
+        ("FLATNESS_ASYM_MIN", "A_min", "dimensionless", "Minimum dip-to-upward-swing ratio."),
+        ("MONO_ERR_RATIO_MAX", "r_err,max", "dimensionless", "Instrumental uncertainty spike threshold."),
+        ("CAUSTIC_DCHI2_MIN", "Δχ²_caust,min", "dimensionless", "Minimum delta chi-squared for caustic anomaly."),
+        ("CAUSTIC_RUN_POINTS_MIN", "N_caust,min", "points", "Minimum contiguous 3-sigma caustic run length."),
+    ],
+    "model_scope": {
+        "implemented": [
+            "Orbit-gap segmented median detrending with ramp trimming and flare clipping.",
+            "Box Least Squares (BLS) periodogram search with SDE scoring.",
+            "Hierarchical false-positive vetting (odd/even parity, box sharpness, baseline flatness, gap-epoch veto, secondary eclipse, centroid shift, companion radius).",
+            "Stage D (SIMBAD/VSX), Stage E1 (ExoFOP-TESS), and Stage E2 (multi-sector repeatability) cross-matching.",
+            "Analytic Paczynski PSPL baseline fitting and residual caustic anomaly detection.",
+        ],
+        "unmodeled": [
+            "Physical Mandel-Agol limb-darkened ingress/egress transit model fitting.",
+            "Transit timing variation (TTV) dynamical N-body modeling.",
+            "Pixel-level difference-imaging centroid fitting beyond catalog MOM_CENTR1/2.",
+            "Bayesian stellar-density eccentricity priors and joint multi-planet MCMC sampling.",
+        ],
+    },
+}
+
 
 # ---------------------------------------------------------------------
 # NAME: Median Flux Normalization
@@ -101,8 +407,8 @@ def clean_tess_outliers_and_gaps(t, f, err):
     e_s = err[order]
 
     # Step 2: Build mask rejecting points within 0.25 d (6 h) of sector edges or gaps
-    edge_margin_d = 0.25
-    gap_threshold_d = 0.20
+    edge_margin_d = EDGE_MARGIN_DAYS
+    gap_threshold_d = GAP_THRESHOLD_DAYS
     keep_mask = np.ones(n, dtype=bool)
 
     t_start_edge = float(t_s[0]) + edge_margin_d
@@ -129,12 +435,12 @@ def clean_tess_outliers_and_gaps(t, f, err):
     # Step 3: Clip 5-sigma upward outliers caused by flares or thruster dumps
     med_f = float(np.median(f_gap))
     mad_raw = float(np.median(np.abs(f_gap - med_f)))
-    mad_f = (1.4826 * mad_raw)
+    mad_f = (MAD_SCALE_FACTOR * mad_raw)
     if mad_f <= config.TOLERANCE_ZERO:
         mad_f = float(np.std(f_gap))
 
     if mad_f > config.TOLERANCE_ZERO:
-        upper_cap = (med_f + (5.0 * mad_f))
+        upper_cap = (med_f + (OUTLIER_SIGMA_MAX * mad_f))
         upward_keep = (f_gap <= upper_cap)
     else:
         upward_keep = np.ones(len(t_gap), dtype=bool)
@@ -143,7 +449,7 @@ def clean_tess_outliers_and_gaps(t, f, err):
     m_len = len(t_gap)
     glitch_keep = np.ones(m_len, dtype=bool)
     if mad_f > config.TOLERANCE_ZERO and m_len >= 3:
-        spike_floor = (med_f - (6.0 * mad_f))
+        spike_floor = (med_f - (GLITCH_SIGMA_MIN * mad_f))
         neighbor_tol = (2.5 * mad_f)
         for i in range(1, m_len - 1):
             is_deep = (f_gap[i] < spike_floor)
@@ -449,7 +755,7 @@ def check_odd_even_metrics(t, f, period, t0, dur):
     else:
         diff_sigma = 0.0
 
-    if diff_sigma <= config.ODD_EVEN_SIGMA_MAX and oe_ratio >= 0.65:
+    if diff_sigma <= config.ODD_EVEN_SIGMA_MAX and oe_ratio >= OE_RATIO_MIN:
         is_valid = True
     else:
         is_valid = False
@@ -725,10 +1031,10 @@ def detrend_tess_orbit_segments(
     t,
     flux_raw,
     flux_err_raw,
-    gap_days=0.3,
-    trim_days=0.35,
-    min_trim_dur=1.2,
-    kernel_size=101
+    gap_days=DETREND_GAP_DAYS,
+    trim_days=DETREND_TRIM_DAYS,
+    min_trim_dur=DETREND_MIN_TRIM_DUR_DAYS,
+    kernel_size=DETREND_KERNEL_SIZE
 ):
     t_arr = np.asarray(t, dtype=np.float64)
     f_arr = np.asarray(flux_raw, dtype=np.float64)
@@ -861,9 +1167,9 @@ def detrend_tess_orbit_segments(
 # ---------------------------------------------------------------------
 def trim_pre_bls_edges_and_gaps(
     t,
-    trim_days=0.15,
-    gap_days=0.25,
-    min_span_days=10.0,
+    trim_days=PRE_BLS_TRIM_DAYS,
+    gap_days=PRE_BLS_GAP_DAYS,
+    min_span_days=PRE_BLS_MIN_SPAN_DAYS,
     min_points=None
 ):
     t_arr = np.asarray(t, dtype=np.float64)
@@ -917,9 +1223,9 @@ def check_gap_artifact_vetoes(
     period,
     t0,
     gap_edges,
-    gap_tol_days=0.35,
+    gap_tol_days=GAP_VETO_TOL_DAYS,
     min_wing_pts=10,
-    min_wing_ratio=0.35
+    min_wing_ratio=WING_RATIO_MIN
 ):
     t_arr = np.asarray(t, dtype=np.float64)
     p_val = float(period)
@@ -945,7 +1251,7 @@ def check_gap_artifact_vetoes(
                 if min_dist <= float(gap_tol_days):
                     n_near_gap = (n_near_gap + 1)
 
-        if n_epochs > 0 and (float(n_near_gap) / float(n_epochs)) > 0.50:
+        if n_epochs > 0 and (float(n_near_gap) / float(n_epochs)) > GAP_VETO_FRAC_MAX:
             return True, "gap_epoch_overlap"
 
     shifted = (t_arr - t0_val) + (0.5 * p_val)
@@ -1051,7 +1357,7 @@ def calc_companion_radius_rjup(depth, rstar_rsun):
         return 0.0
 
     # Step 2: Compute companion-to-star radius ratio and convert solar to Jupiter radii
-    rjup_per_rsun = 9.73116
+    rjup_per_rsun = RJUP_PER_RSUN
     radius_ratio = math.sqrt(float(depth))
     r_comp_rsun = (float(rstar_rsun) * radius_ratio)
     r_comp_rjup = (r_comp_rsun * rjup_per_rsun)
@@ -1593,7 +1899,7 @@ def check_baseline_flatness(t, f, period, t0, dur, depth):
     else:
         asymmetry = 10.0
 
-    if flat_snr >= 1.5 and asymmetry >= 1.8:
+    if flat_snr >= FLATNESS_SNR_MIN and asymmetry >= FLATNESS_ASYM_MIN:
         is_flat = True
     else:
         is_flat = False
@@ -1955,7 +2261,7 @@ def detect_caustic_anomaly(t, f, err, pspl_params):
     run_points = int(run_info["points"])
 
     # Step 4: Flag planetary anomaly candidate using calibrated lab limits
-    if delta_chi2 >= 500.0 and run_points >= 5:
+    if delta_chi2 >= CAUSTIC_DCHI2_MIN and run_points >= CAUSTIC_RUN_POINTS_MIN:
         is_anomaly = True
     else:
         is_anomaly = False

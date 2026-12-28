@@ -1055,6 +1055,9 @@ def resolve_dataset_id(mode, sector=0, dataset_url="", dataset_source="", datase
     if clean_mode == "microlensing":
         return "roman_vbbl_bench"
 
+    if clean_mode == "candidates":
+        return "saved_candidates"
+
     if clean_mode == "ogle":
         yr_m = re.search(r"/(\d{4})/ews\.html", clean_url, re.IGNORECASE)
         if yr_m:

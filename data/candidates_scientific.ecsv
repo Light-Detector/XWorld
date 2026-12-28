@@ -18,10 +18,73 @@
 # - {name: decision, datatype: string}
 # - {name: image_path, datatype: string}
 # - {name: fits_path, datatype: string}
-target ra dec t0_days period_days depth duration_days sde oe_ratio box_sharpness mono_snr teff_k rstar_rsun scan_mode decision image_path fits_path
-TIC_259377017_TOI_270.01 68.416 -51.956 2119.714 5.6601 0.00346 0.062 20.11 1.0 1.0 0.0 0.0 0.0 sibling rejected_alias TIC_259377017_TOI_270.01.png hlsp_exo_tic_259377017_toi_270.01.fits
-TIC_987654321 271.8281 -28.459 1.2498 3.52 0.00969 0.102 16.96 1.0 1.341 24.76 5778.0 1.0 offline planet_candidate TIC_987654321.png hlsp_exo_tic_987654321.fits
-ROMAN_SIM_001 268.9102 -28.1122 -0.0005 12.033 6.38604 1.1042 194.91 1.0 1.0 194.91 0.0 0.0 microlensing microlensing_anomaly ROMAN_SIM_001.png hlsp_exo_roman_sim_001.fits
-TIC_13971092 305.7779 38.821 2797.9288 0.9479 0.00019 0.142 7.15 0.672 0.861 0.0 10244.0 11.784 sector no_transit TIC_13971092.png hlsp_exo_tic_13971092.fits
-TIC_14200511 305.9349 37.4764 2797.543 0.8065 0.00847 0.226 10.25 0.941 1.606 18.59 0.0 0.0 sector rejected_variable TIC_14200511.png hlsp_exo_tic_14200511.fits
-TIC_307210830_TOI_175.01 124.5318 -68.313 2070.589 10.5306 0.00073 0.142 7.7 1.0 0.706 0.0 3429.0 0.314 sibling rejected_variable TIC_307210830_TOI_175.01.png hlsp_exo_tic_307210830_toi_175.01.fits
+# - {name: r_comp_rjup, datatype: float64, unit: jupiterRad}
+# - {name: secondary_snr, datatype: float64}
+# - {name: centroid_sigma, datatype: float64}
+# - {name: simbad_type, datatype: string}
+# - {name: vsx_type, datatype: string}
+# - {name: exofop_status, datatype: string}
+# - {name: multisector_status, datatype: string}
+# - {name: extra_sectors_checked, datatype: int64}
+# - {name: hlsp_source, datatype: string}
+target ra dec t0_days period_days depth duration_days sde oe_ratio box_sharpness mono_snr teff_k rstar_rsun scan_mode decision image_path fits_path r_comp_rjup secondary_snr centroid_sigma simbad_type vsx_type exofop_status multisector_status extra_sectors_checked hlsp_source
+OGLE-2026-BLG-0929 270.9942 -28.6396 2461334.9823 27.951 4.9759 0.0 1.77 1.0 1.0 1.77 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0929.png none.fits 0.0 0.0 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0928 269.8796 -29.3537 2458337.9227 445.8024 0.9463 0.0 3.33 1.0 1.0 3.33 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0928.png none.fits 0.0 0.0 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0927 269.243 -38.1401 2461340.3412 129.0961 0.3589 0.0 2.41 1.0 1.0 2.41 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0927.png none.fits 0.0 1.22 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0926 267.877 -31.7372 2461314.3843 25.9647 6.5162 0.0 1.82 1.0 1.0 1.82 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0926.png none.fits 0.0 0.0 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0925 273.6399 -28.786 2461273.3721 33.0208 0.2314 0.0 2.58 1.0 1.0 2.58 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0925.png none.fits 0.0 1.71 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0924 270.3961 -29.8366 2461315.5635 36.9515 0.311 0.0 1.27 1.0 1.0 1.27 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0924.png none.fits 0.0 1.27 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0923 271.2354 -28.4684 2461343.6022 499.95 9.1578 0.0 6.6 1.0 1.0 6.6 0.0 0.0 ogle microlensing_parallax_anomaly permanent/ogle/OGLE-2026-BLG-0923.png permanent/ogle/hlsp_exo_ogle-2026-blg-0923.fits 0.0 3.65 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0922 270.6076 -28.8898 2461338.415 220.7392 0.4164 0.0 4.28 1.0 1.0 4.28 0.0 0.0 ogle microlensing_parallax_anomaly permanent/ogle/OGLE-2026-BLG-0922.png permanent/ogle/hlsp_exo_ogle-2026-blg-0922.fits 0.0 4.28 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0921 270.4848 -29.2306 2461327.4104 38.0503 3.6132 0.0 2.05 1.0 1.0 2.05 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0921.png none.fits 0.0 1.45 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0920 270.9854 -26.7898 2461349.0857 124.1676 5.6865 0.0 3.58 1.0 1.0 3.58 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0920.png none.fits 0.0 3.58 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0919 270.3274 -27.1977 2461323.8722 12.9291 3.5415 0.0 0.9 1.0 1.0 0.9 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0919.png none.fits 0.0 0.0 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0918 269.61 -29.4163 2461355.6619 28.0328 0.5248 0.0 2.95 1.0 1.0 2.95 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0918.png none.fits 0.0 1.31 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0917 270.0349 -28.1715 2461340.8348 17.0252 1.6424 0.0 1.8 1.0 1.0 1.8 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0917.png none.fits 0.0 0.94 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0916 268.2021 -29.1254 2461323.961 17.0645 0.4846 0.0 0.99 1.0 1.0 0.99 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0916.png none.fits 0.0 0.0 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0915 260.7167 -29.1262 2461365.3015 117.0664 0.1652 0.0 2.61 1.0 1.0 2.61 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0915.png none.fits 0.0 2.61 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0914 256.7716 -37.646 2461254.2403 240.6558 0.0955 0.0 2.53 1.0 1.0 2.53 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0914.png none.fits 0.0 1.81 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0913 262.4865 -40.8015 2461227.247 168.4351 1.3378 0.0 1.92 1.0 1.0 1.92 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0913.png none.fits 0.0 1.74 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0912 256.9137 -34.6142 2461251.447 499.95 0.4022 0.0 2.75 1.0 1.0 2.75 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0912.png none.fits 0.0 2.75 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0911 264.5983 -34.0466 2461233.696 19.5337 0.4296 0.0 2.03 1.0 1.0 2.03 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0911.png none.fits 0.0 1.86 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0910 274.9263 -30.9222 2461241.5976 34.9837 7.6298 0.0 2.58 1.0 1.0 2.58 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0910.png none.fits 0.0 0.61 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0909 265.0439 -26.7588 2461233.2874 14.7999 1.379 0.0 3.18 1.0 1.0 3.18 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0909.png none.fits 0.0 1.68 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0908 268.0545 -23.5186 2461235.7709 7.1564 0.2729 0.0 1.26 1.0 1.0 1.26 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0908.png none.fits 0.0 1.26 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0907 266.051 -22.435 2461243.1669 126.1985 0.1471 0.0 2.96 1.0 1.0 2.96 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0907.png none.fits 0.0 2.73 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0906 262.5409 -28.3847 2461231.7855 499.95 2.3327 0.0 3.19 1.0 1.0 3.19 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0906.png none.fits 0.0 3.19 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0905 276.2119 -22.9784 2461256.8733 70.8228 0.3428 0.0 1.75 1.0 1.0 1.75 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0905.png none.fits 0.0 1.13 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0904 269.2402 -36.4879 2461232.5828 7.2258 5.5223 0.0 9.48 1.0 1.0 9.48 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0904.png none.fits 0.0 0.45 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0903 267.5052 -32.643 2461233.171 78.6779 0.8958 0.0 3.73 1.0 1.0 3.73 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0903.png none.fits 0.0 1.97 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0902 274.7199 -24.6451 2461232.5245 12.6613 3.0588 0.0 1.6 1.0 1.0 1.6 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0902.png none.fits 0.0 1.6 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0901 271.7653 -26.9676 2461233.6966 7.0506 1.1125 0.0 2.22 1.0 1.0 2.22 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0901.png none.fits 0.0 2.22 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0900 270.1201 -29.7991 2461299.9769 162.6164 0.1814 0.0 3.25 1.0 1.0 3.25 0.0 0.0 ogle microlensing_parallax_anomaly permanent/ogle/OGLE-2026-BLG-0900.png permanent/ogle/hlsp_exo_ogle-2026-blg-0900.fits 0.0 2.53 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0899 268.923 -29.6895 2461233.406 6.282 0.957 0.0 3.34 1.0 1.0 3.34 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0899.png none.fits 0.0 2.26 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0898 268.923 -29.6896 2461233.4786 5.3105 0.5248 0.0 3.83 1.0 1.0 3.83 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0898.png none.fits 0.0 3.83 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0897 269.1483 -28.1057 2461222.6817 15.5707 0.423 0.0 3.0 1.0 1.0 3.0 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0897.png none.fits 0.0 2.83 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0896 267.303 -29.723 2461244.4643 37.2422 1.0361 0.0 2.91 1.0 1.0 2.91 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0896.png none.fits 0.0 2.86 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0895 268.5292 -29.8893 2461235.3707 53.186 0.2871 0.0 3.93 1.0 1.0 3.93 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0895.png none.fits 0.0 2.8 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0894 268.056 -28.5288 2461237.9548 499.95 2.4135 0.0 4.52 1.0 1.0 4.52 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0894.png none.fits 0.0 4.52 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0893 260.2815 -28.9154 2461246.5483 61.1468 6.3282 0.0 1.64 1.0 1.0 1.64 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0893.png none.fits 0.0 1.33 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0892 259.663 -29.3828 2461234.2061 16.5053 1.2243 0.0 1.23 1.0 1.0 1.23 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0892.png none.fits 0.0 0.82 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0891 260.1252 -28.3738 2461227.003 59.4147 3.1077 0.0 0.99 1.0 1.0 0.99 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0891.png none.fits 0.0 0.88 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0890 257.1542 -31.6939 2461417.0841 208.3679 0.188 0.0 1.99 1.0 1.0 1.99 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0890.png none.fits 0.0 1.76 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0889 254.8428 -34.0057 2461318.1392 140.4168 0.6173 0.0 2.53 1.0 1.0 2.53 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0889.png none.fits 0.0 2.0 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0888 268.7154 -16.3315 2461309.874 51.5248 4.425 0.0 2.32 1.0 1.0 2.32 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0888.png none.fits 0.0 2.32 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0887 268.8832 -16.3245 2461255.3794 499.95 1.694 0.0 2.02 1.0 1.0 2.02 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0887.png none.fits 0.0 2.02 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0886 267.9295 -17.1695 2461232.4299 45.0556 1.7466 0.0 3.4 1.0 1.0 3.4 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0886.png none.fits 0.0 1.13 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0885 265.2622 -27.808 2461222.4937 11.868 0.189 0.0 2.35 1.0 1.0 2.35 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0885.png none.fits 0.0 1.56 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0884 264.6267 -33.6929 2461220.4206 10.2768 3.1002 0.0 1.83 1.0 1.0 1.83 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0884.png none.fits 0.0 1.18 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0883 266.2886 -32.9762 2461334.1498 319.4766 0.4362 0.0 2.25 1.0 1.0 2.25 0.0 0.0 ogle microlensing_parallax_anomaly permanent/ogle/OGLE-2026-BLG-0883.png permanent/ogle/hlsp_exo_ogle-2026-blg-0883.fits 0.0 2.23 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0882 266.6559 -33.0143 2461267.6082 157.6186 0.1945 0.0 2.76 1.0 1.0 2.76 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0882.png none.fits 0.0 1.96 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0881 263.5779 -29.7502 2461235.3564 21.4678 0.9751 0.0 2.06 1.0 1.0 2.06 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0881.png none.fits 0.0 2.06 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0880 263.3716 -30.4563 2461234.9562 173.3219 2.8441 0.0 3.18 1.0 1.0 3.18 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0880.png none.fits 0.0 2.15 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0879 263.5638 -28.8768 2461239.5136 19.3742 1.1399 0.0 2.45 1.0 1.0 2.45 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0879.png none.fits 0.0 2.45 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0878 263.6371 -28.7431 2461221.5112 18.1173 2.5547 0.0 5.54 1.0 1.0 5.54 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0878.png none.fits 0.0 2.01 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0877 268.633 -21.0116 2461229.9298 14.1001 5.6742 0.0 2.01 1.0 1.0 2.01 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0877.png none.fits 0.0 1.83 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0876 267.2919 -23.0919 2461223.2618 47.1792 0.6634 0.0 1.85 1.0 1.0 1.85 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0876.png none.fits 0.0 1.85 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0875 267.2275 -23.2784 2461222.678 25.0735 1.3933 0.0 3.17 1.0 1.0 3.17 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0875.png none.fits 0.0 3.17 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0874 267.8427 -23.2634 2461225.9532 16.4915 17.1552 0.0 2.63 1.0 1.0 2.63 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0874.png none.fits 0.0 2.63 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0873 267.6085 -21.1106 2461262.5159 36.2486 0.1695 0.0 2.21 1.0 1.0 2.21 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0873.png none.fits 0.0 2.15 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0872 266.5194 -23.6041 2461230.0862 18.1566 0.4322 0.0 1.91 1.0 1.0 1.91 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0872.png none.fits 0.0 1.91 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0871 265.9013 -21.9804 2461225.2678 36.5516 0.311 0.0 2.63 1.0 1.0 2.63 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0871.png none.fits 0.0 2.63 0.0 skipped skipped skipped skipped 0 OGLE
+OGLE-2026-BLG-0870 265.921 -20.5513 2461248.0333 76.7741 0.2012 0.0 2.02 1.0 1.0 2.02 0.0 0.0 ogle pspl_normal temp/OGLE-2026-BLG-0870.png none.fits 0.0 2.02 0.0 skipped skipped skipped skipped 0 OGLE

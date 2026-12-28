@@ -30,7 +30,8 @@ except ImportError:
 
 LAST_OGLE_ERROR = ""
 LAST_MAST_ERROR = ""
-LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
+_LAST_PARSED_MAG_REF = None
+LAST_OGLE_QUALITY = {"seeing": None, "sky": None, "mag_ref": None}
 
 EXOFOP_TOI_CSV_URL = "https://exofop.ipac.caltech.edu/tess/download_toi.php?sort=toi&output=csv"
 NASA_TAP_TOI_CSV_URL = (
@@ -1030,9 +1031,11 @@ def get_last_ogle_error():
 
 
 def clear_last_ogle_quality():
-    # Clear cached OGLE seeing and sky arrays before a new target fetch.
+    # Clear cached OGLE seeing, sky, and reference magnitude before a new target fetch.
     global LAST_OGLE_QUALITY
-    LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
+    global _LAST_PARSED_MAG_REF
+    _LAST_PARSED_MAG_REF = None
+    LAST_OGLE_QUALITY = {"seeing": None, "sky": None, "mag_ref": None}
 
 
 def get_last_ogle_quality():
@@ -4467,7 +4470,9 @@ def parse_ogle_photometry_with_quality(raw_text):
     mag_arr = mag_arr[order]
     merr_arr = merr_arr[order]
 
+    global _LAST_PARSED_MAG_REF
     mag_ref = float(np.median(mag_arr))
+    _LAST_PARSED_MAG_REF = mag_ref
     flux_arr = np.power(10.0, (-0.4 * (mag_arr - mag_ref)))
     flux_err = flux_arr * 0.921034 * merr_arr
 
@@ -4502,7 +4507,9 @@ def parse_ogle_photometry(raw_text):
 def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False, extra_urls=None):
     global LAST_OGLE_ERROR
     global LAST_OGLE_QUALITY
-    LAST_OGLE_QUALITY = {"seeing": None, "sky": None}
+    global _LAST_PARSED_MAG_REF
+    _LAST_PARSED_MAG_REF = None
+    LAST_OGLE_QUALITY = {"seeing": None, "sky": None, "mag_ref": None}
     if offline:
         return None, None, None, None, None
     urls_to_try = []
@@ -4544,7 +4551,7 @@ def fetch_ogle_photometry_with_quality(phot_url, alt_phot_url="", offline=False,
                 hjd, flx, ferr, see_arr, sky_arr = parse_ogle_photometry_with_quality(out_txt)
                 if hjd is not None:
                     LAST_OGLE_ERROR = ""
-                    LAST_OGLE_QUALITY = {"seeing": see_arr, "sky": sky_arr}
+                    LAST_OGLE_QUALITY = {"seeing": see_arr, "sky": sky_arr, "mag_ref": _LAST_PARSED_MAG_REF}
                     return hjd, flx, ferr, see_arr, sky_arr
             err_msg = "rc=" + str(rc_phot) + ", http=" + str(http_code)
             phot_stderr = str(res_phot.get("stderr_error", "")).strip()

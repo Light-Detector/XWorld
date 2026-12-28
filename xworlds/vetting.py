@@ -7,6 +7,7 @@
 
 import os
 import math
+import json
 import html
 import base64
 
@@ -48,6 +49,7 @@ _POSITIVE_DECISION_TOKENS = (
     "monotransit_candidate",
     "microlensing_anomaly",
     "microlensing_wing_anomaly",
+    "microlensing_parallax_anomaly",
     "microlensing_ffp_candidate",
     "ffp_candidate",
     "anomaly_candidate"
@@ -178,7 +180,7 @@ def classify_candidate_bucket(record):
 
 
 def normalize_export_relpath(raw_path):
-    """Return safe relative path under exports/ (flat, permanent/, temp/) or empty string."""
+    """Return safe relative path under exports/ (flat, permanent/, permanent/<cat>/, temp/) or empty string."""
     clean = str(raw_path or "").strip().replace("\\", "/")
     while clean.startswith("/"):
         clean = clean[1:]
@@ -199,6 +201,11 @@ def normalize_export_relpath(raw_path):
         if base_seg == "none.png" or base_seg == "none.fits":
             return ""
         return parts[0] + "/" + base_seg
+    if len(parts) == 3 and parts[0] == "permanent" and parts[1] in ("ogle", "tess", "simulated"):
+        base_seg = parts[2]
+        if base_seg == "none.png" or base_seg == "none.fits":
+            return ""
+        return "permanent/" + parts[1] + "/" + base_seg
     return ""
 
 
@@ -214,6 +221,76 @@ def resolve_safe_export_file(exports_dir, raw_path):
     if os.path.isfile(cand_real):
         return cand_real
     return ""
+
+
+def load_microlensing_meta_map(meta_path):
+    """Load per-target microlensing corner and sampler metadata dictionary."""
+    if not meta_path or not os.path.isfile(meta_path):
+        return {}
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f_in:
+            obj = json.load(f_in)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    return {}
+
+
+def save_microlensing_meta_entry(
+    meta_path,
+    target,
+    corner_path="",
+    sampler_used="",
+    logz=None,
+    logz_err=None,
+    reduced_chi2=None,
+    auto_z=None,
+    dchi2_pie=None,
+    pien=None,
+    piee=None
+):
+    """Persist per-target corner_path, sampler_used, and fit metrics atomically without altering 26-col CSVs."""
+    clean_target = str(target).strip().replace(" ", "_")
+    if len(clean_target) == 0 or not meta_path:
+        return
+    data = load_microlensing_meta_map(meta_path)
+    if logz is not None:
+        logz_str = str(round(float(logz), 4))
+    else:
+        logz_str = ""
+    if logz_err is not None:
+        logz_err_str = str(round(float(logz_err), 4))
+    else:
+        logz_err_str = ""
+    entry_obj = {
+        "corner_path": str(corner_path).strip(),
+        "sampler_used": str(sampler_used).strip(),
+        "logz": logz_str,
+        "logz_err": logz_err_str
+    }
+    if reduced_chi2 is not None and math.isfinite(float(reduced_chi2)):
+        entry_obj["reduced_chi2"] = str(round(float(reduced_chi2), 3))
+    if auto_z is not None and math.isfinite(float(auto_z)):
+        entry_obj["auto_z"] = str(round(float(auto_z), 2))
+    if dchi2_pie is not None and math.isfinite(float(dchi2_pie)):
+        entry_obj["dchi2_pie"] = str(round(float(dchi2_pie), 1))
+    if pien is not None and math.isfinite(float(pien)):
+        entry_obj["pien"] = str(round(float(pien), 4))
+    if piee is not None and math.isfinite(float(piee)):
+        entry_obj["piee"] = str(round(float(piee), 4))
+    data[clean_target] = entry_obj
+    try:
+        abs_meta = os.path.abspath(meta_path)
+        parent_dir = os.path.dirname(abs_meta)
+        if len(parent_dir) > 0:
+            os.makedirs(parent_dir, exist_ok=True)
+        tmp_meta = abs_meta + ".tmp." + str(os.getpid())
+        with open(tmp_meta, "w", encoding="utf-8") as f_out:
+            json.dump(data, f_out, indent=2)
+        os.replace(tmp_meta, abs_meta)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------
@@ -349,8 +426,28 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
         else:
             teff_esc = "N/A"
         if is_micro:
-            extra_metrics_html = ""
-        else:
+            micro_parts = []
+            samp_raw = str(rec.get("sampler_used", "")).strip()
+            if len(samp_raw) > 0:
+                micro_parts.append(
+                    "<div class='metric-item'><span class='metric-label'>Sampler</span><span class='metric-val'>"
+                    + html.escape(samp_raw)
+                    + "</span></div>"
+                )
+            lnz_raw = str(rec.get("logz", "")).strip()
+            lnz_err_raw = str(rec.get("logz_err", "")).strip()
+            if len(lnz_raw) > 0:
+                if len(lnz_err_raw) > 0:
+                    lnz_disp = lnz_raw + " +/- " + lnz_err_raw
+                else:
+                    lnz_disp = lnz_raw
+                micro_parts.append(
+                    "<div class='metric-item'><span class='metric-label'>ln(Z)</span><span class='metric-val'>"
+                    + html.escape(lnz_disp)
+                    + "</span></div>"
+                )
+            extra_metrics_html = "".join(micro_parts)
+        if not is_micro:
             rcomp_num = _safe_float(rec.get("r_comp_rjup"), 0.0)
             if rcomp_num > 0.0:
                 rcomp_esc = html.escape(str(rec.get("r_comp_rjup", "0.0")))
@@ -371,7 +468,12 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
                 msec_disp = msec_raw
             msec_esc = html.escape(msec_disp)
             extra_metrics_html = (
-                "<div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>"
+                "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>"
+                + html.escape(str(rec.get("oe_ratio", "")))
+                + " | "
+                + html.escape(str(rec.get("box_sharpness", "")))
+                + "</span></div>"
+                + "<div class='metric-item'><span class='metric-label'>R_comp (Rjup)</span><span class='metric-val'>"
                 + rcomp_esc
                 + "</span></div>"
                 + "<div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>"
@@ -390,6 +492,23 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
         benchmark_html = ""
         if is_benchmark_target(target_raw):
             benchmark_html = "<span class='tag tag-benchmark'>Benchmark</span>"
+        tid_up = str(target_raw or "").strip().upper()
+        img_low = str(rec.get("image_path", "")).strip().lower().replace("\\", "/")
+        fits_low = str(rec.get("fits_path", "")).strip().lower().replace("\\", "/")
+        hlsp_up = str(rec.get("hlsp_source", "")).strip().upper()
+        is_sim_rec = (
+            tid_up.startswith("ROMAN_SIM_")
+            or tid_up.startswith("SIM_")
+            or tid_up.startswith("SYNTH_")
+            or ("_SIM_" in tid_up)
+            or (tid_up == "TIC_987654321")
+            or ("permanent/simulated/" in img_low)
+            or ("permanent/simulated/" in fits_low)
+            or (hlsp_up == "ROMAN")
+            or (mode_raw == "offline")
+        )
+        if is_sim_rec:
+            benchmark_html = benchmark_html + "<span class='tag tag-simulated'>SIMULATED</span>"
 
         links_html = ""
         if len(fits_html) > 0:
@@ -407,7 +526,6 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
             + "<div class='metric-item'><span class='metric-label'>" + lbl_d + "</span><span class='metric-val'>" + amp_text + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>" + lbl_dur + "</span><span class='metric-val'>" + dur_text + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>" + lbl_sig + "</span><span class='metric-val'>" + sig_val + "</span></div>"
-            + "<div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + html.escape(str(rec.get("oe_ratio", ""))) + " | " + html.escape(str(rec.get("box_sharpness", ""))) + "</span></div>"
             + extra_metrics_html
             + "<div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + src_esc + "</span></div>"
             + "<div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + html.escape(str(rec.get("ra", ""))) + ", " + html.escape(str(rec.get("dec", ""))) + "</span></div>"
@@ -466,6 +584,7 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
     .tag-known { background: #1f6feb33; color: #79c0ff; }
     .tag-rejected { background: #da363333; color: #f85149; }
     .tag-benchmark { background: #6e40c933; color: #d2a8ff; border: 1px solid #6e40c9; }
+    .tag-simulated { background: #1f6feb33; color: #79c0ff; border: 1px solid #388bfd; }
     .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; font-size: 12px; margin-bottom: 10px; }
     .metric-item { background: #0d1117; border: 1px solid #21262d; border-radius: 4px; padding: 5px 7px; }
     .metric-label { color: #8b949e; font-size: 10px; display: block; }

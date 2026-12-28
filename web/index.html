@@ -120,6 +120,10 @@
       font-size: 13px;
       width: 100%;
     }
+    .field select:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
     .check-row {
       display: flex;
       align-items: center;
@@ -285,6 +289,7 @@
     .tag-known { background: #1f6feb33; color: #79c0ff; }
     .tag-rejected { background: #da363333; color: #f85149; }
     .tag-benchmark { background: #6e40c933; color: #d2a8ff; border: 1px solid #6e40c9; }
+    .tag-simulated { background: #1f6feb33; color: #79c0ff; border: 1px solid #388bfd; }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -311,13 +316,102 @@
     }
     .card-links {
       display: flex;
+      flex-wrap: wrap;
       gap: 12px;
       font-size: 12px;
+    }
+    .plot-toggle-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .plot-toggle-btn {
+      background: #21262d;
+      color: #58a6ff;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      min-height: 34px;
+      cursor: pointer;
+    }
+    .plot-toggle-btn[data-view="corner"] {
+      background: #1f6feb;
+      color: #ffffff;
+      border-color: #1f6feb;
     }
     .file-link {
       color: #58a6ff;
       text-decoration: none;
       font-weight: 600;
+    }
+    .fits-summary {
+      cursor: pointer;
+      list-style: none;
+      margin-bottom: 0;
+    }
+    .fits-controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0;
+      align-items: center;
+    }
+    .fits-controls-row select {
+      flex: 1 1 130px;
+      min-height: 36px;
+      font-size: 13px;
+    }
+    .fits-canvas-wrap {
+      position: relative;
+      width: 100%;
+      background: #010409;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    .fits-canvas {
+      display: block;
+      width: 100%;
+      height: 240px;
+      touch-action: none;
+      cursor: crosshair;
+    }
+    .fits-table-wrap {
+      max-height: 260px;
+      overflow: auto;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      background: #010409;
+    }
+    .fits-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    .fits-table th, .fits-table td {
+      padding: 4px 6px;
+      border-bottom: 1px solid #21262d;
+      text-align: left;
+      white-space: nowrap;
+    }
+    .fits-table th {
+      position: sticky;
+      top: 0;
+      background: #161b22;
+      color: #79c0ff;
+    }
+    .fits-headers-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+      max-height: 260px;
+      overflow-y: auto;
     }
     @media (min-width: 720px) {
       .cards-list {
@@ -347,7 +441,30 @@
           <option value="faint">Faint Star 1D HLSP Hunter (QLP / TGLC)</option>
           <option value="microlensing">Roman-Cadence Microlensing Anomaly Engine</option>
           <option value="ogle">Live OGLE Bulge Microlensing Hunter (EWS)</option>
+          <option value="candidates">Saved Candidates (Re-Vet / Demo)</option>
         </select>
+      </div>
+
+      <div class="field" id="candidate-type-field" style="display:none">
+        <label for="candidate-type">Candidate Type</label>
+        <select id="candidate-type">
+          <option value="ogle" selected>OGLE Microlensing (Permanent)</option>
+          <option value="tess">TESS Transits (Permanent)</option>
+          <option value="simulated">Simulated / Test Data</option>
+        </select>
+      </div>
+
+      <div class="field" id="ml-sampler-field">
+        <label for="ml-sampler">Microlensing Sampler</label>
+        <select id="ml-sampler" disabled>
+          <option value="emcee" selected>emcee MCMC (Fast)</option>
+          <option value="nested">Nested Sampling (dynesty)</option>
+        </select>
+      </div>
+
+      <div class="field" id="target-filter-field" style="display:none">
+        <label for="target-filter">Target Filter (Optional)</label>
+        <input id="target-filter" type="text" placeholder="All saved, or e.g. OGLE-2026-BLG-0920">
       </div>
 
       <div class="field">
@@ -407,6 +524,7 @@
 
       <div class="btn-row">
         <button class="btn btn-muted" type="button" onclick="clearCards()">Clear Cards</button>
+        <button class="btn btn-muted" type="button" onclick="clearNegativeCards()">Clear Negatives</button>
         <button class="btn" type="button" onclick="restoreCards()">Restore Cards</button>
         <button class="btn btn-muted" type="button" onclick="refreshAll()">Refresh</button>
       </div>
@@ -428,6 +546,49 @@
       </div>
       <pre id="worker-log" class="log-box">Loading worker telemetry...</pre>
     </div>
+
+    <details class="panel" id="fits-inspector-panel">
+      <summary class="panel-title fits-summary">Saved FITS Inspector (<span id="fits-total-count">0</span>)</summary>
+      <div class="fits-controls-row">
+        <select id="fits-category-select" aria-label="FITS Category">
+          <option value="all">All Categories</option>
+          <option value="ogle">ogle</option>
+          <option value="tess">tess</option>
+          <option value="simulated">simulated</option>
+        </select>
+        <select id="fits-file-select" aria-label="Saved FITS File">
+          <option value="">No saved FITS files</option>
+        </select>
+        <button id="fits-refresh-btn" class="btn-sm" type="button" onclick="loadFitsList()">Refresh</button>
+      </div>
+      <div id="fits-view-tabs" class="tabs-bar" role="tablist">
+        <button class="tab-btn active" data-fits-tab="plot" type="button" onclick="setFitsInspectorTab('plot', this)">Interactive Plot</button>
+        <button class="tab-btn" data-fits-tab="images" type="button" onclick="setFitsInspectorTab('images', this)">Saved PNG / Corner</button>
+        <button class="tab-btn" data-fits-tab="headers" type="button" onclick="setFitsInspectorTab('headers', this)">FITS Headers</button>
+        <button class="tab-btn" data-fits-tab="table" type="button" onclick="setFitsInspectorTab('table', this)">Raw Data Table (50 rows)</button>
+      </div>
+      <div class="log-header-row">
+        <span id="fits-status-text" class="log-title">Select a FITS file to inspect.</span>
+        <div class="log-actions">
+          <button id="fits-reset-zoom-btn" class="btn-sm" type="button" onclick="resetFitsZoom()">Reset Zoom</button>
+          <a id="fits-download-link" class="btn-sm file-link" href="#" style="display:none;">Download FITS</a>
+        </div>
+      </div>
+      <div id="fits-plot-pane">
+        <div class="fits-canvas-wrap">
+          <canvas id="fits-canvas" class="fits-canvas"></canvas>
+        </div>
+      </div>
+      <div id="fits-images-pane" style="display:none;">
+        <p class="subtitle">No matching PNG preview for selected FITS file.</p>
+      </div>
+      <div id="fits-headers-pane" style="display:none;">
+        <p class="subtitle">No FITS headers loaded.</p>
+      </div>
+      <div id="fits-table-pane" style="display:none;">
+        <p class="subtitle">No table rows loaded.</p>
+      </div>
+    </details>
 
     <div class="panel">
       <h2 class="panel-title">Discovery Candidates (<span id="cand-count">0</span>)</h2>
@@ -466,6 +627,7 @@
       if (mVal === "sibling") { return "exofop_all_tois"; }
       if (mVal === "microlensing") { return "roman_vbbl_bench"; }
       if (mVal === "ogle") { return "ogle_live_2026"; }
+      if (mVal === "candidates") { return "saved_candidates"; }
       if (mVal === "faint") { return "qlp_104"; }
       return "spoc_108";
     }
@@ -545,12 +707,45 @@
       }
     }
 
+    function syncModeDependentFields() {
+      var modeEl = document.getElementById("scan-mode");
+      var curMode = modeEl ? modeEl.value : "sibling";
+      var ctypeEl = document.getElementById("candidate-type");
+      var curCtype = ctypeEl ? String(ctypeEl.value || "ogle").trim().toLowerCase() : "ogle";
+      var ctypeField = document.getElementById("candidate-type-field");
+      if (ctypeField && ctypeField.style) {
+        ctypeField.style.display = (curMode === "candidates") ? "" : "none";
+      }
+      var showSampler = (curMode === "ogle" || (curMode === "candidates" && (curCtype === "ogle" || curCtype === "simulated")));
+      var samplerField = document.getElementById("ml-sampler-field");
+      if (samplerField && samplerField.style) {
+        samplerField.style.display = showSampler ? "" : "none";
+      }
+      var samplerEl = document.getElementById("ml-sampler");
+      if (samplerEl) {
+        samplerEl.disabled = !showSampler;
+      }
+      var filterField = document.getElementById("target-filter-field");
+      if (filterField && filterField.style) {
+        filterField.style.display = (curMode === "candidates") ? "" : "none";
+      }
+    }
+    window.syncModeDependentFields = syncModeDependentFields;
+
     function populateDatasetDropdown(preserveSelection, preferredUrl, preferredSector) {
       var modeEl = document.getElementById("scan-mode");
       var dsEl = document.getElementById("datasetSelect");
       if (!modeEl || !dsEl) { return; }
 
       var opts = catalogOptions[modeEl.value] || [];
+      if (modeEl.value === "candidates" && opts.length === 0) {
+        opts = [{
+          id: "saved_candidates",
+          label: "Saved Permanent Exports & ECSV/CSV Archive",
+          url: "local://data/exports/permanent",
+          sector: 0
+        }];
+      }
       var prevVal = dsEl.value;
       dsEl.innerHTML = "";
 
@@ -623,6 +818,19 @@
       }
       if (st.custom_url !== undefined) { document.getElementById("custom-url").value = st.custom_url; }
       if (st.offline !== undefined) { document.getElementById("scan-offline").checked = Boolean(st.offline); }
+      if (st.ml_sampler !== undefined && document.getElementById("ml-sampler")) {
+        document.getElementById("ml-sampler").value = (st.ml_sampler === "nested") ? "nested" : "emcee";
+      }
+      if (st.candidate_type !== undefined && document.getElementById("candidate-type")) {
+        var stCtype = String(st.candidate_type || "ogle").trim().toLowerCase();
+        if (stCtype === "ogle" || stCtype === "tess" || stCtype === "simulated") {
+          document.getElementById("candidate-type").value = stCtype;
+        }
+      }
+      if (st.target_filter !== undefined && document.getElementById("target-filter")) {
+        document.getElementById("target-filter").value = String(st.target_filter || "");
+      }
+      syncModeDependentFields();
       if (catalogOptions[modeSel.value]) {
         populateDatasetDropdown(false, st.dataset_url || "", st.sector);
         var dsIdInit = resolveCurrentDatasetId();
@@ -739,7 +947,14 @@
           }
           populateDatasetDropdown(false, "", null);
           applySavedOffsetForSelection();
+          syncModeDependentFields();
           renderSyncStatusBanner(catalogOptions);
+        });
+      }
+      var ctypeEl = document.getElementById("candidate-type");
+      if (ctypeEl) {
+        ctypeEl.addEventListener("change", function() {
+          syncModeDependentFields();
         });
       }
       var offEl = document.getElementById("scan-offline");
@@ -766,6 +981,7 @@
           renderSyncStatusBanner(catalogOptions);
         });
       }
+      syncModeDependentFields();
     })();
 
     function escapeHtml(text) {
@@ -811,6 +1027,9 @@
         window.saveScanFormToStorage();
       }
 
+      var samplerEl = document.getElementById("ml-sampler");
+      var ctypeEl = document.getElementById("candidate-type");
+      var filterEl = document.getElementById("target-filter");
       var payload = {
         mode: mode,
         sector: sector,
@@ -822,8 +1041,14 @@
         order: orderVal,
         skip_scanned: skipScanned,
         custom_url: customUrl,
-        offline: offline
+        offline: offline,
+        ml_sampler: samplerEl ? (samplerEl.value || "emcee") : "emcee",
+        candidate_type: ctypeEl ? (ctypeEl.value || "ogle") : "ogle",
+        target_filter: filterEl ? String(filterEl.value || "").trim() : ""
       };
+      if (typeof window.buildScanPayload === "function") {
+        payload = window.buildScanPayload(payload);
+      }
 
       fetch("/api/scan", {
         method: "POST",
@@ -874,6 +1099,12 @@
 
     function clearCards() {
       fetch("/api/clear")
+        .then(function() { refreshAll(); })
+        .catch(function() {});
+    }
+
+    function clearNegativeCards() {
+      fetch("/api/clear_negatives")
         .then(function() { refreshAll(); })
         .catch(function() {});
     }
@@ -1012,6 +1243,7 @@
       var positiveDecisions = {
         "planet_candidate": true, "sibling_candidate": true, "monotransit_candidate": true,
         "microlensing_anomaly": true, "microlensing_wing_anomaly": true,
+        "microlensing_parallax_anomaly": true,
         "microlensing_ffp_candidate": true, "ffp_candidate": true, "anomaly_candidate": true
       };
       var unsureDecisions = {
@@ -1094,6 +1326,10 @@
       for (var i = 0; i < Math.min(filtered.length, maxCards); i++) {
         var item = filtered[i].rec;
         var bucket = filtered[i].bucket;
+        if (typeof window.buildCandidateCardHtml === "function") {
+          htmlOut += window.buildCandidateCardHtml(item, bucket);
+          continue;
+        }
         var dec = item.decision || "";
         var scanMode = item.scan_mode || "";
         var cardClass = "card";
@@ -1161,11 +1397,11 @@
         htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDepth + "</span><span class='metric-val'>" + depthDisplay + "</span></div>";
         htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblDur + "</span><span class='metric-val'>" + durDisplay + "</span></div>";
         htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblSig + "</span><span class='metric-val'>" + sigDisplay + "</span></div>";
-        htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
         var srcVal = (item.hlsp_source && item.hlsp_source !== "") ? item.hlsp_source : "none";
         var teffNum = parseFloat(item.teff_k);
         var teffVal = (!isNaN(teffNum) && teffNum > 0.0) ? String(item.teff_k) : "N/A";
         if (!isMicro) {
+          htmlOut += "    <div class='metric-item'><span class='metric-label'>O/E Ratio | Sharp</span><span class='metric-val'>" + escapeHtml(item.oe_ratio) + " | " + escapeHtml(item.box_sharpness) + "</span></div>";
           var rCompRaw = (item.r_comp_rjup !== undefined && item.r_comp_rjup !== "") ? item.r_comp_rjup : "0.0";
           var rCompNum = parseFloat(rCompRaw);
           var rCompVal = (!isNaN(rCompNum) && rCompNum > 0.0) ? String(rCompRaw) : "N/A";
@@ -1179,6 +1415,28 @@
           htmlOut += "    <div class='metric-item'><span class='metric-label'>SIMBAD / VSX</span><span class='metric-val'>" + escapeHtml(simbadVal + " / " + vsxVal) + "</span></div>";
           htmlOut += "    <div class='metric-item'><span class='metric-label'>ExoFOP</span><span class='metric-val'>" + escapeHtml(exoFopVal) + "</span></div>";
           htmlOut += "    <div class='metric-item'><span class='metric-label'>Multi-Sector</span><span class='metric-val'>" + escapeHtml(msecDisplay) + "</span></div>";
+        } else {
+          var sampRaw = (item.sampler_used && item.sampler_used !== "") ? String(item.sampler_used).trim() : "";
+          if (sampRaw) {
+            var sampLabel = (sampRaw === "nested") ? "dynesty Nested" : "emcee MCMC";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>Sampler</span><span class='metric-val'>" + escapeHtml(sampLabel) + "</span></div>";
+          }
+          var lnzRaw = (item.logz !== undefined && item.logz !== null) ? String(item.logz).trim() : "";
+          var lnzErrRaw = (item.logz_err !== undefined && item.logz_err !== null) ? String(item.logz_err).trim() : "";
+          if (lnzRaw !== "") {
+            var lnzDisplay = lnzErrRaw !== "" ? (lnzRaw + " ± " + lnzErrRaw) : lnzRaw;
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>ln(Z)</span><span class='metric-val'>" + escapeHtml(lnzDisplay) + "</span></div>";
+          }
+          var rchi2Raw = (item.reduced_chi2 !== undefined && item.reduced_chi2 !== null) ? String(item.reduced_chi2).trim() : "";
+          if (rchi2Raw !== "") {
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>chi2 / dof</span><span class='metric-val'>" + escapeHtml(rchi2Raw) + "</span></div>";
+          }
+          var dpieRaw = (item.dchi2_pie !== undefined && item.dchi2_pie !== null) ? String(item.dchi2_pie).trim() : "";
+          if (dpieRaw !== "" && parseFloat(dpieRaw) >= 25.0) {
+            var pieN = (item.pien !== undefined && item.pien !== null) ? String(item.pien).trim() : "0";
+            var pieE = (item.piee !== undefined && item.piee !== null) ? String(item.piee).trim() : "0";
+            htmlOut += "    <div class='metric-item'><span class='metric-label'>Parallax piE (dChi2)</span><span class='metric-val'>" + escapeHtml("(" + pieN + ", " + pieE + ") | " + dpieRaw) + "</span></div>";
+          }
         }
         htmlOut += "    <div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + escapeHtml(srcVal) + "</span></div>";
         htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeHtml(item.ra) + ", " + escapeHtml(item.dec) + "</span></div>";
@@ -1187,6 +1445,7 @@
 
         var rawImgPath = (item.image_path !== undefined && item.image_path !== null) ? String(item.image_path).trim() : "";
         var rawFitsPath = (item.fits_path !== undefined && item.fits_path !== null) ? String(item.fits_path).trim() : "";
+        var rawCornerPath = (item.corner_path !== undefined && item.corner_path !== null) ? String(item.corner_path).trim() : "";
         var imgBase = rawImgPath.split("/").pop().toLowerCase();
         var fitsBase = rawFitsPath.split("/").pop().toLowerCase();
         var showImg = (typeof window.hasValidExportImagePath === "function")
@@ -1195,8 +1454,14 @@
         var showFits = (typeof window.hasValidExportFitsPath === "function")
           ? window.hasValidExportFitsPath(rawFitsPath)
           : (rawFitsPath !== "" && fitsBase !== "none.fits");
+        var showCorner = isMicro && (
+          (typeof window.hasValidExportImagePath === "function")
+            ? window.hasValidExportImagePath(rawCornerPath)
+            : (rawCornerPath !== "" && rawCornerPath.toLowerCase().indexOf("none.png") < 0)
+        );
         var imgUrl = "";
         var fitsUrl = "";
+        var cornerUrl = "";
         if (showImg) {
           imgUrl = (typeof window.buildExportAssetUrl === "function")
             ? window.buildExportAssetUrl(rawImgPath)
@@ -1207,17 +1472,31 @@
             ? window.buildExportAssetUrl(rawFitsPath)
             : ("/exports/" + rawFitsPath.split("/").map(encodeURIComponent).join("/"));
         }
+        if (showCorner) {
+          cornerUrl = (typeof window.buildExportAssetUrl === "function")
+            ? window.buildExportAssetUrl(rawCornerPath)
+            : ("/exports/" + rawCornerPath.split("/").map(encodeURIComponent).join("/"));
+        }
+
+        if (showImg && imgUrl && showCorner && cornerUrl) {
+          htmlOut += "  <div class='plot-toggle-bar'>";
+          htmlOut += "    <button type='button' class='plot-toggle-btn' data-view='lightcurve' data-lc-url='" + escapeHtml(imgUrl) + "' data-corner-url='" + escapeHtml(cornerUrl) + "' onclick='if (typeof window.toggleCardPlotView === \"function\") { window.toggleCardPlotView(this); }'>Lightcurve | Corner</button>";
+          htmlOut += "  </div>";
+        }
 
         if (showImg && imgUrl) {
-          htmlOut += "  <a href='" + escapeHtml(imgUrl) + "' target='_blank'>";
+          htmlOut += "  <a class='plot-link' href='" + escapeHtml(imgUrl) + "' target='_blank'>";
           htmlOut += "    <img class='plot-img' src='" + escapeHtml(imgUrl) + "' alt='Diagnostic Plot' loading='lazy'>";
           htmlOut += "  </a>";
         }
 
-        if ((showImg && imgUrl) || (showFits && fitsUrl)) {
+        if ((showImg && imgUrl) || (showFits && fitsUrl) || (showCorner && cornerUrl)) {
           htmlOut += "  <div class='card-links'>";
           if (showImg && imgUrl) {
-            htmlOut += "    <a class='file-link' href='" + escapeHtml(imgUrl) + "' target='_blank'>View Plot</a>";
+            htmlOut += "    <a class='file-link view-plot-link' href='" + escapeHtml(imgUrl) + "' target='_blank'>View Plot</a>";
+          }
+          if (showCorner && cornerUrl) {
+            htmlOut += "    <a class='file-link' href='" + escapeHtml(cornerUrl) + "' target='_blank'>View Corner</a>";
           }
           if (showFits && fitsUrl) {
             htmlOut += "    <a class='file-link' href='" + escapeHtml(fitsUrl) + "'>Download FITS</a>";

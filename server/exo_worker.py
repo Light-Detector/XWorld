@@ -80,10 +80,17 @@ def build_output_paths(output_dir):
 
     # Step 2: Create output and export tier directories safely
     paths["permanent_dir"] = os.path.join(paths["exports_dir"], "permanent")
+    paths["permanent_ogle_dir"] = os.path.join(paths["permanent_dir"], "ogle")
+    paths["permanent_tess_dir"] = os.path.join(paths["permanent_dir"], "tess")
+    paths["permanent_simulated_dir"] = os.path.join(paths["permanent_dir"], "simulated")
     paths["temp_dir"] = os.path.join(paths["exports_dir"], "temp")
+    paths["microlensing_meta_json"] = os.path.join(paths["data_dir"], "microlensing_meta.json")
     os.makedirs(paths["data_dir"], exist_ok=True)
     os.makedirs(paths["exports_dir"], exist_ok=True)
     os.makedirs(paths["permanent_dir"], exist_ok=True)
+    os.makedirs(paths["permanent_ogle_dir"], exist_ok=True)
+    os.makedirs(paths["permanent_tess_dir"], exist_ok=True)
+    os.makedirs(paths["permanent_simulated_dir"], exist_ok=True)
     os.makedirs(paths["temp_dir"], exist_ok=True)
 
     return paths
@@ -404,17 +411,198 @@ def _remove_export_file_if_present(file_path):
 
 
 def _resolve_tier_dirs(output_paths):
-    """Return ensured permanent/ and temp/ directory paths inside exports_dir."""
+    """Return ensured permanent/ (with ogle, tess, simulated subdirs) and temp/ paths."""
     exports_dir = output_paths["exports_dir"]
     perm_dir = output_paths.get("permanent_dir", os.path.join(exports_dir, "permanent"))
     temp_dir = output_paths.get("temp_dir", os.path.join(exports_dir, "temp"))
     os.makedirs(exports_dir, exist_ok=True)
     os.makedirs(perm_dir, exist_ok=True)
+    for sub_name in config.PERMANENT_SUBDIRS:
+        os.makedirs(os.path.join(perm_dir, sub_name), exist_ok=True)
     os.makedirs(temp_dir, exist_ok=True)
     return exports_dir, perm_dir, temp_dir
 
 
-def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
+def _is_truthy_sim_card(raw_val):
+    if isinstance(raw_val, bool):
+        return raw_val
+    clean_s = str(raw_val or "").strip().upper()
+    return clean_s in ("1", "TRUE", "T", "YES", "Y", "SIMULATED", "SYNTHETIC", "SIM", "MOCK")
+
+
+def classify_saved_target(target_id, fits_path=None, row_meta=None):
+    """Classify target into permanent category ('ogle'|'tess'|'simulated'), data_kind, and is_simulated."""
+    tid = str(target_id or "").strip()
+    upper_tid = tid.upper()
+    if isinstance(row_meta, dict):
+        meta_dict = row_meta
+    else:
+        meta_dict = {}
+
+    tel_vals = []
+    mission_vals = []
+    scanmode_vals = []
+    hlsp_vals = []
+    creator_vals = []
+    dispos_vals = []
+    col_names = set()
+    hdr_sim_flag = False
+
+    def _collect_meta_tokens(src_dict):
+        nonlocal hdr_sim_flag
+        if not isinstance(src_dict, dict):
+            return
+        for k_tel in ("telescop", "TELESCOP"):
+            v = str(src_dict.get(k_tel, "")).strip().upper()
+            if v:
+                tel_vals.append(v)
+        for k_mis in ("mission", "MISSION"):
+            v = str(src_dict.get(k_mis, "")).strip().upper()
+            if v:
+                mission_vals.append(v)
+        for k_sm in ("scan_mode", "scanmode", "SCANMODE"):
+            v = str(src_dict.get(k_sm, "")).strip().upper()
+            if v:
+                scanmode_vals.append(v)
+        for k_hl in ("hlsp_source", "HLSP_SRC", "HLSPSRC"):
+            v = str(src_dict.get(k_hl, "")).strip().upper()
+            if v:
+                hlsp_vals.append(v)
+        for k_cr in ("creator", "CREATOR"):
+            v = str(src_dict.get(k_cr, "")).strip().upper()
+            if v:
+                creator_vals.append(v)
+        for k_dp in ("decision", "dispos", "DISPOS"):
+            v = str(src_dict.get(k_dp, "")).strip().upper()
+            if v:
+                dispos_vals.append(v)
+        for k_sim in ("is_simulated", "simulated", "SIMULATED", "SIMULAT", "SIMULATE", "SYNTHETIC", "SYNTH", "IS_SIM"):
+            if k_sim in src_dict and _is_truthy_sim_card(src_dict.get(k_sim)):
+                hdr_sim_flag = True
+
+    _collect_meta_tokens(meta_dict)
+    if isinstance(meta_dict.get("fits_info"), dict):
+        _collect_meta_tokens(meta_dict.get("fits_info"))
+
+    if fits_path and isinstance(fits_path, str) and os.path.isfile(fits_path):
+        try:
+            import astropy.io.fits as fits
+            with fits.open(fits_path) as hdul:
+                hdrs = [hdul[0].header]
+                if len(hdul) > 1:
+                    hdrs.append(hdul[1].header)
+                    if hdul[1].data is not None and hdul[1].data.names:
+                        for cname in hdul[1].data.names:
+                            col_names.add(str(cname).strip().upper())
+                for hdr in hdrs:
+                    for key_n in ("TELESCOP", "MISSION", "SCANMODE", "HLSP_SRC", "HLSPSRC", "CREATOR", "DISPOS"):
+                        val_s = str(hdr.get(key_n, "")).strip().upper()
+                        if val_s:
+                            if key_n == "TELESCOP":
+                                tel_vals.append(val_s)
+                            elif key_n == "MISSION":
+                                mission_vals.append(val_s)
+                            elif key_n == "SCANMODE":
+                                scanmode_vals.append(val_s)
+                            elif key_n in ("HLSP_SRC", "HLSPSRC"):
+                                hlsp_vals.append(val_s)
+                            elif key_n == "CREATOR":
+                                creator_vals.append(val_s)
+                            elif key_n == "DISPOS":
+                                dispos_vals.append(val_s)
+                    for sim_key in ("SIMULATED", "SIMULAT", "SIMULATE", "SYNTHETIC", "SYNTH", "IS_SIM"):
+                        if sim_key in hdr and _is_truthy_sim_card(hdr.get(sim_key)):
+                            hdr_sim_flag = True
+                    if not upper_tid:
+                        obj_s = str(hdr.get("OBJECT", "")).strip().upper()
+                        if obj_s and obj_s != "UNKNOWN":
+                            upper_tid = obj_s.replace(" ", "_")
+        except Exception:
+            pass
+
+    all_tokens = tel_vals + mission_vals + scanmode_vals + hlsp_vals + creator_vals
+    is_sim_id = (
+        upper_tid.startswith("ROMAN_SIM")
+        or upper_tid.startswith("SIM_")
+        or upper_tid.startswith("SYNTH_")
+        or ("_SIM_" in upper_tid)
+        or (upper_tid in ("TIC_987654321", "987654321"))
+        or upper_tid.startswith("TIC_987654321_")
+    )
+    is_sim_hdr_tok = False
+    for tok in all_tokens:
+        if (
+            ("SIMULAT" in tok)
+            or ("SYNTH" in tok)
+            or ("MOCK" in tok)
+            or ("ROMAN_SIM" in tok)
+            or (tok in ("OFFLINE", "SIMULATED", "SYNTHETIC"))
+        ):
+            is_sim_hdr_tok = True
+            break
+
+    if ("ROMAN" in tel_vals) or ("ROMAN" in mission_vals) or ("ROMAN" in hlsp_vals):
+        is_sim_hdr_tok = True
+
+    is_simulated = bool(hdr_sim_flag or is_sim_id or is_sim_hdr_tok)
+
+    # Derive data_kind ('microlensing' or 'transit') from headers, columns, and ID prefix
+    micro_tokens = ("OGLE", "ROMAN", "MICROLENSING", "KMTNET", "MOA", "PRIME")
+    transit_tokens = ("TESS", "SPOC", "QLP", "TGLC", "KEPLER", "K2", "SIBLING", "SECTOR", "FAINT", "TRANSIT")
+    hdr_only_tokens = tel_vals + mission_vals + scanmode_vals + hlsp_vals
+
+    has_micro_hdr = False
+    has_transit_hdr = False
+    for tok in hdr_only_tokens:
+        for mt in micro_tokens:
+            if mt in tok:
+                has_micro_hdr = True
+                break
+        for tt in transit_tokens:
+            if tt in tok:
+                has_transit_hdr = True
+                break
+
+    has_micro_cols = bool({"TIME_REL_D", "MAGNIFICATION", "PSPL_MODEL"} & col_names)
+    has_transit_cols = bool({"TIME_BTJD", "FLUX_NORM", "FLUX_DETRENDED"} & col_names)
+    has_micro_disp = False
+    has_transit_disp = False
+    for d in dispos_vals:
+        if ("MICROLENS" in d) or ("PSPL" in d) or ("FFP" in d):
+            has_micro_disp = True
+        if ("PLANET" in d) or ("SIBLING" in d) or ("TRANSIT" in d):
+            has_transit_disp = True
+
+    if has_micro_cols or (has_micro_hdr and not has_transit_hdr):
+        data_kind = "microlensing"
+    elif has_transit_cols or (has_transit_hdr and not has_micro_hdr):
+        data_kind = "transit"
+    elif upper_tid.startswith("OGLE") or upper_tid.startswith("ROMAN"):
+        data_kind = "microlensing"
+    elif upper_tid.startswith("TIC_") or upper_tid.startswith("GAIA_"):
+        data_kind = "transit"
+    elif has_micro_disp:
+        data_kind = "microlensing"
+    elif has_transit_disp:
+        data_kind = "transit"
+    else:
+        data_kind = "transit"
+
+    if is_simulated:
+        category = "simulated"
+    elif data_kind == "microlensing":
+        category = "ogle"
+    else:
+        category = "tess"
+
+    return {
+        "category": category,
+        "data_kind": data_kind,
+        "is_simulated": is_simulated,
+    }
+
+
+def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d, protect_permanent=False):
     # Step 1: Skip records already demoted or non-permanent/non-candidate
     if rec.get("demoted", False):
         return
@@ -444,13 +632,17 @@ def reclassify_batch_instrumental(rec, output_paths, log_path, epoch_diff_d):
         temp_png_path = os.path.join(temp_dir, png_base)
         try:
             if os.path.abspath(old_png_path) != os.path.abspath(temp_png_path):
-                shutil.move(old_png_path, temp_png_path)
+                if protect_permanent:
+                    shutil.copy2(old_png_path, temp_png_path)
+                else:
+                    shutil.move(old_png_path, temp_png_path)
             new_png_rel = "temp/" + png_base
             new_png_path = temp_png_path
         except OSError:
             new_png_rel = old_png_name
             new_png_path = old_png_path
-    _remove_export_file_if_present(old_fits_path)
+    if not protect_permanent:
+        _remove_export_file_if_present(old_fits_path)
     rec["png_name"] = new_png_rel
     rec["fits_name"] = "none.fits"
     rec["png_path"] = new_png_path
@@ -766,7 +958,8 @@ def evaluate_transit_signal(
     scan_mode="transit",
     batch_mono_records=None,
     offline=False,
-    hlsp_source="SPOC"
+    hlsp_source="SPOC",
+    protect_permanent=False
 ):
     # Step 1: Detrend and normalize each continuous TESS orbit segment independently
     t_start = time.time()
@@ -1242,6 +1435,25 @@ def evaluate_transit_signal(
     png_file = safe_tag + ".png"
     is_perm = is_permanent_export_decision(decision)
 
+    src_hlsp_cls = str(meta.get("hlsp_source", hlsp_source)).strip()
+    if len(src_hlsp_cls) == 0:
+        src_hlsp_cls = str(hlsp_source).strip()
+    if len(src_hlsp_cls) == 0:
+        src_hlsp_cls = "SPOC"
+    cls_info = classify_saved_target(
+        target_id,
+        None,
+        {
+            "scan_mode": scan_mode,
+            "hlsp_source": src_hlsp_cls,
+            "telescop": "TESS",
+            "is_simulated": bool(meta.get("is_simulated", False)) or (scan_mode == "offline"),
+        }
+    )
+    sub_cat = cls_info["category"]
+    if sub_cat not in config.PERMANENT_SUBDIRS:
+        sub_cat = "tess"
+
     if best_p > config.TOLERANCE_ZERO:
         folded = np.mod((t_work - best_t0) + (0.5 * best_p), best_p) - (0.5 * best_p)
         phase_hr = (folded * 24.0)
@@ -1249,8 +1461,10 @@ def evaluate_transit_signal(
         phase_hr = np.zeros_like(t_work, dtype=np.float64)
 
     if is_perm:
-        png_name = "permanent/" + png_file
-        png_path = os.path.join(perm_dir, png_file)
+        perm_sub_dir = os.path.join(perm_dir, sub_cat)
+        os.makedirs(perm_sub_dir, exist_ok=True)
+        png_name = "permanent/" + sub_cat + "/" + png_file
+        png_path = os.path.join(perm_sub_dir, png_file)
     else:
         png_name = "temp/" + png_file
         png_path = os.path.join(temp_dir, png_file)
@@ -1275,46 +1489,57 @@ def evaluate_transit_signal(
     fits_name = "none.fits"
     fits_path = ""
     if is_perm:
-        # Step 10: Write standardized TESS FITS table inside permanent/ for Positives and Unsure
+        # Step 10: Write standardized TESS FITS table inside permanent/<category>/ for Positives and Unsure
+        perm_sub_dir = os.path.join(perm_dir, sub_cat)
+        os.makedirs(perm_sub_dir, exist_ok=True)
         fits_file = "hlsp_exo_" + safe_tag.lower() + ".fits"
-        fits_name = "permanent/" + fits_file
-        fits_path = os.path.join(perm_dir, fits_file)
-        tess_cards = {
-            "TICID": tic_num,
-            "SECTOR": sector_num,
-            "RA_OBJ": round(ra_deg, 6),
-            "DEC_OBJ": round(dec_deg, 6),
-            "TEFF": round(teff_k, 1),
-            "RAD": round(rstar_sun, 3),
-            "PERIOD": round(best_p, 6),
-            "T0_BTJD": round(best_t0, 6),
-            "DUR_HR": round((best_dur * 24.0), 3),
-            "DEPTHPPM": round((best_depth * 1000000.0), 1),
-            "SDE": round(best_sde, 3),
-            "OERATIO": round(oe_ratio, 4),
-            "SHARPNES": round(sharpness, 3),
-            "MONOSNR": round(mono_snr, 2),
-            "RCOMP_RJ": round(r_comp_rjup, 3),
-            "SECSNR": round(sec_snr, 2),
-            "CENTSIG": round(shift_sig, 2),
-            "SIMBAD": simbad_type,
-            "VSXTYPE": vsx_type,
-            "EXOFOP": exofop_status,
-            "MSECSTAT": multisector_status,
-            "XSECTORS": int(extra_sectors_checked),
-            "HLSPSRC": src_hlsp,
-            "DISPOS": decision
-        }
-        export_tools.save_transit_fits_table(
-            fits_path,
-            t_work,
-            f_work,
-            e_work,
-            detrended_work,
-            phase_hr,
-            target_id,
-            header_cards=tess_cards
-        )
+        fits_name = "permanent/" + sub_cat + "/" + fits_file
+        fits_path = os.path.join(perm_sub_dir, fits_file)
+        if protect_permanent and os.path.isfile(fits_path):
+            export_tools.update_fits_disposition_header(fits_path, decision)
+        else:
+            eff_scan_mode = str(scan_mode or "sector").strip().lower()
+            if eff_scan_mode in ("offline", "candidates", ""):
+                eff_scan_mode = "sector"
+            tess_cards = {
+                "TICID": tic_num,
+                "SECTOR": sector_num,
+                "RA_OBJ": round(ra_deg, 6),
+                "DEC_OBJ": round(dec_deg, 6),
+                "TEFF": round(teff_k, 1),
+                "RAD": round(rstar_sun, 3),
+                "PERIOD": round(best_p, 6),
+                "T0_BTJD": round(best_t0, 6),
+                "DUR_HR": round((best_dur * 24.0), 3),
+                "DEPTHPPM": round((best_depth * 1000000.0), 1),
+                "SDE": round(best_sde, 3),
+                "OERATIO": round(oe_ratio, 4),
+                "SHARPNES": round(sharpness, 3),
+                "MONOSNR": round(mono_snr, 2),
+                "RCOMP_RJ": round(r_comp_rjup, 3),
+                "SECSNR": round(sec_snr, 2),
+                "CENTSIG": round(shift_sig, 2),
+                "SIMBAD": simbad_type,
+                "VSXTYPE": vsx_type,
+                "EXOFOP": exofop_status,
+                "MSECSTAT": multisector_status,
+                "XSECTORS": int(extra_sectors_checked),
+                "HLSPSRC": src_hlsp,
+                "SCANMODE": eff_scan_mode,
+                "DISPOS": decision
+            }
+            if cls_info["is_simulated"]:
+                tess_cards["SIMULAT"] = True
+            export_tools.save_transit_fits_table(
+                fits_path,
+                t_work,
+                f_work,
+                e_work,
+                detrended_work,
+                phase_hr,
+                target_id,
+                header_cards=tess_cards
+            )
 
     # Step 11: Update deduplicated 26-column CSV and ECSV catalogs
     export_tools.save_candidates_csv_row(
@@ -1764,7 +1989,8 @@ def scan_toi_siblings(
                     "teff": entry.get("teff", 0.0),
                     "rstar": entry.get("rstar", 0.0),
                     "sector": 1,
-                    "ticid": entry["tid"]
+                    "ticid": entry["tid"],
+                    "is_simulated": True
                 }
                 mask_list = [{"toi": toi_id, "period": p_b, "epoch": t0_b, "duration": dur_b}]
             else:
@@ -2046,9 +2272,10 @@ def scan_sector_targets(
                     "teff": 5778.0,
                     "rstar": 1.0,
                     "sector": sector,
-                    "ticid": 987654321
+                    "ticid": 987654321,
+                    "is_simulated": True
                 }
-                active_mode = "offline"
+                active_mode = "sector"
             else:
                 if item.get("source", "") != "custom_url":
                     is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
@@ -2329,11 +2556,12 @@ def scan_faint_hlsp_targets(
                     "rstar": 0.72,
                     "sector": actual_sec,
                     "ticid": 5114860,
-                    "hlsp_source": hlsp_src
+                    "hlsp_source": hlsp_src,
+                    "is_simulated": True
                 }
                 if tic_id == "TIC_UNKNOWN":
                     tic_id = "TIC_5114860"
-                active_mode = "offline"
+                active_mode = "faint"
             else:
                 if tic_id.startswith("TIC_") and item.get("source", "") != "custom_url":
                     is_novel = data_fetch.check_nasa_tap_novelty(tic_id)
@@ -2544,13 +2772,21 @@ def scan_microlensing_targets(targets_count, output_paths, offline=False):
             + "s)"
         )
 
-        # Step 5: Export 3-panel plot and Roman FITS table into permanent/ or temp/
+        # Step 5: Export 3-panel plot and Roman FITS table into permanent/simulated/ or temp/
         _, perm_dir, temp_dir = _resolve_tier_dirs(output_paths)
         png_file = event_id + ".png"
         is_perm_mic = is_permanent_export_decision(decision)
+        cls_info = classify_saved_target(
+            event_id,
+            None,
+            {"scan_mode": "microlensing", "hlsp_source": "ROMAN", "telescop": "ROMAN", "is_simulated": True}
+        )
+        sub_cat = cls_info["category"]
         if is_perm_mic:
-            png_name = "permanent/" + png_file
-            png_path = os.path.join(perm_dir, png_file)
+            perm_sub_dir = os.path.join(perm_dir, sub_cat)
+            os.makedirs(perm_sub_dir, exist_ok=True)
+            png_name = "permanent/" + sub_cat + "/" + png_file
+            png_path = os.path.join(perm_sub_dir, png_file)
         else:
             png_name = "temp/" + png_file
             png_path = os.path.join(temp_dir, png_file)
@@ -2569,9 +2805,11 @@ def scan_microlensing_targets(targets_count, output_paths, offline=False):
 
         fits_name = "none.fits"
         if is_perm_mic:
+            perm_sub_dir = os.path.join(perm_dir, sub_cat)
+            os.makedirs(perm_sub_dir, exist_ok=True)
             fits_file = "hlsp_exo_" + event_id.lower() + ".fits"
-            fits_name = "permanent/" + fits_file
-            fits_path = os.path.join(perm_dir, fits_file)
+            fits_name = "permanent/" + sub_cat + "/" + fits_file
+            fits_path = os.path.join(perm_sub_dir, fits_file)
             roman_cards = {
                 "OBJECT": event_id,
                 "RA_OBJ": 268.9102,
@@ -2585,6 +2823,8 @@ def scan_microlensing_targets(targets_count, output_paths, offline=False):
                 "ANOM_HR": round(anom_hours, 3),
                 "BASE_MAD": 1.0,
                 "ANOM_CHI2": round(float(delta_chi2), 2),
+                "SCANMODE": "microlensing",
+                "SIMULAT": True,
                 "DISPOS": decision
             }
             export_tools.save_microlensing_fits_table(
@@ -2656,6 +2896,359 @@ def scan_microlensing_targets(targets_count, output_paths, offline=False):
 #   output_paths  : Resolved output directory dictionary (dict)
 #   found_count   : Number of anomalous or FFP events flagged (integer)
 # ---------------------------------------------------------------------
+def _safe_worker_float(raw_val, default_val=0.0):
+    if raw_val is None:
+        return float(default_val)
+    try:
+        parsed = float(raw_val)
+    except Exception:
+        return float(default_val)
+    if not math.isfinite(parsed):
+        return float(default_val)
+    return parsed
+
+
+def _evaluate_and_export_microlensing(
+    event_id,
+    t_in,
+    f_in,
+    e_in,
+    output_paths,
+    ra_val=268.9102,
+    dec_val=-28.1122,
+    t0_guess=None,
+    u0_guess=None,
+    tE_guess=None,
+    fit_seed=42,
+    seeing=None,
+    sky=None,
+    fit_telescop="OGLE",
+    scan_mode="ogle",
+    ml_sampler="emcee",
+    protect_permanent=False,
+    is_simulated=None,
+    fit_profile="fast",
+    mag_ref=None
+):
+    log_path = output_paths["log_file"]
+    t_start = time.time()
+    clean_sampler = str(ml_sampler or "emcee").strip().lower()
+    if clean_sampler not in ("emcee", "nested"):
+        clean_sampler = "emcee"
+    clean_profile = str(fit_profile or "fast").strip().lower()
+    if clean_profile not in ("fast", "accurate"):
+        clean_profile = "fast"
+
+    if clean_sampler == "nested":
+        fit_res = microlensing_math.fit_pspl_nested(
+            t_in,
+            f_in,
+            e_in,
+            t0_init=t0_guess,
+            u0_init=u0_guess,
+            tE_init=tE_guess,
+            seed=fit_seed,
+            seeing=seeing,
+            sky=sky,
+            fit_profile=clean_profile,
+            ra_deg=ra_val,
+            dec_deg=dec_val
+        )
+    else:
+        fit_res = microlensing_math.fit_pspl_emcee(
+            t_in,
+            f_in,
+            e_in,
+            t0_init=t0_guess,
+            u0_init=u0_guess,
+            tE_init=tE_guess,
+            seed=fit_seed,
+            seeing=seeing,
+            sky=sky,
+            fit_profile=clean_profile,
+            ra_deg=ra_val,
+            dec_deg=dec_val
+        )
+
+    cls_res = microlensing_math.classify_microlensing_event(
+        fit_res["t_sorted"],
+        fit_res["flux_norm"],
+        fit_res["err_norm"],
+        fit_res,
+        fit_res["pspl_model"],
+        seeing=fit_res.get("seeing_sorted"),
+        sky=fit_res.get("sky_sorted")
+    )
+
+    decision = cls_res["decision"]
+    elapsed_s = round(time.time() - t_start, 2)
+    ram_mb = round(get_worker_ram_mb(), 2)
+    max_mag = float(fit_res["max_mag"])
+    amp_excess = max_mag - 1.0
+    max_sigma = float(max(cls_res["max_sigma"], cls_res["wing_max_sigma"]))
+    run_pts = int(max(cls_res["run_points"], cls_res["wing_run_points"]))
+    anom_days = float(cls_res["anom_duration_days"])
+    anom_hours = float(cls_res["anom_hours"])
+    k_mad = float(cls_res.get("base_mad", 1.0))
+    see_r_val = float(cls_res.get("see_r", 0.0))
+    reduced_chi2_val = float(fit_res.get("reduced_chi2", 0.0))
+    auto_z_val = float(cls_res.get("auto_z", 0.0))
+    dchi2_pie_val = float(fit_res.get("delta_chi2_parallax", 0.0))
+
+    sampler_used = str(fit_res.get("sampler_used", clean_sampler))
+    logz_val = fit_res.get("logz")
+    logz_err_val = fit_res.get("logz_err")
+
+    lnz_log_part = ""
+    if logz_val is not None and math.isfinite(float(logz_val)):
+        if logz_err_val is not None and math.isfinite(float(logz_err_val)):
+            lnz_log_part = " | lnZ=" + format(float(logz_val), ".2f") + "±" + format(float(logz_err_val), ".2f")
+        else:
+            lnz_log_part = " | lnZ=" + format(float(logz_val), ".2f")
+
+    see_log_part = ""
+    if cls_res.get("has_seeing_data", False):
+        see_log_part = " | SeeR=" + format(see_r_val, "+.3f")
+
+    log_worker_event(
+        log_path,
+        event_id
+        + " -> "
+        + decision
+        + " | Tel="
+        + fit_telescop
+        + " | Sampler="
+        + sampler_used
+        + lnz_log_part
+        + " | tE="
+        + str(round(fit_res["tE_days"], 2))
+        + "+-"
+        + str(round(fit_res["tE_err"], 2))
+        + "d | u0="
+        + str(round(fit_res["u0"], 4))
+        + " | Chi2/dof="
+        + format(reduced_chi2_val, ".2f")
+        + " | AutoZ="
+        + format(auto_z_val, ".2f")
+        + " | dChi2_piE="
+        + format(dchi2_pie_val, ".1f")
+        + " | BaseMAD="
+        + format(k_mad, ".2f")
+        + see_log_part
+        + " | WingSig="
+        + str(round(cls_res["wing_max_sigma"], 2))
+        + " | PeakSig="
+        + str(round(max_sigma, 2))
+        + " | RAM="
+        + str(ram_mb)
+        + "MB ("
+        + str(elapsed_s)
+        + "s)"
+    )
+
+    safe_tag = event_id.replace(" ", "_").replace("/", "_")
+    _, perm_dir, temp_dir = _resolve_tier_dirs(output_paths)
+    png_file = safe_tag + ".png"
+    is_perm_ogle = is_permanent_export_decision(decision)
+    cls_meta_ml = {
+        "scan_mode": scan_mode,
+        "hlsp_source": fit_telescop,
+        "telescop": fit_telescop,
+    }
+    if is_simulated is not None:
+        cls_meta_ml["is_simulated"] = bool(is_simulated)
+    cls_info = classify_saved_target(event_id, None, cls_meta_ml)
+    sub_cat = cls_info["category"]
+    if sub_cat not in ("ogle", "simulated"):
+        if cls_info["is_simulated"]:
+            sub_cat = "simulated"
+        else:
+            sub_cat = "ogle"
+
+    if is_perm_ogle:
+        perm_sub_dir = os.path.join(perm_dir, sub_cat)
+        os.makedirs(perm_sub_dir, exist_ok=True)
+        tier_prefix = "permanent/" + sub_cat + "/"
+        tier_dir = perm_sub_dir
+    else:
+        tier_prefix = "temp/"
+        tier_dir = temp_dir
+
+    png_name = tier_prefix + png_file
+    png_path = os.path.join(tier_dir, png_file)
+
+    t_rel_d = fit_res["t_sorted"] - float(fit_res["t0_days"])
+    plot_params = {
+        "t0_days": fit_res["t0_days"],
+        "u0": fit_res["u0"],
+        "tE_days": fit_res["tE_days"],
+        "fs": fit_res.get("fs", 1.0),
+        "fb": fit_res.get("fb", 0.0),
+        "fs_frac": fit_res.get("fs_frac", 1.0),
+        "chi2_best": fit_res.get("chi2_best", 0.0),
+        "dof": fit_res.get("dof", 1),
+        "reduced_chi2": reduced_chi2_val,
+        "sampler_used": sampler_used,
+        "mag_ref": mag_ref,
+        "err_scale_k": fit_res.get("err_scale_k", 1.0),
+        "delta_chi2": cls_res["delta_chi2"],
+        "base_mad": k_mad,
+        "parallax_active": bool(fit_res.get("parallax_active", False)),
+        "piEN": fit_res.get("piEN", 0.0),
+        "piEE": fit_res.get("piEE", 0.0),
+        "delta_chi2_parallax": dchi2_pie_val,
+        "ra_deg": ra_val,
+        "dec_deg": dec_val,
+        "t0_par": fit_res.get("t0_par", fit_res["t0_days"]),
+        "u0_sign": fit_res.get("u0_sign", 1.0),
+        "static_t0_days": fit_res.get("static_t0_days"),
+        "static_u0": fit_res.get("static_u0"),
+        "static_tE_days": fit_res.get("static_tE_days"),
+        "static_fs": fit_res.get("static_fs"),
+        "static_fb": fit_res.get("static_fb"),
+        "source": fit_telescop
+    }
+    export_tools.save_microlensing_three_panel_plot(
+        fit_res["t_sorted"],
+        fit_res["flux_norm"],
+        fit_res["err_norm"],
+        fit_res["pspl_model"],
+        cls_res["resid_sigma"],
+        event_id,
+        decision,
+        png_path,
+        params=plot_params,
+        source=fit_telescop,
+        base_mad=k_mad
+    )
+
+    corner_name = ""
+    post_samples = fit_res.get("posterior_samples")
+    post_labels = fit_res.get("posterior_labels", ["t0 (d)", "tE (d)", "u0", "fs"])
+    if post_samples is not None and len(post_samples) >= 4:
+        corner_file = safe_tag + "_corner.png"
+        corner_abs = os.path.join(tier_dir, corner_file)
+        microlensing_math.save_posterior_corner_plot(
+            post_samples,
+            post_labels,
+            corner_abs,
+            event_id,
+            sampler_used=sampler_used,
+            logz=logz_val,
+            logz_err=logz_err_val
+        )
+        corner_name = tier_prefix + corner_file
+
+    fits_name = "none.fits"
+    if is_perm_ogle:
+        perm_sub_dir = os.path.join(perm_dir, sub_cat)
+        os.makedirs(perm_sub_dir, exist_ok=True)
+        fits_file = "hlsp_exo_" + safe_tag.lower() + ".fits"
+        fits_name = "permanent/" + sub_cat + "/" + fits_file
+        fits_path = os.path.join(perm_sub_dir, fits_file)
+        if protect_permanent and os.path.isfile(fits_path):
+            export_tools.update_fits_disposition_header(fits_path, decision)
+        else:
+            ogle_cards = {
+                "OBJECT": event_id,
+                "RA_OBJ": ra_val,
+                "DEC_OBJ": dec_val,
+                "T0_D": round(float(fit_res["t0_days"]), 5),
+                "TE_D": round(float(fit_res["tE_days"]), 4),
+                "U0": round(float(fit_res["u0"]), 5),
+                "MAX_MAG": round(max_mag, 4),
+                "MAX_SIG": round(max_sigma, 2),
+                "BASE_MAD": round(k_mad, 3),
+                "ANOM_CHI2": round(float(cls_res.get("anom_chi2", cls_res["delta_chi2"])), 2),
+                "ANOM_PTS": run_pts,
+                "ANOM_HR": round(anom_hours, 3),
+                "HLSPSRC": fit_telescop,
+                "SCANMODE": scan_mode,
+                "DISPOS": decision,
+                "SAMPLER": sampler_used,
+                "RCHI2": round(reduced_chi2_val, 3),
+                "AUTOZ": round(auto_z_val, 2),
+                "DCHI2PIE": round(dchi2_pie_val, 1)
+            }
+            if mag_ref is not None and math.isfinite(float(mag_ref)):
+                ogle_cards["MAG_REF"] = round(float(mag_ref), 4)
+            if fit_res.get("parallax_active", False):
+                ogle_cards["PIEN"] = round(float(fit_res.get("piEN", 0.0)), 4)
+                ogle_cards["PIEE"] = round(float(fit_res.get("piEE", 0.0)), 4)
+            if cls_info["is_simulated"]:
+                ogle_cards["SIMULAT"] = True
+            if logz_val is not None and math.isfinite(float(logz_val)):
+                ogle_cards["LOGZ"] = round(float(logz_val), 4)
+            if logz_err_val is not None and math.isfinite(float(logz_err_val)):
+                ogle_cards["LOGZERR"] = round(float(logz_err_val), 4)
+            export_tools.save_microlensing_fits_table(
+                fits_path,
+                t_rel_d,
+                fit_res["flux_norm"],
+                fit_res["err_norm"],
+                fit_res["pspl_model"],
+                cls_res["resid_sigma"],
+                event_id,
+                header_cards=ogle_cards,
+                telescop=fit_telescop
+            )
+
+    export_tools.save_candidates_csv_row(
+        output_paths["candidates_csv"],
+        event_id,
+        ra_val,
+        dec_val,
+        fit_res["t0_days"],
+        fit_res["tE_days"],
+        amp_excess,
+        anom_days,
+        max_sigma,
+        decision,
+        png_name,
+        fits_name,
+        oe_ratio=1.0,
+        box_sharpness=1.0,
+        mono_snr=max_sigma,
+        teff_k=0.0,
+        rstar_rsun=0.0,
+        scan_mode=scan_mode,
+        r_comp_rjup=0.0,
+        secondary_snr=cls_res["wing_max_sigma"],
+        centroid_sigma=0.0,
+        simbad_type="skipped",
+        vsx_type="skipped",
+        exofop_status="skipped",
+        multisector_status="skipped",
+        extra_sectors_checked=0,
+        hlsp_source=fit_telescop
+    )
+    export_tools.export_ecsv_catalog(
+        output_paths["candidates_csv"],
+        output_paths["candidates_ecsv"]
+    )
+    meta_json_path = output_paths.get(
+        "microlensing_meta_json",
+        os.path.join(output_paths["data_dir"], "microlensing_meta.json")
+    )
+    vetting.save_microlensing_meta_entry(
+        meta_json_path,
+        event_id,
+        corner_path=corner_name,
+        sampler_used=sampler_used,
+        logz=logz_val,
+        logz_err=logz_err_val,
+        reduced_chi2=reduced_chi2_val,
+        auto_z=auto_z_val,
+        dchi2_pie=dchi2_pie_val,
+        pien=fit_res.get("piEN"),
+        piee=fit_res.get("piEE")
+    )
+
+    del fit_res, cls_res
+    gc.collect()
+    return decision
+
+
 def scan_ogle_microlensing_targets(
     targets_count,
     custom_url,
@@ -2666,7 +3259,8 @@ def scan_ogle_microlensing_targets(
     order="reverse",
     skip_targets=None,
     skip_scanned=True,
-    scan_meta=None
+    scan_meta=None,
+    ml_sampler="emcee"
 ):
     # Step 1: Resolve custom URL, OGLE EWS batch with bounded refill, or offline benchmark
     from lab.demonstration.simulate import simulate_light_curve
@@ -2789,7 +3383,7 @@ def scan_ogle_microlensing_targets(
             )
             _log_queue_summary(log_path, skip_scanned, 0, len(alerts), prev_offset)
 
-        # Step 2: Fit each lensing curve with VBMicrolensing + emcee under mobile RAM/time caps
+        # Step 2: Fit each lensing curve with selected sampler under mobile RAM/time caps
         for item in alerts:
             if completed_count >= safe_targets or attempted_count >= max_attempts:
                 break
@@ -2818,9 +3412,9 @@ def scan_ogle_microlensing_targets(
                 extra_fields={"active_url": active_url}
             )
 
-            t_start = time.time()
             see_in = None
             sky_in = None
+            mag_ref_in = None
             if offline and ev_source == "roman_fallback":
                 raw_t, raw_f, raw_e, quality, _ = simulate_light_curve(
                     kind="planet",
@@ -2875,180 +3469,40 @@ def scan_ogle_microlensing_targets(
                 q_info = data_fetch.get_last_ogle_quality()
                 see_in = q_info.get("seeing")
                 sky_in = q_info.get("sky")
+                mag_ref_in = q_info.get("mag_ref")
                 fit_telescop = "OGLE"
 
-            fit_res = microlensing_math.fit_pspl_emcee(
+            ra_val = _safe_worker_float(item.get("ra", 268.9102), 268.9102)
+            dec_val = _safe_worker_float(item.get("dec", -28.1122), -28.1122)
+            if has_custom_url:
+                batch_fit_profile = "accurate"
+            else:
+                batch_fit_profile = "fast"
+            decision = _evaluate_and_export_microlensing(
+                event_id,
                 t_in,
                 f_in,
                 e_in,
-                t0_init=item.get("t0_guess", None),
-                u0_init=item.get("u0_guess", None),
-                tE_init=item.get("tE_guess", None),
-                seed=fit_seed,
+                output_paths,
+                ra_val=ra_val,
+                dec_val=dec_val,
+                t0_guess=item.get("t0_guess", None),
+                u0_guess=item.get("u0_guess", None),
+                tE_guess=item.get("tE_guess", None),
+                fit_seed=fit_seed,
                 seeing=see_in,
-                sky=sky_in
+                sky=sky_in,
+                fit_telescop=fit_telescop,
+                scan_mode="ogle",
+                ml_sampler=ml_sampler,
+                protect_permanent=False,
+                fit_profile=batch_fit_profile,
+                mag_ref=mag_ref_in
             )
-            cls_res = microlensing_math.classify_microlensing_event(
-                fit_res["t_sorted"],
-                fit_res["flux_norm"],
-                fit_res["err_norm"],
-                fit_res,
-                fit_res["pspl_model"],
-                seeing=fit_res.get("seeing_sorted"),
-                sky=fit_res.get("sky_sorted")
-            )
-
-            decision = cls_res["decision"]
-            if decision in ("microlensing_wing_anomaly", "ffp_candidate", "microlensing_anomaly"):
+            if decision in ("microlensing_wing_anomaly", "ffp_candidate", "microlensing_anomaly", "microlensing_parallax_anomaly"):
                 found_count = (found_count + 1)
 
-            elapsed_s = round(time.time() - t_start, 2)
-            ram_mb = round(get_worker_ram_mb(), 2)
-            max_mag = float(fit_res["max_mag"])
-            amp_excess = max_mag - 1.0
-            max_sigma = float(max(cls_res["max_sigma"], cls_res["wing_max_sigma"]))
-            run_pts = int(max(cls_res["run_points"], cls_res["wing_run_points"]))
-            anom_days = float(cls_res["anom_duration_days"])
-            anom_hours = float(cls_res["anom_hours"])
-            k_mad = float(cls_res.get("base_mad", 1.0))
-            see_r_val = float(cls_res.get("see_r", 0.0))
-
-            see_log_part = ""
-            if cls_res.get("has_seeing_data", False):
-                see_log_part = " | SeeR=" + format(see_r_val, "+.3f")
-
-            log_worker_event(
-                log_path,
-                event_id
-                + " -> "
-                + decision
-                + " | Tel="
-                + fit_telescop
-                + " | tE="
-                + str(round(fit_res["tE_days"], 2))
-                + "+-"
-                + str(round(fit_res["tE_err"], 2))
-                + "d | u0="
-                + str(round(fit_res["u0"], 4))
-                + " | BaseMAD="
-                + format(k_mad, ".2f")
-                + see_log_part
-                + " | WingSig="
-                + str(round(cls_res["wing_max_sigma"], 2))
-                + " | PeakSig="
-                + str(round(max_sigma, 2))
-                + " | RAM="
-                + str(ram_mb)
-                + "MB ("
-                + str(elapsed_s)
-                + "s)"
-            )
-
-            # Step 3: Export 3-panel plot and OGLE/ROMAN FITS into permanent/ or temp/
-            ra_val = float(item.get("ra", 268.9102))
-            dec_val = float(item.get("dec", -28.1122))
-            safe_tag = event_id.replace(" ", "_").replace("/", "_")
-            _, perm_dir, temp_dir = _resolve_tier_dirs(output_paths)
-            png_file = safe_tag + ".png"
-            is_perm_ogle = is_permanent_export_decision(decision)
-            if is_perm_ogle:
-                png_name = "permanent/" + png_file
-                png_path = os.path.join(perm_dir, png_file)
-            else:
-                png_name = "temp/" + png_file
-                png_path = os.path.join(temp_dir, png_file)
-
-            t_rel_d = fit_res["t_sorted"] - float(fit_res["t0_days"])
-            plot_params = {
-                "t0_days": 0.0,
-                "u0": fit_res["u0"],
-                "tE_days": fit_res["tE_days"],
-                "delta_chi2": cls_res["delta_chi2"],
-                "base_mad": k_mad,
-                "source": fit_telescop
-            }
-            export_tools.save_microlensing_three_panel_plot(
-                t_rel_d,
-                fit_res["flux_norm"],
-                fit_res["err_norm"],
-                fit_res["pspl_model"],
-                cls_res["resid_sigma"],
-                event_id,
-                decision,
-                png_path,
-                params=plot_params,
-                source=fit_telescop,
-                base_mad=k_mad
-            )
-
-            fits_name = "none.fits"
-            if is_perm_ogle:
-                fits_file = "hlsp_exo_" + safe_tag.lower() + ".fits"
-                fits_name = "permanent/" + fits_file
-                fits_path = os.path.join(perm_dir, fits_file)
-                ogle_cards = {
-                    "OBJECT": event_id,
-                    "RA_OBJ": ra_val,
-                    "DEC_OBJ": dec_val,
-                    "T0_D": round(float(fit_res["t0_days"]), 5),
-                    "TE_D": round(float(fit_res["tE_days"]), 4),
-                    "U0": round(float(fit_res["u0"]), 5),
-                    "MAX_MAG": round(max_mag, 4),
-                    "MAX_SIG": round(max_sigma, 2),
-                    "BASE_MAD": round(k_mad, 3),
-                    "ANOM_CHI2": round(float(cls_res.get("anom_chi2", cls_res["delta_chi2"])), 2),
-                    "ANOM_PTS": run_pts,
-                    "ANOM_HR": round(anom_hours, 3),
-                    "HLSPSRC": fit_telescop,
-                    "DISPOS": decision
-                }
-                export_tools.save_microlensing_fits_table(
-                    fits_path,
-                    t_rel_d,
-                    fit_res["flux_norm"],
-                    fit_res["err_norm"],
-                    fit_res["pspl_model"],
-                    cls_res["resid_sigma"],
-                    event_id,
-                    header_cards=ogle_cards,
-                    telescop=fit_telescop
-                )
-
-            export_tools.save_candidates_csv_row(
-                output_paths["candidates_csv"],
-                event_id,
-                ra_val,
-                dec_val,
-                fit_res["t0_days"],
-                fit_res["tE_days"],
-                amp_excess,
-                anom_days,
-                max_sigma,
-                decision,
-                png_name,
-                fits_name,
-                oe_ratio=1.0,
-                box_sharpness=1.0,
-                mono_snr=max_sigma,
-                teff_k=0.0,
-                rstar_rsun=0.0,
-                scan_mode="ogle",
-                r_comp_rjup=0.0,
-                secondary_snr=cls_res["wing_max_sigma"],
-                centroid_sigma=0.0,
-                simbad_type="skipped",
-                vsx_type="skipped",
-                exofop_status="skipped",
-                multisector_status="skipped",
-                extra_sectors_checked=0,
-                hlsp_source=fit_telescop
-            )
-            export_tools.export_ecsv_catalog(
-                output_paths["candidates_csv"],
-                output_paths["candidates_ecsv"]
-            )
-
-            del t_in, f_in, e_in, fit_res, cls_res
+            del t_in, f_in, e_in
             gc.collect()
             completed_count = (completed_count + 1)
             _mark_target_completed(active_skip, skip_scanned, event_id)
@@ -3064,6 +3518,539 @@ def scan_ogle_microlensing_targets(
             )
             break
         pass_idx = (pass_idx + 1)
+
+    return found_count
+
+
+def _derive_ogle_phot_urls(event_id):
+    clean = str(event_id or "").strip()
+    parts = clean.split("-", 2)
+    if len(parts) == 3 and parts[0].upper() == "OGLE" and parts[1].isdigit():
+        yr_s = parts[1]
+        slug_s = parts[2].lower()
+        p_url = "https://ogle.astrouw.edu.pl/ogle4/ews/data/" + yr_s + "/" + slug_s + "/phot.dat"
+        a_url = "https://www.astrouw.edu.pl/~ogle/ogle4/ews/data/" + yr_s + "/" + slug_s + "/phot.dat"
+        return p_url, a_url
+    return "", ""
+
+
+def _read_saved_catalog_rows_for_replay(file_path, is_ecsv=False):
+    rows_out = []
+    if not file_path or not os.path.isfile(file_path):
+        return rows_out
+    try:
+        with open(file_path, "r", encoding="utf-8", newline="") as f_in:
+            if is_ecsv:
+                reader = csv.reader(f_in, delimiter=" ")
+            else:
+                reader = csv.reader(f_in)
+            saw_header = False
+            for row in reader:
+                if len(row) == 0:
+                    continue
+                first_cell = str(row[0]).strip()
+                if is_ecsv and first_cell.startswith("#"):
+                    continue
+                if (not saw_header) and first_cell == "target":
+                    saw_header = True
+                    continue
+                saw_header = True
+                norm = export_tools.normalize_catalog_row(row)
+                if norm is not None:
+                    rec = {
+                        "target": str(norm[0]).strip().replace(" ", "_"),
+                        "ra": _safe_worker_float(norm[1], 0.0),
+                        "dec": _safe_worker_float(norm[2], 0.0),
+                        "t0_days": _safe_worker_float(norm[3], 0.0),
+                        "period_days": _safe_worker_float(norm[4], 10.0),
+                        "teff_k": _safe_worker_float(norm[11], 0.0),
+                        "rstar_rsun": _safe_worker_float(norm[12], 0.0),
+                        "scan_mode": str(norm[13]).strip(),
+                        "decision": str(norm[14]).strip(),
+                        "image_path": str(norm[15]).strip(),
+                        "fits_path": str(norm[16]).strip(),
+                        "simbad_type": str(norm[20]).strip(),
+                        "vsx_type": str(norm[21]).strip(),
+                        "exofop_status": str(norm[22]).strip(),
+                        "hlsp_source": str(norm[25]).strip()
+                    }
+                    rows_out.append(rec)
+    except Exception:
+        pass
+    return rows_out
+
+
+def _read_fits_candidate_info(fits_path):
+    import astropy.io.fits as fits
+
+    info = {
+        "fits_path": fits_path,
+        "target": "",
+        "telescop": "",
+        "mission": "",
+        "scanmode": "",
+        "hlsp_source": "",
+        "dispos": "",
+        "is_simulated": False,
+        "ra": 0.0,
+        "dec": 0.0,
+        "teff": 0.0,
+        "rstar": 0.0,
+        "sector": 0,
+        "ticid": 0,
+        "t0_d": None,
+        "te_d": None,
+        "u0": None,
+        "mag_ref": None,
+        "kind": "",
+        "t_in": None,
+        "f_in": None,
+        "e_in": None
+    }
+    try:
+        with fits.open(fits_path) as hdul:
+            hdr0 = hdul[0].header
+            if len(hdul) > 1:
+                hdr1 = hdul[1].header
+            else:
+                hdr1 = {}
+            tel = str(hdr0.get("TELESCOP", "")).strip().upper()
+            mission = str(hdr1.get("MISSION", hdr0.get("MISSION", ""))).strip().upper()
+            scanmode = str(hdr1.get("SCANMODE", hdr0.get("SCANMODE", ""))).strip().lower()
+            src = str(hdr1.get("HLSP_SRC", hdr1.get("HLSPSRC", hdr0.get("HLSP_SRC", hdr0.get("HLSPSRC", tel))))).strip()
+            obj = str(hdr1.get("OBJECT", hdr0.get("OBJECT", ""))).strip()
+            tic_raw = str(hdr1.get("TICID", hdr0.get("TICID", ""))).strip()
+            dispos = str(hdr1.get("DISPOS", "")).strip()
+            sim_flag = False
+            for hdr_cand in (hdr0, hdr1):
+                for skey in ("SIMULATED", "SIMULAT", "SIMULATE", "SYNTHETIC", "SYNTH", "IS_SIM"):
+                    if skey in hdr_cand and _is_truthy_sim_card(hdr_cand.get(skey)):
+                        sim_flag = True
+
+            clean_obj = obj.replace(" ", "_")
+            derived_target = ""
+            if len(clean_obj) > 0 and clean_obj.upper() != "UNKNOWN":
+                derived_target = clean_obj
+            elif len(tic_raw) > 0 and tic_raw.upper() != "UNKNOWN":
+                derived_target = "TIC_" + tic_raw
+            else:
+                base_fn = os.path.basename(fits_path)
+                low_fn = base_fn.lower()
+                if low_fn.startswith("hlsp_exo_") and low_fn.endswith(".fits"):
+                    derived_target = base_fn[9:-5].upper()
+
+            info["target"] = derived_target
+            info["telescop"] = tel
+            info["mission"] = mission
+            info["scanmode"] = scanmode
+            info["hlsp_source"] = src
+            info["dispos"] = dispos
+            info["is_simulated"] = sim_flag
+            info["ra"] = _safe_worker_float(hdr1.get("RA_OBJ", hdr0.get("RA_OBJ", 0.0)), 0.0)
+            info["dec"] = _safe_worker_float(hdr1.get("DEC_OBJ", hdr0.get("DEC_OBJ", 0.0)), 0.0)
+            info["teff"] = _safe_worker_float(hdr1.get("TEFF", hdr0.get("TEFF", 0.0)), 0.0)
+            info["rstar"] = _safe_worker_float(hdr1.get("RAD", hdr0.get("RAD", 0.0)), 0.0)
+            try:
+                info["sector"] = int(float(hdr1.get("SECTOR", hdr0.get("SECTOR", 0))))
+            except Exception:
+                info["sector"] = 0
+            try:
+                info["ticid"] = int(float(tic_raw))
+            except Exception:
+                info["ticid"] = 0
+            if "T0_D" in hdr1:
+                info["t0_d"] = _safe_worker_float(hdr1.get("T0_D"), 0.0)
+            if "TE_D" in hdr1:
+                te_card = _safe_worker_float(hdr1.get("TE_D"), 0.0)
+                if te_card > 0.05:
+                    info["te_d"] = te_card
+            if "U0" in hdr1:
+                u0_card = _safe_worker_float(hdr1.get("U0"), 0.0)
+                if 1e-4 <= u0_card <= 2.0:
+                    info["u0"] = u0_card
+            if "MAG_REF" in hdr1:
+                mr_card = _safe_worker_float(hdr1.get("MAG_REF"), 0.0)
+                if 5.0 <= mr_card <= 30.0:
+                    info["mag_ref"] = mr_card
+
+            if len(hdul) > 1 and hdul[1].data is not None:
+                cols = list(hdul[1].data.names)
+                if "TIME_REL_D" in cols and "MAGNIFICATION" in cols and "MAG_ERR" in cols:
+                    t_rel = np.asarray(hdul[1].data["TIME_REL_D"], dtype=np.float64)
+                    t0_shift = 0.0
+                    if info["t0_d"] is not None:
+                        t0_shift = float(info["t0_d"])
+                    info["t_in"] = t_rel + t0_shift
+                    info["f_in"] = np.asarray(hdul[1].data["MAGNIFICATION"], dtype=np.float64)
+                    info["e_in"] = np.asarray(hdul[1].data["MAG_ERR"], dtype=np.float64)
+                    info["kind"] = "microlensing"
+                elif "TIME_BTJD" in cols and "FLUX_NORM" in cols and "FLUX_ERR_NORM" in cols:
+                    info["t_in"] = np.asarray(hdul[1].data["TIME_BTJD"], dtype=np.float64)
+                    info["f_in"] = np.asarray(hdul[1].data["FLUX_NORM"], dtype=np.float64)
+                    info["e_in"] = np.asarray(hdul[1].data["FLUX_ERR_NORM"], dtype=np.float64)
+                    info["kind"] = "tess"
+                elif "TIME" in cols and "FLUX" in cols and "FLUX_ERR" in cols:
+                    info["t_in"] = np.asarray(hdul[1].data["TIME"], dtype=np.float64)
+                    info["f_in"] = np.asarray(hdul[1].data["FLUX"], dtype=np.float64)
+                    info["e_in"] = np.asarray(hdul[1].data["FLUX_ERR"], dtype=np.float64)
+                    if tel in ("OGLE", "ROMAN"):
+                        info["kind"] = "microlensing"
+                    else:
+                        info["kind"] = "tess"
+    except Exception:
+        return None
+    return info
+
+
+def scan_saved_candidates(
+    targets_count,
+    output_paths,
+    target_filter="",
+    ml_sampler="emcee",
+    offline=False,
+    scan_meta=None,
+    candidate_type="ogle"
+):
+    # Step 1: Resolve selected permanent/<candidate_type>/ folder strictly without mixing
+    clean_ctype = str(candidate_type or "ogle").strip().lower()
+    if clean_ctype not in ("ogle", "tess", "simulated"):
+        raise ValueError("Unsupported candidate_type: " + clean_ctype)
+
+    log_path = output_paths["log_file"]
+    data_fetch.set_telemetry_log_path(log_path)
+    exports_dir, perm_dir, _ = _resolve_tier_dirs(output_paths)
+    target_sub_dir = os.path.join(perm_dir, clean_ctype)
+    os.makedirs(target_sub_dir, exist_ok=True)
+    backup_csv = os.path.join(output_paths["data_dir"], "candidates_backup.csv")
+
+    cand_map = {}
+    cand_order = []
+    catalog_meta_map = {}
+
+    catalog_sources = [
+        (backup_csv, False),
+        (output_paths["candidates_ecsv"], True),
+        (output_paths["candidates_csv"], False)
+    ]
+    for src_path, is_ecsv_flag in catalog_sources:
+        rows = _read_saved_catalog_rows_for_replay(src_path, is_ecsv=is_ecsv_flag)
+        for rec in rows:
+            tid = rec["target"]
+            if len(tid) == 0:
+                continue
+            key_u = tid.upper()
+            catalog_meta_map[key_u] = rec
+
+            # Live OGLE replay fallback from ECSV when no FITS exists on disk yet
+            if clean_ctype == "ogle" and (not offline):
+                bucket = vetting.classify_candidate_bucket(rec)
+                if bucket not in ("positive", "unsure"):
+                    continue
+                resolved_fits = vetting.resolve_safe_export_file(exports_dir, rec.get("fits_path", ""))
+                img_rel = str(rec.get("image_path", "")).strip()
+                if img_rel.startswith("permanent/tess/") or img_rel.startswith("permanent/simulated/"):
+                    continue
+                if resolved_fits:
+                    if os.path.dirname(os.path.abspath(resolved_fits)) != os.path.abspath(target_sub_dir):
+                        continue
+                else:
+                    cls_cat = classify_saved_target(tid, None, rec)
+                    if cls_cat["category"] != "ogle":
+                        continue
+                if key_u not in cand_map:
+                    cand_order.append(key_u)
+                    cand_map[key_u] = {
+                        "target": tid,
+                        "ra": rec["ra"],
+                        "dec": rec["dec"],
+                        "teff_k": rec["teff_k"],
+                        "rstar_rsun": rec["rstar_rsun"],
+                        "scan_mode": rec["scan_mode"],
+                        "hlsp_source": rec["hlsp_source"],
+                        "old_decision": rec["decision"],
+                        "local_fits_path": resolved_fits
+                    }
+                else:
+                    entry = cand_map[key_u]
+                    entry["old_decision"] = rec["decision"]
+                    if resolved_fits:
+                        entry["local_fits_path"] = resolved_fits
+
+    # Step 2: Scan ONLY FITS files inside permanent/<candidate_type>/
+    perm_fits_files = []
+    if os.path.isdir(target_sub_dir):
+        for fname in sorted(os.listdir(target_sub_dir)):
+            if fname.lower().endswith(".fits"):
+                fpath = os.path.join(target_sub_dir, fname)
+                if os.path.isfile(fpath):
+                    perm_fits_files.append(fpath)
+
+    for fpath in perm_fits_files:
+        info = _read_fits_candidate_info(fpath)
+        if info is None or len(info["target"]) == 0:
+            continue
+        tid = info["target"]
+        key_u = tid.upper()
+        cat_rec = catalog_meta_map.get(key_u, {})
+        cat_mode = str(cat_rec.get("scan_mode", "")).strip().lower()
+        if cat_mode in ("candidates", "offline"):
+            cat_mode = ""
+
+        if key_u not in cand_map:
+            cand_order.append(key_u)
+            cand_map[key_u] = {
+                "target": tid,
+                "ra": info["ra"] or cat_rec.get("ra", 0.0),
+                "dec": info["dec"] or cat_rec.get("dec", 0.0),
+                "teff_k": info["teff"] or cat_rec.get("teff_k", 0.0),
+                "rstar_rsun": info["rstar"] or cat_rec.get("rstar_rsun", 0.0),
+                "scan_mode": info.get("scanmode") or cat_mode,
+                "hlsp_source": info["hlsp_source"] or cat_rec.get("hlsp_source", ""),
+                "old_decision": info["dispos"] or cat_rec.get("decision", "") or "unknown",
+                "local_fits_path": fpath,
+                "fits_info": info
+            }
+        else:
+            entry = cand_map[key_u]
+            entry["fits_info"] = info
+            entry["local_fits_path"] = fpath
+            if (not entry.get("old_decision")) or entry["old_decision"] == "unknown":
+                if info.get("dispos"):
+                    entry["old_decision"] = info["dispos"]
+            if entry["ra"] == 0.0 and entry["dec"] == 0.0:
+                entry["ra"] = info["ra"]
+                entry["dec"] = info["dec"]
+            if len(entry.get("hlsp_source", "")) == 0 or entry.get("hlsp_source", "") == "none":
+                entry["hlsp_source"] = info["hlsp_source"]
+            if len(entry.get("scan_mode", "")) == 0 or entry.get("scan_mode", "") in ("candidates", "offline"):
+                entry["scan_mode"] = info.get("scanmode") or cat_mode
+
+    # Step 3: Filter by optional target_filter tokens and enforce target limit
+    filter_tokens = []
+    if target_filter and len(str(target_filter).strip()) > 0:
+        for raw_tok in str(target_filter).split(","):
+            clean_tok = raw_tok.strip().lower()
+            if len(clean_tok) > 0:
+                filter_tokens.append(clean_tok)
+
+    selected = []
+    for key_u in cand_order:
+        cand = cand_map[key_u]
+        tid_low = cand["target"].lower()
+        if len(filter_tokens) > 0:
+            matched = False
+            for tok in filter_tokens:
+                if tid_low == tok or (tok in tid_low):
+                    matched = True
+                    break
+            if not matched:
+                continue
+        selected.append(cand)
+
+    try:
+        safe_targets = max(1, min(200, int(targets_count)))
+    except Exception:
+        safe_targets = 15
+
+    selected = selected[:safe_targets]
+    log_worker_event(
+        log_path,
+        "Saved candidates replay queued: candidate_type="
+        + clean_ctype
+        + " | discovered="
+        + str(len(cand_order))
+        + " | selected="
+        + str(len(selected))
+        + " | ml_sampler="
+        + str(ml_sampler)
+    )
+    if isinstance(scan_meta, dict):
+        scan_meta["total_count"] = len(cand_order)
+        scan_meta["next_offset"] = len(selected)
+
+    if len(selected) == 0:
+        return 0
+
+    # Step 4: Replay each candidate strictly by candidate_type with permanent/** protection
+    found_count = 0
+    attempted_idx = 0
+    for cand in selected:
+        if not _has_worker_ram_headroom(log_path, "candidates replay"):
+            break
+        attempted_idx = (attempted_idx + 1)
+        fit_seed = (42 + (attempted_idx - 1))
+        tid = cand["target"]
+        old_dec = str(cand.get("old_decision", "unknown")).strip()
+        if len(old_dec) == 0:
+            old_dec = "unknown"
+
+        update_pipeline_state(
+            "running",
+            tid,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "candidates",
+            extra_fields={
+                "candidate_type": clean_ctype,
+                "ml_sampler": str(ml_sampler),
+                "target_filter": str(target_filter)
+            }
+        )
+
+        f_info = cand.get("fits_info")
+        local_fp = cand.get("local_fits_path", "")
+        if f_info is None and local_fp and os.path.isfile(local_fp):
+            f_info = _read_fits_candidate_info(local_fp)
+
+        upper_tid = tid.upper()
+        c_mode = str(cand.get("scan_mode", "")).strip().lower()
+        fits_arg = None
+        if local_fp:
+            fits_arg = local_fp
+        cls_info = classify_saved_target(
+            tid,
+            fits_arg,
+            {
+                "scan_mode": c_mode,
+                "hlsp_source": cand.get("hlsp_source", ""),
+                "fits_info": f_info,
+                "is_simulated": (clean_ctype == "simulated"),
+            }
+        )
+
+        if clean_ctype == "ogle":
+            route_kind = "microlensing"
+        elif clean_ctype == "tess":
+            route_kind = "transit"
+        else:
+            route_kind = cls_info["data_kind"]
+
+        new_decision = ""
+        if route_kind == "microlensing":
+            t_in = None
+            f_in = None
+            e_in = None
+            see_in = None
+            sky_in = None
+            replay_mag_ref = None
+            t0_g = None
+            te_g = None
+            u0_g = None
+            if f_info is not None and f_info.get("t_in") is not None and len(f_info["t_in"]) >= 20:
+                t_in = f_info["t_in"]
+                f_in = f_info["f_in"]
+                e_in = f_info["e_in"]
+                t0_g = f_info.get("t0_d")
+                te_g = f_info.get("te_d")
+                u0_g = f_info.get("u0")
+                replay_mag_ref = f_info.get("mag_ref")
+                fit_tel = str(f_info.get("telescop") or cand.get("hlsp_source") or "OGLE").strip().upper()
+            else:
+                fit_tel = "OGLE"
+                if (not offline) and clean_ctype == "ogle" and upper_tid.startswith("OGLE-"):
+                    p_url, a_url = _derive_ogle_phot_urls(tid)
+                    if len(p_url) > 0:
+                        data_fetch.clear_last_ogle_quality()
+                        t_in, f_in, e_in = data_fetch.fetch_ogle_photometry(
+                            p_url,
+                            alt_phot_url=a_url,
+                            offline=False
+                        )
+                        q_info = data_fetch.get_last_ogle_quality()
+                        see_in = q_info.get("seeing")
+                        sky_in = q_info.get("sky")
+                        replay_mag_ref = q_info.get("mag_ref")
+
+            if t_in is None or f_in is None or e_in is None or len(t_in) < 20:
+                log_worker_event(log_path, "Replay skipped (no local or live photometry): " + tid)
+                continue
+
+            if fit_tel not in ("OGLE", "ROMAN"):
+                if upper_tid.startswith("ROMAN") or clean_ctype == "simulated":
+                    fit_tel = "ROMAN"
+                else:
+                    fit_tel = "OGLE"
+
+            if clean_ctype == "ogle":
+                out_mode = "ogle"
+            elif c_mode in ("ogle", "microlensing"):
+                out_mode = c_mode
+            elif fit_tel == "ROMAN":
+                out_mode = "microlensing"
+            else:
+                out_mode = "ogle"
+
+            new_decision = _evaluate_and_export_microlensing(
+                tid,
+                t_in,
+                f_in,
+                e_in,
+                output_paths,
+                ra_val=_safe_worker_float(cand.get("ra", 268.9102), 268.9102),
+                dec_val=_safe_worker_float(cand.get("dec", -28.1122), -28.1122),
+                t0_guess=t0_g,
+                u0_guess=u0_g,
+                tE_guess=te_g,
+                fit_seed=fit_seed,
+                seeing=see_in,
+                sky=sky_in,
+                fit_telescop=fit_tel,
+                scan_mode=out_mode,
+                ml_sampler=ml_sampler,
+                protect_permanent=True,
+                is_simulated=(clean_ctype == "simulated"),
+                fit_profile="accurate",
+                mag_ref=replay_mag_ref
+            )
+            del t_in, f_in, e_in
+            gc.collect()
+        else:
+            if f_info is None or f_info.get("t_in") is None or len(f_info["t_in"]) < 20:
+                log_worker_event(log_path, "Replay skipped (no local TESS FITS photometry): " + tid)
+                continue
+            tess_meta = {
+                "ra": f_info["ra"] or cand["ra"],
+                "dec": f_info["dec"] or cand["dec"],
+                "teff": f_info["teff"] or cand["teff_k"],
+                "rstar": f_info["rstar"] or cand["rstar_rsun"],
+                "sector": f_info["sector"],
+                "ticid": f_info["ticid"],
+                "is_simulated": (clean_ctype == "simulated"),
+            }
+            src_lbl = str(f_info.get("hlsp_source") or cand.get("hlsp_source") or "SPOC").strip()
+            if len(src_lbl) == 0 or src_lbl == "none":
+                src_lbl = "SPOC"
+            tess_mode = str(cand.get("scan_mode") or "").strip().lower()
+            if tess_mode not in ("sibling", "sector", "faint"):
+                if "_TOI_" in upper_tid:
+                    tess_mode = "sibling"
+                else:
+                    tess_mode = "sector"
+
+            if clean_ctype == "simulated":
+                eff_offline = True
+            else:
+                eff_offline = offline
+            new_decision = evaluate_transit_signal(
+                tid,
+                tess_meta,
+                f_info["t_in"],
+                f_info["f_in"],
+                f_info["e_in"],
+                output_paths,
+                scan_mode=tess_mode,
+                batch_mono_records=None,
+                offline=eff_offline,
+                hlsp_source=src_lbl,
+                protect_permanent=True
+            )
+
+        log_worker_event(
+            log_path,
+            "Replay verdict: " + tid + " | old=" + old_dec + " -> new=" + str(new_decision)
+        )
+        if is_candidate_export_decision(new_decision):
+            found_count = (found_count + 1)
 
     return found_count
 
@@ -3087,7 +4074,11 @@ def _parse_bool_flag(raw_val):
 
 def parse_worker_args():
     parser = argparse.ArgumentParser(description="XWorlds Roman-Prep Discovery Worker")
-    parser.add_argument("--mode", choices=["sibling", "sector", "faint", "microlensing", "ogle"], default="sibling")
+    parser.add_argument(
+        "--mode",
+        choices=["sibling", "sector", "faint", "microlensing", "ogle", "candidates"],
+        default="sibling"
+    )
     parser.add_argument("--sector", type=int, default=config.SECTOR_DEFAULT)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--targets", type=int, default=config.BATCH_LIMIT)
@@ -3100,6 +4091,9 @@ def parse_worker_args():
     parser.add_argument("--dataset-url", type=str, default="")
     parser.add_argument("--dataset-label", type=str, default="")
     parser.add_argument("--dataset-source", type=str, default="")
+    parser.add_argument("--ml-sampler", choices=["emcee", "nested"], default="emcee")
+    parser.add_argument("--candidate-type", choices=["ogle", "tess", "simulated"], default="ogle")
+    parser.add_argument("--target-filter", type=str, default="")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--output-dir", type=str, default="")
     return parser.parse_args()
@@ -3149,11 +4143,13 @@ def run_worker_pipeline():
         "dataset_url": str(args.dataset_url),
         "dataset_label": str(args.dataset_label),
         "dataset_source": str(args.dataset_source),
+        "ml_sampler": str(args.ml_sampler),
+        "candidate_type": str(args.candidate_type),
+        "target_filter": str(args.target_filter),
         "offline": bool(args.offline)
     }
 
-    log_worker_event(
-        log_path,
+    start_msg = (
         "Worker started | mode="
         + args.mode
         + " | targets="
@@ -3164,7 +4160,14 @@ def run_worker_pipeline():
         + str(args.skip_scanned)
         + " | offline="
         + str(args.offline)
+        + " | ml_sampler="
+        + str(args.ml_sampler)
     )
+    if args.mode == "candidates":
+        start_msg = start_msg + " | candidate_type=" + str(args.candidate_type)
+    if len(str(args.target_filter).strip()) > 0:
+        start_msg = start_msg + " | target_filter=" + str(args.target_filter).strip()
+    log_worker_event(log_path, start_msg)
     if args.dataset_url and len(str(args.dataset_url).strip()) > 0:
         ds_label_txt = str(args.dataset_label).strip()
         if len(ds_label_txt) == 0:
@@ -3204,7 +4207,7 @@ def run_worker_pipeline():
         "latest_release_id": None
     }
 
-    if not args.offline:
+    if (not args.offline) and (args.mode != "candidates"):
         run_live_preflight_probe(args.mode, log_path, offline=False)
 
     # Step 3: Dispatch selected science scan mode
@@ -3265,7 +4268,18 @@ def run_worker_pipeline():
             order=args.order,
             skip_targets=scanned_targets,
             skip_scanned=args.skip_scanned,
-            scan_meta=batch_meta
+            scan_meta=batch_meta,
+            ml_sampler=args.ml_sampler
+        )
+    elif args.mode == "candidates":
+        new_found = scan_saved_candidates(
+            args.targets,
+            output_paths,
+            target_filter=args.target_filter,
+            ml_sampler=args.ml_sampler,
+            offline=args.offline,
+            scan_meta=batch_meta,
+            candidate_type=args.candidate_type
         )
 
     # Step 4: Persist scan_progress.json and synchronize idle state

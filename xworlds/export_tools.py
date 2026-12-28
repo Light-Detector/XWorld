@@ -109,35 +109,39 @@ def safe_fits_card(val):
 # ---------------------------------------------------------------------
 def save_diagnostic_plot(t, f, period, t0, target, decision, png_path):
     # Step 1: Create figure with two vertically stacked subplots
-    fig, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
+    fig = None
+    try:
+        fig, axes = plt.subplots(2, 1, figsize=(9, 6), constrained_layout=True)
 
-    # Step 2: Plot full light curve in top panel
-    axes[0].plot(t, f, ".", color="#58a6ff", markersize=2, alpha=0.6)
-    axes[0].set_xlabel("Time (BTJD - Days)")
-    axes[0].set_ylabel("Normalized Flux")
-    axes[0].set_title(target + " - Light Curve (" + decision + ")")
-    axes[0].grid(True, linestyle="--", alpha=0.3)
+        # Step 2: Plot full light curve in top panel
+        axes[0].plot(t, f, ".", color="#58a6ff", markersize=2, alpha=0.6)
+        axes[0].set_xlabel("Time (BTJD - Days)")
+        axes[0].set_ylabel("Normalized Flux")
+        axes[0].set_title(target + " - Light Curve (" + decision + ")")
+        axes[0].grid(True, linestyle="--", alpha=0.3)
 
-    # Step 3: Plot folded transit or zoom
-    if period > config.TOLERANCE_ZERO:
-        folded = np.mod((t - t0) + (0.5 * period), period)
-        phase = (folded / period) - 0.5
-        axes[1].plot(phase, f, ".", color="#f0883e", markersize=3, alpha=0.7)
-        axes[1].set_xlabel("Orbital Phase (Centered at 0.0)")
-        axes[1].set_ylabel("Normalized Flux")
-        axes[1].set_title("Phase-Folded Transit (Period: " + str(round(period, 4)) + " d)")
-        axes[1].set_xlim(-0.25, 0.25)
-        axes[1].grid(True, linestyle="--", alpha=0.3)
-    else:
-        axes[1].plot(t, f, ".", color="#f0883e", markersize=3, alpha=0.7)
-        axes[1].set_xlabel("Time (d)")
-        axes[1].set_ylabel("Normalized Flux")
-        axes[1].set_title("Single Transit View")
-        axes[1].grid(True, linestyle="--", alpha=0.3)
+        # Step 3: Plot folded transit or zoom
+        if period > config.TOLERANCE_ZERO:
+            folded = np.mod((t - t0) + (0.5 * period), period)
+            phase = (folded / period) - 0.5
+            axes[1].plot(phase, f, ".", color="#f0883e", markersize=3, alpha=0.7)
+            axes[1].set_xlabel("Orbital Phase (Centered at 0.0)")
+            axes[1].set_ylabel("Normalized Flux")
+            axes[1].set_title("Phase-Folded Transit (Period: " + str(round(period, 4)) + " d)")
+            axes[1].set_xlim(-0.25, 0.25)
+            axes[1].grid(True, linestyle="--", alpha=0.3)
+        else:
+            axes[1].plot(t, f, ".", color="#f0883e", markersize=3, alpha=0.7)
+            axes[1].set_xlabel("Time (d)")
+            axes[1].set_ylabel("Normalized Flux")
+            axes[1].set_title("Single Transit View")
+            axes[1].grid(True, linestyle="--", alpha=0.3)
 
-    # Step 4: Save figure and release handle
-    fig.savefig(png_path, dpi=120)
-    plt.close(fig)
+        # Step 4: Save figure and release handle
+        fig.savefig(png_path, dpi=120)
+    finally:
+        if fig is not None:
+            plt.close(fig)
     return png_path
 
 
@@ -179,112 +183,116 @@ def save_three_panel_diagnostic_plot(
     output_png_path
 ):
     # Step 1: Initialize 3-panel dark stacked figure
-    fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
-    fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
+    fig = None
+    try:
+        fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
+        fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
 
-    if "candidate" in decision or "YES" in decision:
-        accent_color = "#3fb950"
-    elif "rejected" in decision:
-        accent_color = "#f85149"
-    else:
-        accent_color = "#58a6ff"
+        if "candidate" in decision or "YES" in decision:
+            accent_color = "#3fb950"
+        elif "rejected" in decision:
+            accent_color = "#f85149"
+        else:
+            accent_color = "#58a6ff"
 
-    # Step 2: Panel 1 — Normalized flux and running median trend
-    ax1 = axes[0]
-    style_dark_axis(ax1)
-    ax1.plot(t, f, ".", color="#c9d1d9", markersize=1.8, alpha=0.45, label="Normalized Flux")
-    if trend_f is not None and len(trend_f) == len(t):
-        t_plot_tr = np.asarray(t, dtype=np.float64)
-        y_plot_tr = np.asarray(trend_f, dtype=np.float64)
-        if len(t_plot_tr) > 1:
-            dt_plot = np.diff(t_plot_tr)
-            gap_pos = np.where(dt_plot > 0.3)[0]
-            if len(gap_pos) > 0:
-                ins_idx = gap_pos + 1
-                t_plot_tr = np.insert(t_plot_tr, ins_idx, np.nan)
-                y_plot_tr = np.insert(y_plot_tr, ins_idx, np.nan)
-        ax1.plot(t_plot_tr, y_plot_tr, "-", color="#f0883e", linewidth=1.3, label="Median Trend")
+        # Step 2: Panel 1 — Normalized flux and running median trend
+        ax1 = axes[0]
+        style_dark_axis(ax1)
+        ax1.plot(t, f, ".", color="#c9d1d9", markersize=1.8, alpha=0.45, label="Normalized Flux")
+        if trend_f is not None and len(trend_f) == len(t):
+            t_plot_tr = np.asarray(t, dtype=np.float64)
+            y_plot_tr = np.asarray(trend_f, dtype=np.float64)
+            if len(t_plot_tr) > 1:
+                dt_plot = np.diff(t_plot_tr)
+                gap_pos = np.where(dt_plot > 0.3)[0]
+                if len(gap_pos) > 0:
+                    ins_idx = gap_pos + 1
+                    t_plot_tr = np.insert(t_plot_tr, ins_idx, np.nan)
+                    y_plot_tr = np.insert(y_plot_tr, ins_idx, np.nan)
+            ax1.plot(t_plot_tr, y_plot_tr, "-", color="#f0883e", linewidth=1.3, label="Median Trend")
 
-    if best_p > config.TOLERANCE_ZERO and len(t) > 1:
-        n_start = int(np.floor((float(t[0]) - best_t0) / best_p))
-        n_end = int(np.ceil((float(t[-1]) - best_t0) / best_p))
-        max_lines = 40
-        drawn = 0
-        for idx_tr in range(n_start, n_end + 1):
-            t_tr = (best_t0 + (float(idx_tr) * best_p))
-            if t_tr >= float(t[0]) and t_tr <= float(t[-1]):
-                ax1.axvline(t_tr, color="#f85149", linestyle=":", linewidth=0.9, alpha=0.65)
-                drawn = (drawn + 1)
-                if drawn >= max_lines:
-                    break
+        if best_p > config.TOLERANCE_ZERO and len(t) > 1:
+            n_start = int(np.floor((float(t[0]) - best_t0) / best_p))
+            n_end = int(np.ceil((float(t[-1]) - best_t0) / best_p))
+            max_lines = 40
+            drawn = 0
+            for idx_tr in range(n_start, n_end + 1):
+                t_tr = (best_t0 + (float(idx_tr) * best_p))
+                if t_tr >= float(t[0]) and t_tr <= float(t[-1]):
+                    ax1.axvline(t_tr, color="#f85149", linestyle=":", linewidth=0.9, alpha=0.65)
+                    drawn = (drawn + 1)
+                    if drawn >= max_lines:
+                        break
 
-    ax1.set_title(
-        target_id + ": Raw Light Curve & Trend (" + decision + ")",
-        color=accent_color,
-        fontsize=10
-    )
-    ax1.set_xlabel("Time (BTJD - Days)", color="#c9d1d9", fontsize=8)
-    ax1.set_ylabel("Normalized Flux", color="#c9d1d9", fontsize=8)
-    leg1 = ax1.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
-    for text_obj in leg1.get_texts():
-        text_obj.set_color("#c9d1d9")
-
-    # Step 3: Panel 2 — BLS Periodogram (SDE vs Trial Period)
-    ax2 = axes[1]
-    style_dark_axis(ax2)
-    if periods is not None and sdes is not None and len(periods) > 0:
-        ax2.plot(periods, sdes, "-", color="#39c5cf", linewidth=1.1)
-    if best_p > config.TOLERANCE_ZERO:
-        lbl_bls = "Period: " + str(round(best_p, 4)) + " d (SDE: " + str(round(sde, 1)) + ")"
-        ax2.axvline(best_p, color="#f85149", linestyle="--", linewidth=1.2, label=lbl_bls)
-        leg2 = ax2.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
-        for text_obj in leg2.get_texts():
+        ax1.set_title(
+            target_id + ": Raw Light Curve & Trend (" + decision + ")",
+            color=accent_color,
+            fontsize=10
+        )
+        ax1.set_xlabel("Time (BTJD - Days)", color="#c9d1d9", fontsize=8)
+        ax1.set_ylabel("Normalized Flux", color="#c9d1d9", fontsize=8)
+        leg1 = ax1.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+        for text_obj in leg1.get_texts():
             text_obj.set_color("#c9d1d9")
 
-    ax2.set_title("BLS Periodogram (SDE)", color=accent_color, fontsize=10)
-    ax2.set_xlabel("Trial Period (Days)", color="#c9d1d9", fontsize=8)
-    ax2.set_ylabel("SDE", color="#c9d1d9", fontsize=8)
+        # Step 3: Panel 2 — BLS Periodogram (SDE vs Trial Period)
+        ax2 = axes[1]
+        style_dark_axis(ax2)
+        if periods is not None and sdes is not None and len(periods) > 0:
+            ax2.plot(periods, sdes, "-", color="#39c5cf", linewidth=1.1)
+        if best_p > config.TOLERANCE_ZERO:
+            lbl_bls = "Period: " + str(round(best_p, 4)) + " d (SDE: " + str(round(sde, 1)) + ")"
+            ax2.axvline(best_p, color="#f85149", linestyle="--", linewidth=1.2, label=lbl_bls)
+            leg2 = ax2.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+            for text_obj in leg2.get_texts():
+                text_obj.set_color("#c9d1d9")
 
-    # Step 4: Panel 3 — Phase-Folded Transit zoomed around mid-transit
-    ax3 = axes[2]
-    style_dark_axis(ax3)
-    plot_hours = folded_t
-    plot_flux = folded_f
+        ax2.set_title("BLS Periodogram (SDE)", color=accent_color, fontsize=10)
+        ax2.set_xlabel("Trial Period (Days)", color="#c9d1d9", fontsize=8)
+        ax2.set_ylabel("SDE", color="#c9d1d9", fontsize=8)
 
-    if plot_hours is None or plot_flux is None:
-        if best_p > config.TOLERANCE_ZERO and len(t) > 0:
-            folded = np.mod((t - best_t0) + (0.5 * best_p), best_p)
-            phase = (folded / best_p) - 0.5
-            plot_hours = ((phase * best_p) * 24.0)
-            plot_flux = f
-        else:
-            plot_hours = t
-            plot_flux = f
+        # Step 4: Panel 3 — Phase-Folded Transit zoomed around mid-transit
+        ax3 = axes[2]
+        style_dark_axis(ax3)
+        plot_hours = folded_t
+        plot_flux = folded_f
 
-    if best_p > config.TOLERANCE_ZERO and len(plot_hours) > 0:
-        zoom_mask = (plot_hours >= -5.0) & (plot_hours <= 5.0)
-        if int(np.sum(zoom_mask)) >= 5:
-            ax3.plot(plot_hours[zoom_mask], plot_flux[zoom_mask], ".", color="#7ee787", markersize=2.5, alpha=0.75)
-            ax3.set_xlim(-5.0, 5.0)
+        if plot_hours is None or plot_flux is None:
+            if best_p > config.TOLERANCE_ZERO and len(t) > 0:
+                folded = np.mod((t - best_t0) + (0.5 * best_p), best_p)
+                phase = (folded / best_p) - 0.5
+                plot_hours = ((phase * best_p) * 24.0)
+                plot_flux = f
+            else:
+                plot_hours = t
+                plot_flux = f
+
+        if best_p > config.TOLERANCE_ZERO and len(plot_hours) > 0:
+            zoom_mask = (plot_hours >= -5.0) & (plot_hours <= 5.0)
+            if int(np.sum(zoom_mask)) >= 5:
+                ax3.plot(plot_hours[zoom_mask], plot_flux[zoom_mask], ".", color="#7ee787", markersize=2.5, alpha=0.75)
+                ax3.set_xlim(-5.0, 5.0)
+            else:
+                ax3.plot(plot_hours, plot_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75)
+            ax3.axvline(0.0, color="#f85149", linestyle=":", linewidth=0.9, alpha=0.6)
         else:
             ax3.plot(plot_hours, plot_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75)
-        ax3.axvline(0.0, color="#f85149", linestyle=":", linewidth=0.9, alpha=0.6)
-    else:
-        ax3.plot(plot_hours, plot_flux, ".", color="#7ee787", markersize=2.5, alpha=0.75)
 
-    depth_pct = round(depth * 100.0, 3)
-    depth_ppm = int(round(depth * 1000000.0))
-    ax3.set_title(
-        "Phase-Folded Transit (Depth: " + str(depth_pct) + "% / " + str(depth_ppm) + " ppm)",
-        color=accent_color,
-        fontsize=10
-    )
-    ax3.set_xlabel("Hours from Mid-Transit", color="#c9d1d9", fontsize=8)
-    ax3.set_ylabel("Detrended Flux", color="#c9d1d9", fontsize=8)
+        depth_pct = round(depth * 100.0, 3)
+        depth_ppm = int(round(depth * 1000000.0))
+        ax3.set_title(
+            "Phase-Folded Transit (Depth: " + str(depth_pct) + "% / " + str(depth_ppm) + " ppm)",
+            color=accent_color,
+            fontsize=10
+        )
+        ax3.set_xlabel("Hours from Mid-Transit", color="#c9d1d9", fontsize=8)
+        ax3.set_ylabel("Detrended Flux", color="#c9d1d9", fontsize=8)
 
-    # Step 5: Save figure and close Matplotlib handle cleanly
-    fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
-    plt.close(fig)
+        # Step 5: Save figure and close Matplotlib handle cleanly
+        fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
+    finally:
+        if fig is not None:
+            plt.close(fig)
     return output_png_path
 
 
@@ -317,7 +325,7 @@ def save_microlensing_three_panel_plot(
     source="",
     base_mad=None
 ):
-    # Step 1: Create dark 3-panel stacked figure
+    # Step 1: Normalize arrays, HJD' shift, reference magnitude, and auto-zoom window
     t_arr = np.asarray(t, dtype=np.float64)
     f_arr = np.asarray(f, dtype=np.float64)
     err_arr = np.asarray(err, dtype=np.float64)
@@ -331,6 +339,8 @@ def save_microlensing_three_panel_plot(
     is_ogle_target = (src_str == "OGLE") or str(target_id).strip().upper().startswith("OGLE-")
     if base_mad is not None:
         k_val = max(1.0, float(base_mad))
+    elif params is not None and "err_scale_k" in params:
+        k_val = max(1.0, float(params.get("err_scale_k", 1.0)))
     elif params is not None and "base_mad" in params:
         k_val = max(1.0, float(params.get("base_mad", 1.0)))
     else:
@@ -338,115 +348,332 @@ def save_microlensing_three_panel_plot(
 
     te_val = 10.0
     t0_ref = 0.0
-    if params is not None:
-        if "tE_days" in params:
+    u0_val = None
+    fs_val = None
+    fb_val = None
+    fs_frac_val = None
+    rchi2_val = None
+    sampler_str = ""
+    mag_ref_val = None
+    par_active = False
+    pien_val = 0.0
+    piee_val = 0.0
+    dchi2_pie_val = 0.0
+    u0_sign_val = 1.0
+    ra_deg_val = None
+    dec_deg_val = None
+    t0_par_val = None
+    st_t0 = None
+    st_u0 = None
+    st_te = None
+    st_fs = None
+    st_fb = None
+
+    if isinstance(params, dict):
+        if "tE_days" in params and params["tE_days"] is not None:
             te_val = max(float(params["tE_days"]), 0.05)
-        if "t0_days" in params:
+        if "t0_days" in params and params["t0_days"] is not None:
             t0_ref = float(params["t0_days"])
+        if "u0" in params and params["u0"] is not None:
+            u0_val = float(params["u0"])
+        if "fs" in params and params["fs"] is not None:
+            fs_val = float(params["fs"])
+        if "fb" in params and params["fb"] is not None:
+            fb_val = float(params["fb"])
+        if "fs_frac" in params and params["fs_frac"] is not None:
+            fs_frac_val = float(params["fs_frac"])
+        elif fs_val is not None and fb_val is not None and abs(fs_val + fb_val) > 1e-6:
+            fs_frac_val = float(fs_val / (fs_val + fb_val))
+        if "reduced_chi2" in params and params["reduced_chi2"] is not None:
+            rchi2_val = float(params["reduced_chi2"])
+        elif "chi2_best" in params and "dof" in params and int(params["dof"]) > 0:
+            rchi2_val = float(params["chi2_best"]) / float(params["dof"])
+        sampler_str = str(params.get("sampler_used", "")).strip()
+        if "mag_ref" in params and params["mag_ref"] is not None:
+            try:
+                mr_cand = float(params["mag_ref"])
+                if math.isfinite(mr_cand) and 5.0 <= mr_cand <= 30.0:
+                    mag_ref_val = mr_cand
+            except Exception:
+                mag_ref_val = None
+        par_active = bool(params.get("parallax_active", False))
+        pien_val = float(params.get("piEN", 0.0))
+        piee_val = float(params.get("piEE", 0.0))
+        dchi2_pie_val = float(params.get("delta_chi2_parallax", 0.0))
+        u0_sign_val = float(params.get("u0_sign", 1.0))
+        ra_deg_val = params.get("ra_deg")
+        dec_deg_val = params.get("dec_deg")
+        t0_par_val = params.get("t0_par")
+        st_t0 = params.get("static_t0_days")
+        st_u0 = params.get("static_u0")
+        st_te = params.get("static_tE_days")
+        st_fs = params.get("static_fs")
+        st_fb = params.get("static_fb")
+
+    is_hjd_full = (len(t_arr) > 0 and float(np.median(t_arr)) > 2450000.0)
+    if is_hjd_full:
+        t_plot = t_arr - 2450000.0
+        if abs(t0_ref) > 2450000.0:
+            t0_plot = t0_ref - 2450000.0
+        else:
+            t0_plot = t0_ref
+        x_axis_label = "HJD' (HJD - 2450000)"
+    else:
+        t_plot = t_arr
+        t0_plot = t0_ref
+        x_axis_label = "Time (Relative Days)"
 
     zoom_xlim = None
-    if len(t_arr) > 1:
-        min_t = float(np.min(t_arr))
-        max_t = float(np.max(t_arr))
-        if (max_t - min_t) > 400.0 and is_ogle_target:
-            half_w = min(max(3.5 * te_val, 60.0), 365.0)
-            x_lo = max(min_t, t0_ref - half_w)
-            x_hi = min(max_t, t0_ref + half_w)
-            if x_hi > x_lo:
-                zoom_xlim = (x_lo, x_hi)
+    if len(t_plot) > 1:
+        min_t = float(np.min(t_plot))
+        max_t = float(np.max(t_plot))
+        half_w = max(2.5 * te_val, 2.5)
+        x_lo = max(min_t, t0_plot - half_w)
+        x_hi = min(max_t, t0_plot + half_w)
+        if x_hi > x_lo and int(np.sum((t_plot >= x_lo) & (t_plot <= x_hi))) >= 5:
+            zoom_xlim = (x_lo, x_hi)
+        else:
+            zoom_xlim = (min_t, max_t)
 
-    fig, axes = plt.subplots(3, 1, figsize=(8.5, 9.0), facecolor="#0d1117")
-    fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
+    # Step 2: Build smooth 500-point dense model curve evaluated at min-chi2 parameters
+    t_dense_plot = t_plot
+    f_dense = pspl_arr
+    f_st_dense = None
+    if zoom_xlim is not None and u0_val is not None:
+        t_dense_plot = np.linspace(zoom_xlim[0], zoom_xlim[1], 500)
+        if is_hjd_full:
+            t_dense_orig = t_dense_plot + 2450000.0
+        else:
+            t_dense_orig = t_dense_plot
+        try:
+            try:
+                from xworlds import microlensing_math
+            except ImportError:
+                import microlensing_math
 
-    if "anomaly" in decision or "planet" in decision:
-        accent_color = "#f0883e"
+            if fs_val is not None and fb_val is not None:
+                fs_use = fs_val
+                fb_use = fb_val
+            else:
+                a_at_pts = microlensing_math.vb_pspl_magnification(t_arr, t0_ref, abs(u0_val), te_val)
+                if len(a_at_pts) == len(pspl_arr) and float(np.std(a_at_pts)) > 1e-9:
+                    poly = np.polyfit(a_at_pts, pspl_arr, 1)
+                    fs_use = float(poly[0])
+                    fb_use = float(poly[1])
+                else:
+                    fs_use = 1.0
+                    fb_use = 0.0
+
+            if par_active and ra_deg_val is not None and dec_deg_val is not None:
+                a_dense = microlensing_math.vb_pspl_parallax_magnification(
+                    t_dense_orig,
+                    t0_ref,
+                    abs(u0_val) * u0_sign_val,
+                    te_val,
+                    pien_val,
+                    piee_val,
+                    ra_deg_val,
+                    dec_deg_val,
+                    t0_par=t0_par_val
+                )
+                f_dense = (fs_use * a_dense) + fb_use
+                if st_t0 is not None and st_u0 is not None and st_te is not None:
+                    a_st_d = microlensing_math.vb_pspl_magnification(
+                        t_dense_orig, float(st_t0), abs(float(st_u0)), float(st_te)
+                    )
+                    if st_fs is not None and st_fb is not None:
+                        f_st_dense = (float(st_fs) * a_st_d) + float(st_fb)
+                    else:
+                        f_st_dense = (fs_use * a_st_d) + fb_use
+            else:
+                a_dense = microlensing_math.vb_pspl_magnification(t_dense_orig, t0_ref, abs(u0_val), te_val)
+                f_dense = (fs_use * a_dense) + fb_use
+        except Exception:
+            t_dense_plot = t_plot
+            f_dense = pspl_arr
+            f_st_dense = None
+
+    # Step 3: Convert light curve to apparent I-magnitude (inverted y-axis) if mag_ref exists
+    use_imag = (mag_ref_val is not None)
+    if use_imag:
+        safe_f = np.maximum(f_arr, 1e-6)
+        safe_pspl = np.maximum(pspl_arr, 1e-6)
+        safe_dense = np.maximum(f_dense, 1e-6)
+        y_obs = mag_ref_val - (2.5 * np.log10(safe_f))
+        y_err = (2.5 / math.log(10.0)) * (err_arr / safe_f)
+        y_mod_pts = mag_ref_val - (2.5 * np.log10(safe_pspl))
+        y_dense = mag_ref_val - (2.5 * np.log10(safe_dense))
+        if f_st_dense is not None:
+            y_st_dense = mag_ref_val - (2.5 * np.log10(np.maximum(f_st_dense, 1e-6)))
+        else:
+            y_st_dense = None
+        y1_label = "I (mag)"
+        delta_y = y_obs - y_mod_pts
+        y2_label = "Delta I (mag)"
     else:
-        accent_color = "#58a6ff"
+        y_obs = f_arr
+        y_err = err_arr
+        y_mod_pts = pspl_arr
+        y_dense = f_dense
+        y_st_dense = f_st_dense
+        y1_label = "Magnification A(t)"
+        delta_y = f_arr - pspl_arr
+        y2_label = "Delta Flux"
 
-    # Step 2: Panel 1 — Observed magnification vs PSPL Paczynski curve
-    ax1 = axes[0]
-    style_dark_axis(ax1)
-    ax1.errorbar(t_arr, f_arr, yerr=err_arr, fmt=".", color="#c9d1d9", ecolor="#484f58", markersize=2.0, alpha=0.55, label="Observed Mag")
-    ax1.plot(t_arr, pspl_arr, "--", color="#39c5cf", linewidth=1.3, label="Single-Lens PSPL Fit")
-    ax1.axhline(1.0, color="#8b949e", linestyle=":", linewidth=0.9, alpha=0.6)
+    fig = None
+    try:
+        fig, axes = plt.subplots(
+            3,
+            1,
+            figsize=(8.5, 9.2),
+            facecolor="#0d1117",
+            gridspec_kw={"height_ratios": [2.2, 1.0, 1.0]}
+        )
+        fig.subplots_adjust(hspace=0.38, left=0.12, right=0.96, top=0.93, bottom=0.07)
 
-    title_extra = ""
-    if params is not None and "tE_days" in params and "u0" in params:
-        u0_str = format(float(params["u0"]), ".3f")
-        te_str = format(float(params["tE_days"]), ".1f")
-        title_extra = " | u0=" + u0_str + ", tE=" + te_str + "d"
+        if "anomaly" in decision or "planet" in decision or "ffp" in decision:
+            accent_color = "#f0883e"
+        else:
+            accent_color = "#58a6ff"
 
-    if is_ogle_target:
-        inst_title = "OGLE-IV Microlensing"
-    else:
-        inst_title = "Roman Microlensing"
+        # Step 4: Panel 1 — OGLE/Roman light curve with renormalized errors and dense model
+        ax1 = axes[0]
+        style_dark_axis(ax1)
+        ax1.errorbar(
+            t_plot,
+            y_obs,
+            yerr=y_err,
+            fmt=".",
+            color="#c9d1d9",
+            ecolor="#484f58",
+            markersize=2.5,
+            elinewidth=0.7,
+            alpha=0.65,
+            label="Observed"
+        )
+        if par_active:
+            ax1.plot(t_dense_plot, y_dense, "-", color="#39c5cf", linewidth=1.6, label="PSPL + Parallax Fit")
+            if y_st_dense is not None:
+                ax1.plot(t_dense_plot, y_st_dense, "--", color="#f0883e", linewidth=1.2, label="Static PSPL Ref")
+        else:
+            ax1.plot(t_dense_plot, y_dense, "-", color="#39c5cf", linewidth=1.5, label="Single-Lens PSPL Fit")
+        if not use_imag:
+            ax1.axhline(1.0, color="#8b949e", linestyle=":", linewidth=0.9, alpha=0.6)
 
-    ax1.set_title(
-        target_id + ": " + inst_title + " (" + decision + ")" + title_extra,
-        color=accent_color,
-        fontsize=10
-    )
-    ax1.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
-    ax1.set_ylabel("Magnification", color="#c9d1d9", fontsize=8)
-    leg1 = ax1.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
-    for text_obj in leg1.get_texts():
-        text_obj.set_color("#c9d1d9")
+        title_extra = ""
+        if u0_val is not None:
+            title_extra = " | u0=" + format(abs(u0_val), ".3f") + ", tE=" + format(te_val, ".1f") + "d"
 
-    # Step 3: Panel 2 — Planetary deviation residuals
-    ax2 = axes[1]
-    style_dark_axis(ax2)
-    delta_mag = (f_arr - pspl_arr)
-    ax2.plot(t_arr, delta_mag, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - PSPL")
-    ax2.axhline(0.0, color="#39c5cf", linestyle="--", linewidth=1.0)
+        if is_ogle_target:
+            inst_title = "OGLE-IV Microlensing"
+        else:
+            inst_title = "Roman Microlensing"
 
-    anom_mask = (np.abs(res_arr) >= 3.0)
-    if int(np.sum(anom_mask)) > 0:
-        ax2.plot(t_arr[anom_mask], delta_mag[anom_mask], ".", color="#f85149", markersize=3.5, label="Caustic (>3 sigma)")
+        ax1.set_title(
+            target_id + ": " + inst_title + " (" + decision + ")" + title_extra,
+            color=accent_color,
+            fontsize=10
+        )
+        ax1.set_xlabel(x_axis_label, color="#c9d1d9", fontsize=8)
+        ax1.set_ylabel(y1_label, color="#c9d1d9", fontsize=8)
+        leg1 = ax1.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+        for text_obj in leg1.get_texts():
+            text_obj.set_color("#c9d1d9")
 
-    ax2.set_title("Planetary Deviation Residuals (Observed - PSPL)", color=accent_color, fontsize=10)
-    ax2.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
-    ax2.set_ylabel("Delta Magnification", color="#c9d1d9", fontsize=8)
-    leg2 = ax2.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
-    for text_obj in leg2.get_texts():
-        text_obj.set_color("#c9d1d9")
+        # Compact scientific metrics box
+        box_lines = []
+        box_lines.append("t0 = " + format(t0_plot, ".3f"))
+        box_lines.append("tE = " + format(te_val, ".2f") + " d")
+        if u0_val is not None:
+            box_lines.append("u0 = " + format(u0_val, ".4f"))
+        if fs_frac_val is not None:
+            box_lines.append("fs = " + format(fs_frac_val, ".3f"))
+        if rchi2_val is not None:
+            box_lines.append("chi2/dof = " + format(rchi2_val, ".2f"))
+        if len(sampler_str) > 0:
+            box_lines.append("Sampler = " + sampler_str)
+        if par_active:
+            box_lines.append("piEN = " + format(pien_val, "+.3f"))
+            box_lines.append("piEE = " + format(piee_val, "+.3f"))
+            box_lines.append("dChi2_piE = " + format(dchi2_pie_val, ".1f"))
+        if len(box_lines) > 0:
+            ax1.text(
+                0.02,
+                0.96,
+                "\n".join(box_lines),
+                transform=ax1.transAxes,
+                va="top",
+                ha="left",
+                fontsize=7,
+                color="#f0f6fc",
+                bbox={"boxstyle": "round,pad=0.35", "facecolor": "#0d1117", "edgecolor": "#30363d", "alpha": 0.88}
+            )
 
-    # Step 4: Panel 3 — Rescaled Residual SNR timeline
-    ax3 = axes[2]
-    style_dark_axis(ax3)
-    abs_sigma = np.abs(res_arr)
-    k_str = format(k_val, ".2f")
-    sig_lbl = "|Residual| / (Error x " + k_str + ")"
-    ax3.plot(t_arr, abs_sigma, "-", color="#f0883e", linewidth=1.1, label=sig_lbl)
-    ax3.axhline(3.0, color="#f85149", linestyle="--", linewidth=1.1, label="3-Sigma Alert Threshold")
-    ax3.set_title("Caustic Spike Significance Timeline", color=accent_color, fontsize=10)
-    ax3.set_xlabel("Time (Relative Days)", color="#c9d1d9", fontsize=8)
-    ax3.set_ylabel("Deviation (Sigma)", color="#c9d1d9", fontsize=8)
-    leg3 = ax3.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
-    for text_obj in leg3.get_texts():
-        text_obj.set_color("#c9d1d9")
+        # Step 5: Panel 2 — Photometric residuals (Observed - Model)
+        ax2 = axes[1]
+        style_dark_axis(ax2)
+        ax2.plot(t_plot, delta_y, ".", color="#7ee787", markersize=2.5, alpha=0.75, label="Observed - Model")
+        ax2.axhline(0.0, color="#39c5cf", linestyle="--", linewidth=1.0)
+        anom_mask = (np.abs(res_arr) >= 3.0)
+        if int(np.sum(anom_mask)) > 0:
+            ax2.plot(t_plot[anom_mask], delta_y[anom_mask], ".", color="#f85149", markersize=3.5, label="Outlier (>3 sigma)")
+        if use_imag:
+            ax2.invert_yaxis()
+        ax2.set_title("Light Curve Residuals (Observed - Model)", color=accent_color, fontsize=10)
+        ax2.set_xlabel(x_axis_label, color="#c9d1d9", fontsize=8)
+        ax2.set_ylabel(y2_label, color="#c9d1d9", fontsize=8)
+        leg2 = ax2.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+        for text_obj in leg2.get_texts():
+            text_obj.set_color("#c9d1d9")
 
-    if zoom_xlim is not None:
-        in_z = (t_arr >= zoom_xlim[0]) & (t_arr <= zoom_xlim[1])
-        ax1.set_xlim(zoom_xlim[0], zoom_xlim[1])
-        ax2.set_xlim(zoom_xlim[0], zoom_xlim[1])
-        ax3.set_xlim(zoom_xlim[0], zoom_xlim[1])
-        if int(np.sum(in_z)) >= 5:
-            y1_lo = float(np.min(np.minimum(f_arr[in_z], pspl_arr[in_z])))
-            y1_hi = float(np.max(np.maximum(f_arr[in_z], pspl_arr[in_z])))
-            pad1 = max(0.05, 0.12 * (y1_hi - y1_lo))
-            ax1.set_ylim(y1_lo - pad1, y1_hi + pad1)
+        # Step 6: Panel 3 — Clean normalized residual bottom panel (F_obs - F_model) / sigma_new
+        ax3 = axes[2]
+        style_dark_axis(ax3)
+        k_str = format(k_val, ".2f")
+        sig_lbl = "(F_obs - F_model) / sigma_new (k=" + k_str + ")"
+        ax3.plot(t_plot, res_arr, ".", color="#58a6ff", markersize=2.5, alpha=0.75, label=sig_lbl)
+        ax3.axhline(0.0, color="#8b949e", linestyle="-", linewidth=1.0, label="0 sigma")
+        ax3.axhline(3.0, color="#f85149", linestyle="--", linewidth=1.0, label="+/-3 sigma")
+        ax3.axhline(-3.0, color="#f85149", linestyle="--", linewidth=1.0)
+        ax3.set_title("Normalized Residual Significance", color=accent_color, fontsize=10)
+        ax3.set_xlabel(x_axis_label, color="#c9d1d9", fontsize=8)
+        ax3.set_ylabel("Residual (sigma)", color="#c9d1d9", fontsize=8)
+        leg3 = ax3.legend(loc="upper right", fontsize=7, facecolor="#21262d", edgecolor="#30363d")
+        for text_obj in leg3.get_texts():
+            text_obj.set_color("#c9d1d9")
 
-            y2_lo = float(np.min(delta_mag[in_z]))
-            y2_hi = float(np.max(delta_mag[in_z]))
-            pad2 = max(0.02, 0.15 * (y2_hi - y2_lo))
-            ax2.set_ylim(y2_lo - pad2, y2_hi + pad2)
+        if zoom_xlim is not None:
+            in_z = (t_plot >= zoom_xlim[0]) & (t_plot <= zoom_xlim[1])
+            ax1.set_xlim(zoom_xlim[0], zoom_xlim[1])
+            ax2.set_xlim(zoom_xlim[0], zoom_xlim[1])
+            ax3.set_xlim(zoom_xlim[0], zoom_xlim[1])
+            if int(np.sum(in_z)) >= 5:
+                y1_pts = np.concatenate([y_obs[in_z], y_mod_pts[in_z], y_dense])
+                y1_lo = float(np.min(y1_pts))
+                y1_hi = float(np.max(y1_pts))
+                pad1 = max(0.03, 0.12 * (y1_hi - y1_lo))
+                if use_imag:
+                    ax1.set_ylim(y1_hi + pad1, y1_lo - pad1)
+                else:
+                    ax1.set_ylim(y1_lo - pad1, y1_hi + pad1)
 
-            y3_hi = max(4.0, float(np.max(abs_sigma[in_z])) * 1.15)
-            ax3.set_ylim(0.0, y3_hi)
+                y2_lo = float(np.min(delta_y[in_z]))
+                y2_hi = float(np.max(delta_y[in_z]))
+                pad2 = max(0.02, 0.15 * (y2_hi - y2_lo))
+                if use_imag:
+                    ax2.set_ylim(y2_hi + pad2, y2_lo - pad2)
+                else:
+                    ax2.set_ylim(y2_lo - pad2, y2_hi + pad2)
 
-    # Step 5: Save figure and release memory cleanly
-    fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
-    plt.close(fig)
+                y3_lo = min(-4.0, float(np.min(res_arr[in_z])) * 1.15)
+                y3_hi = max(4.0, float(np.max(res_arr[in_z])) * 1.15)
+                ax3.set_ylim(y3_lo, y3_hi)
+
+        # Step 7: Save figure and release memory cleanly
+        fig.savefig(output_png_path, dpi=130, facecolor="#0d1117")
+    finally:
+        if fig is not None:
+            plt.close(fig)
     return output_png_path
 
 
@@ -987,6 +1214,14 @@ def save_transit_fits_table(
         if key in ("RA_OBJ", "DEC_OBJ", "TEFF", "RAD", "TICID", "SECTOR", "HLSPSRC"):
             primary_hdu.header[key] = safe_val
 
+    for opt_key in ("SCANMODE", "MISSION", "SIMULAT"):
+        if opt_key in cards and cards[opt_key] is not None and str(cards[opt_key]).strip() != "":
+            opt_val = cards[opt_key]
+            if not isinstance(opt_val, bool):
+                opt_val = safe_fits_card(opt_val)
+            table_hdu.header[opt_key] = opt_val
+            primary_hdu.header[opt_key] = opt_val
+
     # Step 4: Write FITS file to disk and close HDU handle
     hdulist = fits.HDUList([primary_hdu, table_hdu])
     hdulist.writeto(fits_path, overwrite=True)
@@ -1100,6 +1335,18 @@ def save_microlensing_fits_table(
         table_hdu.header[key] = safe_val
         if key in ("OBJECT", "RA_OBJ", "DEC_OBJ", "HLSPSRC"):
             primary_hdu.header[key] = safe_val
+
+    for opt_key in (
+        "SAMPLER", "LOGZ", "LOGZERR", "SCANMODE", "MISSION", "SIMULAT",
+        "MAG_REF", "PIEN", "PIEE", "DCHI2PIE", "RCHI2", "AUTOZ"
+    ):
+        if opt_key in cards and cards[opt_key] is not None and str(cards[opt_key]).strip() != "":
+            opt_val = cards[opt_key]
+            if not isinstance(opt_val, bool):
+                opt_val = safe_fits_card(opt_val)
+            table_hdu.header[opt_key] = opt_val
+            if opt_key in ("SCANMODE", "MISSION", "SIMULAT"):
+                primary_hdu.header[opt_key] = opt_val
 
     # Step 4: Write FITS file to disk and close HDU handle
     hdulist = fits.HDUList([primary_hdu, table_hdu])
@@ -1232,3 +1479,173 @@ def build_offline_report_html(
         use_exp,
         relative_paths=relative_paths
     )
+
+
+def _fits_json_val(raw_val):
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, (bool, np.bool_)):
+        return bool(raw_val)
+    if isinstance(raw_val, (int, np.integer)):
+        return int(raw_val)
+    if isinstance(raw_val, (float, np.floating)):
+        fval = float(raw_val)
+        if math.isfinite(fval):
+            return fval
+        return None
+    if isinstance(raw_val, bytes):
+        return raw_val.decode("utf-8", errors="replace").strip()
+    return str(raw_val).strip()
+
+
+def _extract_fits_header_dict(hdr):
+    out = {}
+    if hdr is None:
+        return out
+    for card in hdr.cards:
+        kw = str(card.keyword or "").strip()
+        if len(kw) == 0 or kw in ("COMMENT", "HISTORY", ""):
+            continue
+        out[kw] = _fits_json_val(card.value)
+    return out
+
+
+def _pick_fits_column_name(col_names, candidates):
+    upper_map = {}
+    for cname in col_names:
+        upper_map[str(cname).strip().upper()] = str(cname)
+    for cand in candidates:
+        if cand in upper_map:
+            return upper_map[cand]
+    return ""
+
+
+def _sample_fits_column(tbl_data, col_name, idx_arr):
+    vals = []
+    if not col_name:
+        return vals
+    col_arr = tbl_data[col_name]
+    for idx_val in idx_arr:
+        vals.append(_fits_json_val(col_arr[int(idx_val)]))
+    return vals
+
+
+# ---------------------------------------------------------------------
+# NAME: Read-Only FITS Light-Curve and Header Inspector
+# FORMULA: idx = linspace(0, N - 1, min(1500, N))
+# WHAT IT DOES: Reads FITS headers, downsampled light curve, and 50 preview rows
+# HOW IT HELPS: Powers the mobile FITS inspector without spawning worker tasks
+# QUANTITIES:
+#   abs_path      : Validated path to an existing FITS file (string)
+#   max_points    : Maximum evenly spaced points for plot series (integer)
+#   preview_limit : Maximum raw table rows in preview_rows (integer)
+#   payload       : JSON-serializable inspection dictionary (dict)
+# ---------------------------------------------------------------------
+def inspect_fits_file(abs_path, max_points=1500, preview_limit=50):
+    headers_primary = {}
+    headers_table = {}
+    columns = []
+    row_count = 0
+    preview_rows = []
+    time_col = ""
+    flux_col = ""
+    err_col = ""
+    model_col = ""
+    resid_col = ""
+    time_vals = []
+    flux_vals = []
+    err_vals = []
+    model_vals = []
+    resid_vals = []
+
+    with fits.open(abs_path, memmap=False) as hdul:
+        if len(hdul) > 0:
+            headers_primary = _extract_fits_header_dict(hdul[0].header)
+
+        tbl_hdu = None
+        h_idx = 1
+        while h_idx < len(hdul):
+            cand_hdu = hdul[h_idx]
+            if cand_hdu.data is not None and getattr(cand_hdu, "columns", None) is not None:
+                tbl_hdu = cand_hdu
+                break
+            h_idx = (h_idx + 1)
+
+        if tbl_hdu is not None:
+            headers_table = _extract_fits_header_dict(tbl_hdu.header)
+            for cname in tbl_hdu.columns.names:
+                columns.append(str(cname))
+            tbl_data = tbl_hdu.data
+            row_count = int(len(tbl_data))
+
+            n_prev = min(int(preview_limit), row_count)
+            r_idx = 0
+            while r_idx < n_prev:
+                row_vals = []
+                for cname in columns:
+                    row_vals.append(_fits_json_val(tbl_data[cname][r_idx]))
+                preview_rows.append(row_vals)
+                r_idx = (r_idx + 1)
+
+            if row_count > 0:
+                safe_max = max(10, int(max_points))
+                if row_count > safe_max:
+                    idx_arr = np.linspace(0, row_count - 1, safe_max, dtype=int)
+                else:
+                    idx_arr = np.arange(row_count, dtype=int)
+
+                time_col = _pick_fits_column_name(
+                    columns,
+                    ("TIME_REL_D", "TIME_BTJD", "TIME", "HJD", "BJD", "T")
+                )
+                flux_col = _pick_fits_column_name(
+                    columns,
+                    ("MAGNIFICATION", "FLUX_NORM", "FLUX_DETRENDED", "FLUX", "MAG")
+                )
+                err_col = _pick_fits_column_name(
+                    columns,
+                    ("MAG_ERR", "FLUX_ERR_NORM", "FLUX_ERR", "ERR")
+                )
+                model_col = _pick_fits_column_name(
+                    columns,
+                    ("PSPL_MODEL", "MODEL_FLUX", "TREND_FLUX", "MODEL")
+                )
+                resid_col = _pick_fits_column_name(
+                    columns,
+                    ("RESIDUAL_SIGMA", "RESIDUAL")
+                )
+
+                time_vals = _sample_fits_column(tbl_data, time_col, idx_arr)
+                flux_vals = _sample_fits_column(tbl_data, flux_col, idx_arr)
+                err_vals = _sample_fits_column(tbl_data, err_col, idx_arr)
+                model_vals = _sample_fits_column(tbl_data, model_col, idx_arr)
+                resid_vals = _sample_fits_column(tbl_data, resid_col, idx_arr)
+        elif len(hdul) > 1:
+            headers_table = _extract_fits_header_dict(hdul[1].header)
+
+    t0_d_val = headers_table.get("T0_D", headers_primary.get("T0_D", 0.0))
+    mag_ref_val = headers_table.get("MAG_REF", headers_primary.get("MAG_REF", None))
+
+    return {
+        "headers": {
+            "primary": headers_primary,
+            "table": headers_table
+        },
+        "columns": columns,
+        "row_count": row_count,
+        "series": {
+            "time_col": time_col,
+            "flux_col": flux_col,
+            "err_col": err_col,
+            "model_col": model_col,
+            "resid_col": resid_col,
+            "time": time_vals,
+            "flux": flux_vals,
+            "err": err_vals,
+            "model": model_vals,
+            "resid": resid_vals,
+            "t0_d": t0_d_val,
+            "mag_ref": mag_ref_val
+        },
+        "preview_rows": preview_rows
+    }

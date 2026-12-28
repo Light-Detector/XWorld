@@ -42,7 +42,14 @@ if [ "$(check_status_code)" = "200" ]; then
 fi
 "$SCRIPT_DIR/stop_exo.sh" >/dev/null 2>&1 || true
 
-python3 "$SCRIPT_DIR/server/exo_daemon.py" </dev/null >/tmp/exo_daemon.log 2>&1 &
+PY="$SCRIPT_DIR/.venv/bin/python"
+[ -x "$PY" ] || PY="python3"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"
+export MPLBACKEND="${MPLBACKEND:-Agg}"
+"$PY" "$SCRIPT_DIR/server/exo_daemon.py" </dev/null >/tmp/exo_daemon.log 2>&1 &
 
 WAIT_STEP=0
 while [ "$WAIT_STEP" -lt 25 ]; do

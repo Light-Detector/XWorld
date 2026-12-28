@@ -443,7 +443,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "TIC_111222", meta, t, f_raw, e_raw, out_paths, primary_mask_list=None, scan_mode="sector", offline=True
             )
             self.assertEqual(decision, "planet_candidate")
-            fits_file = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_111222.fits")
+            fits_file = os.path.join(out_paths["exports_dir"], "permanent", "tess", "hlsp_exo_tic_111222.fits")
             with fits.open(fits_file) as hdul:
                 err_med = float(np.median(hdul[1].data["FLUX_ERR_NORM"]))
                 self.assertLess(err_med, 0.05)
@@ -759,9 +759,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                 offline=True
             )
             self.assertEqual(v_b1, "monotransit_candidate")
-            png_b1_perm = os.path.join(out_paths["exports_dir"], "permanent", "TIC_V4_BATCH_A.png")
+            png_b1_perm = os.path.join(out_paths["exports_dir"], "permanent", "tess", "TIC_V4_BATCH_A.png")
             png_b1_temp = os.path.join(out_paths["exports_dir"], "temp", "TIC_V4_BATCH_A.png")
-            fits_b1 = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_v4_batch_a.fits")
+            fits_b1 = os.path.join(out_paths["exports_dir"], "permanent", "tess", "hlsp_exo_tic_v4_batch_a.fits")
             self.assertTrue(os.path.exists(png_b1_perm))
             self.assertTrue(os.path.exists(fits_b1))
 
@@ -945,8 +945,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_STAGED_EP", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
             self.assertEqual(v_ep, "planet_candidate")
-            png_ep = os.path.join(out_paths["exports_dir"], "permanent", "TIC_STAGED_EP.png")
-            fits_ep = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_ep.fits")
+            png_ep = os.path.join(out_paths["exports_dir"], "permanent", "tess", "TIC_STAGED_EP.png")
+            fits_ep = os.path.join(out_paths["exports_dir"], "permanent", "tess", "hlsp_exo_tic_staged_ep.fits")
             self.assertTrue(os.path.exists(png_ep))
             self.assertTrue(os.path.exists(fits_ep))
             with fits.open(fits_ep) as h_ep:
@@ -963,8 +963,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_STAGED_OFF", meta_cand, t, f, err, out_paths, scan_mode="sector", offline=False
                 )
             self.assertEqual(v_off, "planet_candidate")
-            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "TIC_STAGED_OFF.png")))
-            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_staged_off.fits")))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "tess", "TIC_STAGED_OFF.png")))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "tess", "hlsp_exo_tic_staged_off.fits")))
 
             # No-transit quiet star skips Stage D, saves temp PNG only, and writes none.fits
             rng = np.random.RandomState(55)
@@ -1487,15 +1487,18 @@ class TestXWorldsPipeline(unittest.TestCase):
                 port = httpd.server_address[1]
                 th = threading.Thread(target=httpd.serve_forever, daemon=True)
                 th.start()
-                with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
-                    resp = urllib.request.urlopen(
-                        "http://127.0.0.1:" + str(port) + "/api/scan?mode=faint&sector=55&targets=2&offline=1"
-                    )
-                    body = resp.read().decode("utf-8")
-                    self.assertIn("mode=faint", body)
-                    m_popen.assert_called_once()
-                httpd.shutdown()
-                httpd.server_close()
+                try:
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                        resp = urllib.request.urlopen(
+                            "http://127.0.0.1:" + str(port) + "/api/scan?mode=faint&sector=55&targets=2&offline=1"
+                        )
+                        body = resp.read().decode("utf-8")
+                        self.assertIn("mode=faint", body)
+                        m_popen.assert_called_once()
+                finally:
+                    httpd.shutdown()
+                    th.join(timeout=2.0)
+                    httpd.server_close()
             finally:
                 exo_daemon.STATE_JSON = orig_st
                 exo_daemon.CANDIDATES_CSV = orig_csv
@@ -1626,7 +1629,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                  patch.object(data_fetch, "fetch_ogle_photometry", return_value=(t_grid + 2461000.0, f_wing, e_grid)):
                 n_live = exo_worker.scan_ogle_microlensing_targets(1, "", False, out_paths)
             self.assertEqual(n_live, 1)
-            out_ogle_fits = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_ogle-2026-blg-0001.fits")
+            out_ogle_fits = os.path.join(out_paths["exports_dir"], "permanent", "ogle", "hlsp_exo_ogle-2026-blg-0001.fits")
             with fits.open(out_ogle_fits) as h_live:
                 self.assertEqual(h_live[0].header["TELESCOP"], "OGLE")
                 self.assertEqual(h_live[0].header["HLSPSRC"], "OGLE")
@@ -1648,15 +1651,18 @@ class TestXWorldsPipeline(unittest.TestCase):
                 port = httpd.server_address[1]
                 th = threading.Thread(target=httpd.serve_forever, daemon=True)
                 th.start()
-                with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
-                    resp = urllib.request.urlopen(
-                        "http://127.0.0.1:" + str(port) + "/api/scan?mode=ogle&targets=2&offline=1"
-                    )
-                    body = resp.read().decode("utf-8")
-                    self.assertIn("mode=ogle", body)
-                    m_popen.assert_called_once()
-                httpd.shutdown()
-                httpd.server_close()
+                try:
+                    with patch.object(exo_daemon.subprocess, "Popen") as m_popen:
+                        resp = urllib.request.urlopen(
+                            "http://127.0.0.1:" + str(port) + "/api/scan?mode=ogle&targets=2&offline=1"
+                        )
+                        body = resp.read().decode("utf-8")
+                        self.assertIn("mode=ogle", body)
+                        m_popen.assert_called_once()
+                finally:
+                    httpd.shutdown()
+                    th.join(timeout=2.0)
+                    httpd.server_close()
             finally:
                 exo_daemon.STATE_JSON = orig_st
                 exo_daemon.CANDIDATES_CSV = orig_csv
@@ -3402,7 +3408,8 @@ class TestXWorldsPipeline(unittest.TestCase):
 
         def capture_subplots(*args, **kwargs):
             fig, axes = orig_subplots(*args, **kwargs)
-            captured_figs.append((fig, axes))
+            if len(args) >= 2 and args[0] == 3 and args[1] == 1:
+                captured_figs.append((fig, axes))
             return fig, axes
 
         with tempfile.TemporaryDirectory() as tmp_d:
@@ -3469,23 +3476,32 @@ class TestXWorldsPipeline(unittest.TestCase):
             self.assertIn("OGLE-IV Microlensing", title_txt)
             self.assertNotIn("Roman Microlensing", title_txt)
             x_lo, x_hi = axes[0].get_xlim()
-            self.assertGreaterEqual(x_lo, -370.0)
-            self.assertLessEqual(x_hi, 125.0)
+            self.assertGreaterEqual(x_lo, 10900.0)
+            self.assertLessEqual(x_hi, 11125.0)
+            self.assertTrue(axes[0].yaxis_inverted())
             leg3_texts = [t.get_text() for t in axes[2].get_legend().get_texts()]
-            self.assertTrue(any("|Residual| / (Error x " in s for s in leg3_texts), leg3_texts)
+            self.assertTrue(any("(F_obs - F_model) / sigma_new" in s for s in leg3_texts), leg3_texts)
+            for cap_fig, _ in captured_figs:
+                plt.close(cap_fig)
+            captured_figs.clear()
 
             with open(out_paths["log_file"], "r", encoding="utf-8") as fl:
                 log_txt = fl.read()
             self.assertIn("BaseMAD=", log_txt)
             self.assertIn("SeeR=", log_txt)
+            self.assertIn("Chi2/dof=", log_txt)
+            self.assertIn("AutoZ=", log_txt)
+            self.assertIn("dChi2_piE=", log_txt)
 
-            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "OGLE-2026-BLG-0007.png")))
-            fits_p = os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_ogle-2026-blg-0007.fits")
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "ogle", "OGLE-2026-BLG-0007.png")))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "ogle", "OGLE-2026-BLG-0007_corner.png")))
+            fits_p = os.path.join(out_paths["exports_dir"], "permanent", "ogle", "hlsp_exo_ogle-2026-blg-0007.fits")
             with fits.open(fits_p) as hdul:
                 self.assertIn("BASE_MAD", hdul[1].header)
                 self.assertIn("ANOM_CHI2", hdul[1].header)
                 self.assertIn("RESIDUAL_SIGMA", hdul[1].columns.names)
             self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "OGLE-2026-BLG-0008.png")))
+            self.assertTrue(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "OGLE-2026-BLG-0008_corner.png")))
             self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_ogle-2026-blg-0008.fits")))
             self.assertFalse(os.path.exists(os.path.join(out_paths["exports_dir"], "temp", "hlsp_exo_ogle-2026-blg-0008.fits")))
             with open(out_paths["candidates_csv"], "r", encoding="utf-8") as f_og_csv:
@@ -3726,7 +3742,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                     "TIC_444556", meta_qlp2, t_qlp, f_qlp_pos, e_qlp, out_paths, scan_mode="faint", offline=True, hlsp_source="QLP"
                 )
             self.assertIn(verdict_qlp2, config.PERMANENT_EXPORT_DECISIONS)
-            with fits.open(os.path.join(out_paths["exports_dir"], "permanent", "hlsp_exo_tic_444556.fits")) as hdul:
+            with fits.open(os.path.join(out_paths["exports_dir"], "permanent", "tess", "hlsp_exo_tic_444556.fits")) as hdul:
                 self.assertEqual(float(hdul[0].header["TEFF"]), 0.0)
                 self.assertEqual(float(hdul[0].header["RAD"]), 0.0)
 
@@ -5076,7 +5092,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "      match: (req) => {\n"
             "        const rawKey = typeof req === 'string' ? req : req.url;\n"
             "        const pathKey = rawKey.startsWith('http') ? new URL(rawKey).pathname : rawKey;\n"
-            "        const c = cacheStore['xworlds-shell-v6'] || {};\n"
+            "        const c = cacheStore['xworlds-shell-v9'] || {};\n"
             "        return Promise.resolve(c[rawKey] || c[pathKey] || undefined);\n"
             "      }\n"
             "    },\n"
@@ -5098,7 +5114,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "  let installDone = null;\n"
             "  swListeners.install({ waitUntil: (p) => { installDone = p; } });\n"
             "  await installDone;\n"
-            "  const c3 = cacheStore['xworlds-shell-v6'] || {};\n"
+            "  const c3 = cacheStore['xworlds-shell-v9'] || {};\n"
             "  if (c3['/'] || c3['/index.html']) throw new Error('sw install cached 42-byte fallback HTML');\n"
             "  if (!c3['/app.js']) throw new Error('sw install missed /app.js');\n"
             "  let fetchResP = null;\n"
@@ -6448,7 +6464,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         self.assertIn('execCommand("copy")', app_src)
         self.assertIn("Copied!", app_src)
         self.assertIn("Copy Failed", app_src)
-        self.assertIn('CACHE_NAME = "xworlds-shell-v6"', sw_src)
+        self.assertIn('CACHE_NAME = "xworlds-shell-v9"', sw_src)
         self.assertIn('"/index.html"', sw_src)
         self.assertIn('"/app.js"', sw_src)
 
@@ -6603,6 +6619,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "known_ctoi_match",
             "microlensing_anomaly",
             "microlensing_wing_anomaly",
+            "microlensing_parallax_anomaly",
             "ffp_candidate",
         )
         self.assertEqual(config.CANDIDATE_EXPORT_DECISIONS, expected_decisions)
@@ -6633,8 +6650,8 @@ class TestXWorldsPipeline(unittest.TestCase):
             with patch.object(sim_mod, "simulate_light_curve", return_value=planet_lc):
                 found_p = exo_worker.scan_microlensing_targets(1, out_p, offline=True)
             self.assertEqual(found_p, 1)
-            self.assertTrue(os.path.exists(os.path.join(out_p["exports_dir"], "permanent", "ROMAN_SIM_001.png")))
-            self.assertTrue(os.path.exists(os.path.join(out_p["exports_dir"], "permanent", "hlsp_exo_roman_sim_001.fits")))
+            self.assertTrue(os.path.exists(os.path.join(out_p["exports_dir"], "permanent", "simulated", "ROMAN_SIM_001.png")))
+            self.assertTrue(os.path.exists(os.path.join(out_p["exports_dir"], "permanent", "simulated", "hlsp_exo_roman_sim_001.fits")))
 
         # 3. Verify offline and ZIP HTML reports omit img, HLSP FITS text, and empty card-links for none.png/none.fits
         with tempfile.TemporaryDirectory() as tmp_h:
@@ -7087,6 +7104,1077 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "if (c.buildExportAssetUrl('temp/TIC_2.png') !== '/exports/temp/TIC_2.png') throw new Error('bad temp url');\n"
             )
             self.assertEqual(subprocess.run([node_bin, "-e", js_chk], capture_output=True, text=True).returncode, 0)
+
+
+    def test_nested_sampling_and_posterior_corner_plots(self):
+        """Verify fit_pspl_nested parameter recovery, finite logz, equal weights, and corner PNGs."""
+        import math
+        from unittest.mock import patch
+        from xworlds import microlensing_math
+
+        rng = np.random.RandomState(77)
+        t = np.linspace(-60.0, 60.0, 320)
+        a_true = microlensing_math.vb_pspl_magnification(t, 12.5, 0.18, 14.0)
+        flux = (0.75 * a_true) + 0.25 + rng.normal(0.0, 0.008, len(t))
+        err = np.full_like(t, 0.008, dtype=np.float64)
+
+        res_ns = microlensing_math.fit_pspl_nested(t, flux, err, nlive=50, maxcall=4000, seed=42)
+        self.assertEqual(res_ns["sampler_used"], "nested")
+        self.assertLess(abs(res_ns["t0_days"] - 12.5), 0.5)
+        self.assertGreater(res_ns["tE_days"], 10.5)
+        self.assertLess(res_ns["tE_days"], 17.5)
+        self.assertIsNotNone(res_ns["logz"])
+        self.assertIsNotNone(res_ns["logz_err"])
+        self.assertTrue(math.isfinite(float(res_ns["logz"])))
+        self.assertTrue(math.isfinite(float(res_ns["logz_err"])))
+        self.assertGreaterEqual(float(res_ns["logz_err"]), 0.0)
+        self.assertEqual(res_ns["posterior_labels"], ["t0 (d)", "tE (d)", "u0", "fs"])
+        samp_ns = res_ns["posterior_samples"]
+        self.assertEqual(samp_ns.ndim, 2)
+        self.assertEqual(samp_ns.shape[1], 4)
+        self.assertGreaterEqual(samp_ns.shape[0], 10)
+        self.assertLessEqual(samp_ns.shape[0], 400)
+        self.assertTrue(np.all(np.isfinite(samp_ns)))
+
+        res_mc = microlensing_math.fit_pspl_emcee(t, flux, err, nwalkers=8, nburn=15, nsteps=30, seed=42)
+        self.assertEqual(res_mc["sampler_used"], "emcee")
+        self.assertIsNone(res_mc["logz"])
+        self.assertIsNone(res_mc["logz_err"])
+        samp_mc = res_mc["posterior_samples"]
+        self.assertEqual(samp_mc.shape[1], 4)
+        # 30 steps -> 30% burn-in discarded -> 21 * 8 = 168 post-burn-in samples
+        self.assertLessEqual(samp_mc.shape[0], 168)
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            corner_mc = os.path.join(tmp_d, "emcee_corner.png")
+            corner_ns = os.path.join(tmp_d, "nested_corner.png")
+            microlensing_math.save_posterior_corner_plot(
+                samp_mc, res_mc["posterior_labels"], corner_mc, "SYNTH_MC", sampler_used="emcee"
+            )
+            microlensing_math.save_posterior_corner_plot(
+                samp_ns,
+                res_ns["posterior_labels"],
+                corner_ns,
+                "SYNTH_NS",
+                sampler_used="nested",
+                logz=res_ns["logz"],
+                logz_err=res_ns["logz_err"]
+            )
+            for c_path in (corner_mc, corner_ns):
+                self.assertTrue(os.path.exists(c_path))
+                self.assertGreater(os.path.getsize(c_path), 2000)
+                with open(c_path, "rb") as f_c:
+                    self.assertEqual(f_c.read(8), b"\x89PNG\r\n\x1a\n")
+
+        with patch.dict(sys.modules, {"dynesty": None}):
+            res_fb = microlensing_math.fit_pspl_nested(t, flux, err, seed=42)
+        self.assertEqual(res_fb["sampler_used"], "emcee")
+        self.assertIsNone(res_fb["logz"])
+
+    def test_saved_candidates_replay_offline_nested_filter_and_protection(self):
+        """Verify scan_saved_candidates offline TESS+OGLE replay, nested sampler, filter, and permanent protection."""
+        from unittest.mock import patch
+        from lab.demonstration.simulate import simulate_light_curve
+        from xworlds import data_fetch, export_tools
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            perm_dir = out_paths["permanent_dir"]
+            temp_dir = out_paths["temp_dir"]
+
+            # 1. Seed permanent TESS positive (stays positive)
+            perm_tess_dir = os.path.join(perm_dir, "tess")
+            perm_ogle_dir = os.path.join(perm_dir, "ogle")
+            t_k, f_k = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0012)
+            e_k = np.full_like(f_k, 0.0012, dtype=np.float64)
+            fits_keep = os.path.join(perm_tess_dir, "hlsp_exo_tic_perm_keep.fits")
+            png_keep = os.path.join(perm_tess_dir, "TIC_PERM_KEEP.png")
+            export_tools.save_transit_fits_table(
+                fits_keep, t_k, f_k, e_k, f_k, np.zeros_like(t_k), "TIC_PERM_KEEP",
+                header_cards={"TICID": 1001, "SECTOR": 55, "RA_OBJ": 45.0, "DEC_OBJ": 15.0, "TEFF": 5700.0, "RAD": 1.0, "DISPOS": "planet_candidate"}
+            )
+            with open(png_keep, "wb") as fk:
+                fk.write(b"PERM_PNG_KEEP")
+
+            # 2. Seed permanent TESS candidate containing pure flat noise (will demote to no_transit on replay)
+            rng = np.random.RandomState(91)
+            f_flat = 1.0 + rng.normal(0.0, 0.001, len(t_k))
+            fits_demote = os.path.join(perm_tess_dir, "hlsp_exo_tic_perm_demote.fits")
+            png_demote = os.path.join(perm_tess_dir, "TIC_PERM_DEMOTE.png")
+            export_tools.save_transit_fits_table(
+                fits_demote, t_k, f_flat, e_k, f_flat, np.zeros_like(t_k), "TIC_PERM_DEMOTE",
+                header_cards={"TICID": 1002, "SECTOR": 55, "RA_OBJ": 46.0, "DEC_OBJ": 16.0, "TEFF": 5700.0, "RAD": 1.0, "DISPOS": "planet_candidate"}
+            )
+            with open(png_demote, "wb") as fd:
+                fd.write(b"ARCHIVE_DO_NOT_DELETE")
+
+            # 3. Seed permanent OGLE planetary event stored in FITS
+            rt, rf, re, rq, _ = simulate_light_curve("planet", seed=42, cadence_minutes=30.0)
+            ok_m = rq == 0
+            fits_ogle = os.path.join(perm_ogle_dir, "hlsp_exo_ogle-2026-blg-9001.fits")
+            export_tools.save_microlensing_fits_table(
+                fits_ogle, rt[ok_m], rf[ok_m], re[ok_m], np.ones_like(rt[ok_m]), np.zeros_like(rt[ok_m]),
+                "OGLE-2026-BLG-9001",
+                header_cards={"RA_OBJ": 270.1, "DEC_OBJ": -27.5, "T0_D": 2461350.0, "TE_D": 12.0, "U0": 0.15, "DISPOS": "microlensing_anomaly"},
+                telescop="OGLE"
+            )
+
+            # Test target_filter replays only requested OGLE target cleanly
+            cnt_filt = exo_worker.scan_saved_candidates(
+                10, out_paths, target_filter="OGLE-2026-BLG-9001", ml_sampler="nested", offline=True, candidate_type="ogle"
+            )
+            self.assertEqual(cnt_filt, 1)
+            self.assertTrue(os.path.exists(os.path.join(perm_ogle_dir, "OGLE-2026-BLG-9001_corner.png")))
+            self.assertFalse(os.path.exists(os.path.join(temp_dir, "TIC_PERM_DEMOTE.png")))
+
+            # Replay TESS saved candidates separately (strict single-type isolation)
+            cnt_tess = exo_worker.scan_saved_candidates(
+                10, out_paths, target_filter="", ml_sampler="nested", offline=True, candidate_type="tess"
+            )
+            self.assertEqual(cnt_tess, 1)
+            # Reclassified permanent target gets refreshed plot in temp/, NEVER deleting permanent files!
+            self.assertTrue(os.path.exists(os.path.join(temp_dir, "TIC_PERM_DEMOTE.png")))
+            self.assertTrue(os.path.exists(fits_demote))
+            self.assertTrue(os.path.exists(png_demote))
+            with open(png_demote, "rb") as fd_chk:
+                self.assertEqual(fd_chk.read(), b"ARCHIVE_DO_NOT_DELETE")
+
+            log_txt = open(out_paths["log_file"], "r", encoding="utf-8").read()
+            self.assertIn("Replay verdict: TIC_PERM_KEEP | old=planet_candidate -> new=planet_candidate", log_txt)
+            self.assertIn("Replay verdict: TIC_PERM_DEMOTE | old=planet_candidate -> new=no_transit", log_txt)
+            self.assertIn("Replay verdict: OGLE-2026-BLG-9001 | old=microlensing_anomaly -> new=microlensing_anomaly", log_txt)
+            self.assertIn("Sampler=nested", log_txt)
+            self.assertIn("lnZ=", log_txt)
+
+            csv_txt = open(out_paths["candidates_csv"], "r", encoding="utf-8").read()
+            self.assertIn("TIC_PERM_DEMOTE", csv_txt)
+            self.assertIn("temp/TIC_PERM_DEMOTE.png", csv_txt)
+
+            # 4. Also verify live OGLE replay fallback from ECSV without local FITS creates temp corner on pspl_normal
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "OGLE-2026-BLG-9002", 271.0, -28.0, 2461340.0, 12.0,
+                2.0, 0.0, 1.0, "microlensing_anomaly", "none.png", "none.fits", scan_mode="ogle", hlsp_source="OGLE"
+            )
+            export_tools.export_ecsv_catalog(out_paths["candidates_csv"], out_paths["candidates_ecsv"])
+            st_s, sf_s, se_s, sq_s, _ = simulate_light_curve("single", seed=7, cadence_minutes=30.0)
+            ok_s = sq_s == 0
+            with patch.object(data_fetch, "fetch_ogle_photometry", return_value=(st_s[ok_s], sf_s[ok_s], se_s[ok_s])) as m_phot:
+                cnt_live = exo_worker.scan_saved_candidates(
+                    10, out_paths, target_filter="OGLE-2026-BLG-9002", ml_sampler="nested", offline=False
+                )
+            self.assertEqual(cnt_live, 0)
+            m_phot.assert_called_once()
+            self.assertIn("/2026/blg-9002/phot.dat", m_phot.call_args[0][0])
+            self.assertTrue(os.path.exists(os.path.join(temp_dir, "OGLE-2026-BLG-9002.png")))
+            self.assertTrue(os.path.exists(os.path.join(temp_dir, "OGLE-2026-BLG-9002_corner.png")))
+
+    def test_api_start_candidates_sampler_routes_and_ui_corner_toggle(self):
+        """Verify POST /api/start mode=candidates/ml_sampler/target_filter, corner serving, ZIP, and UI controls."""
+        import io
+        import json
+        import shutil
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        import zipfile
+        from http.server import HTTPServer
+        from unittest.mock import patch
+        from xworlds import export_tools, vetting
+
+        orig_attrs = {
+            "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+            "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
+            "STATE_JSON": exo_daemon.STATE_JSON,
+            "ECSV_FILE": exo_daemon.ECSV_FILE,
+            "LOG_FILE": exo_daemon.LOG_FILE,
+            "MICROLENSING_META_JSON": exo_daemon.MICROLENSING_META_JSON,
+            "SCAN_PROGRESS_JSON": exo_daemon.SCAN_PROGRESS_JSON,
+            "CATALOG_CACHE_FILE": exo_daemon.CATALOG_CACHE_FILE,
+            "TOI_CACHE_CSV": exo_daemon.TOI_CACHE_CSV,
+            "EXPORTS_DIR": config.EXPORTS_DIR,
+        }
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            perm_lc = os.path.join(out_paths["permanent_dir"], "OGLE-2026-BLG-0920.png")
+            perm_co = os.path.join(out_paths["permanent_dir"], "OGLE-2026-BLG-0920_corner.png")
+            temp_co = os.path.join(out_paths["temp_dir"], "OGLE-2026-BLG-9002_corner.png")
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            for p_f in (perm_lc, perm_co, temp_co):
+                with open(p_f, "wb") as fw:
+                    fw.write(png_bytes)
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "OGLE-2026-BLG-0920", 270.9, -26.7, 2461343.0, 138.4,
+                6.6, 0.14, 8.78, "microlensing_anomaly", "permanent/OGLE-2026-BLG-0920.png", "none.fits",
+                scan_mode="ogle", hlsp_source="OGLE"
+            )
+            vetting.save_microlensing_meta_entry(
+                out_paths["microlensing_meta_json"],
+                "OGLE-2026-BLG-0920",
+                corner_path="permanent/OGLE-2026-BLG-0920_corner.png",
+                sampler_used="nested",
+                logz=-123.45,
+                logz_err=0.42
+            )
+            exo_worker.update_pipeline_state("idle", "none", out_paths["candidates_csv"], out_paths["state_json"], "ogle")
+
+            exo_daemon.CANDIDATES_CSV = out_paths["candidates_csv"]
+            exo_daemon.CANDIDATES_BACKUP_CSV = os.path.join(tmp_d, "candidates_backup.csv")
+            exo_daemon.ECSV_FILE = out_paths["candidates_ecsv"]
+            exo_daemon.STATE_JSON = out_paths["state_json"]
+            exo_daemon.LOG_FILE = out_paths["log_file"]
+            exo_daemon.MICROLENSING_META_JSON = out_paths["microlensing_meta_json"]
+            exo_daemon.SCAN_PROGRESS_JSON = os.path.join(tmp_d, "scan_progress.json")
+            exo_daemon.CATALOG_CACHE_FILE = os.path.join(tmp_d, "catalog_index.json")
+            exo_daemon.TOI_CACHE_CSV = os.path.join(tmp_d, "toi_cache.csv")
+            config.EXPORTS_DIR = out_paths["exports_dir"]
+
+            launched_cmds = []
+
+            class DummyProc:
+                def __init__(self, pid_val):
+                    self.pid = pid_val
+
+            def fake_popen(cmd, **kwargs):
+                launched_cmds.append((list(cmd), kwargs))
+                return DummyProc(999999)
+
+            srv = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            try:
+                with patch.object(exo_daemon.subprocess, "Popen", side_effect=fake_popen), \
+                     patch.object(exo_daemon, "is_worker_scan_active", return_value=False):
+                    for body_obj in (
+                        {"mode": "candidates", "ml_sampler": "nested", "target_filter": "OGLE-2026-BLG-0920", "targets": 10, "offline": True},
+                        {"mode": "candidates", "ml_sampler": "emcee", "targets": 5, "offline": True},
+                    ):
+                        req = urllib.request.Request(
+                            base_url + "/api/start",
+                            data=json.dumps(body_obj).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+
+                    bad_req = urllib.request.Request(
+                        base_url + "/api/start",
+                        data=json.dumps({"mode": "candidates", "ml_sampler": "invalid"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
+                        urllib.request.urlopen(bad_req, timeout=5)
+                    self.assertEqual(bad_ctx.exception.code, 400)
+
+                self.assertEqual(len(launched_cmds), 2)
+                cmd_nested, cmd_emcee = launched_cmds[0][0], launched_cmds[1][0]
+                self.assertIn("--mode", cmd_nested)
+                self.assertEqual(cmd_nested[cmd_nested.index("--mode") + 1], "candidates")
+                self.assertIn("--ml-sampler", cmd_nested)
+                self.assertEqual(cmd_nested[cmd_nested.index("--ml-sampler") + 1], "nested")
+                self.assertIn("--target-filter", cmd_nested)
+                self.assertEqual(cmd_nested[cmd_nested.index("--target-filter") + 1], "OGLE-2026-BLG-0920")
+                self.assertEqual(cmd_emcee[cmd_emcee.index("--ml-sampler") + 1], "emcee")
+
+                # Verify corner PNG serving + traversal rejection + metadata API + ZIP bundle
+                self.assertEqual(urllib.request.urlopen(base_url + "/exports/permanent/OGLE-2026-BLG-0920_corner.png", timeout=5).status, 200)
+                self.assertEqual(urllib.request.urlopen(base_url + "/exports/temp/OGLE-2026-BLG-9002_corner.png", timeout=5).status, 200)
+                with self.assertRaises(urllib.error.HTTPError) as tr_err:
+                    urllib.request.urlopen(base_url + "/exports/permanent/..%2fcandidates.csv", timeout=5)
+                self.assertIn(tr_err.exception.code, (403, 404))
+
+                recs = json.loads(urllib.request.urlopen(base_url + "/api/candidates_json", timeout=5).read().decode("utf-8"))
+                self.assertEqual(recs[0]["corner_path"], "permanent/OGLE-2026-BLG-0920_corner.png")
+                self.assertEqual(recs[0]["sampler_used"], "nested")
+                self.assertEqual(recs[0]["logz"], "-123.45")
+
+                zip_bytes = urllib.request.urlopen(base_url + "/api/export_zip", timeout=5).read()
+                with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                    self.assertIn("exports/permanent/OGLE-2026-BLG-0920_corner.png", zf.namelist())
+
+                # Verify /api/clear removes temp corner plot but retains permanent corner plot
+                urllib.request.urlopen(base_url + "/api/clear", timeout=5).read()
+                self.assertTrue(os.path.exists(perm_co))
+                self.assertFalse(os.path.exists(temp_co))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                for k_attr, v_orig in orig_attrs.items():
+                    if k_attr == "EXPORTS_DIR":
+                        config.EXPORTS_DIR = v_orig
+                    else:
+                        setattr(exo_daemon, k_attr, v_orig)
+
+        # Verify web/index.html & web/app.js controls, payload forwarding, and card toggle behavior
+        with open(os.path.join(config.WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        self.assertIn('value="candidates"', html_src)
+        self.assertIn('id="ml-sampler"', html_src)
+        self.assertIn('id="target-filter"', html_src)
+        self.assertIn("Lightcurve | Corner", html_src)
+        self.assertIn("ml_sampler", app_src)
+        self.assertIn("target_filter", app_src)
+        self.assertIn("toggleCardPlotView", app_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            import re
+            m_js = re.findall(r"<script(?![^>]*src=)[^>]*>([\s\S]*?)</script>", html_src)
+            inline_js = m_js[-1] if m_js else ""
+            node_test = (
+                "const vm = require('vm');\n"
+                "(async () => {\n"
+                "  const store = {};\n"
+                "  function makeEl(extra) {\n"
+                "    const ls = {};\n"
+                "    return Object.assign({\n"
+                "      value: '', checked: false, disabled: false, textContent: '', innerHTML: '', src: '', href: '', alt: '', className: '',\n"
+                "      style: {}, options: [], attrs: {},\n"
+                "      classList: { add: () => {}, remove: () => {} },\n"
+                "      addEventListener: (ev, fn) => { (ls[ev] = ls[ev] || []).push(fn); },\n"
+                "      trigger: (ev) => { (ls[ev] || []).forEach(fn => fn()); },\n"
+                "      appendChild: (o) => {}, setAttribute: function(k, v) { this.attrs[k] = v; }, getAttribute: function(k) { return this.attrs[k]; }\n"
+                "    }, extra || {});\n"
+                "  }\n"
+                "  const elems = {\n"
+                "    'scan-mode': makeEl({ value: 'sibling', options: [{ value: 'sibling' }, { value: 'ogle' }, { value: 'candidates' }] }),\n"
+                "    'ml-sampler': makeEl({ value: 'emcee', options: [{ value: 'emcee' }, { value: 'nested' }] }),\n"
+                "    'target-filter': makeEl({ value: '' }),\n"
+                "    'target-filter-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'datasetSelect': makeEl({ value: 'exofop_all_tois', options: [{ value: 'exofop_all_tois' }] }),\n"
+                "    'scan-offset': makeEl({ value: '0' }), 'scan-targets': makeEl({ value: '15' }),\n"
+                "    'scan-order': makeEl({ value: 'reverse' }), 'scan-offline': makeEl({ checked: false }),\n"
+                "    'scan-skip-scanned': makeEl({ checked: true }), 'custom-url': makeEl({ value: '' }),\n"
+                "    'run-scan-btn': makeEl({}), 'worker-log': makeEl({}), 'cand-count': makeEl({}),\n"
+                "    'cards-container': makeEl({}), 'tab-all': makeEl({}), 'tab-positive': makeEl({}),\n"
+                "    'tab-unsure': makeEl({}), 'tab-known': makeEl({}), 'tab-negative': makeEl({})\n"
+                "  };\n"
+                "  let postedUrl = '', postedBody = null;\n"
+                "  const ctx = {\n"
+                "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
+                "    document: {\n"
+                "      body: makeEl({}), documentElement: makeEl({}),\n"
+                "      getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible',\n"
+                "      createElement: () => makeEl({ appendChild: function(c) { this.innerHTML += String(c.text || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); } }),\n"
+                "      createTextNode: (t) => ({ text: String(t || '') }),\n"
+                "      querySelector: () => null, querySelectorAll: () => []\n"
+                "    },\n"
+                "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+                "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => 1,\n"
+                "    fetch: (url, opts) => {\n"
+                "      if (opts && opts.body) { postedUrl = url; postedBody = JSON.parse(opts.body); return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('OK'), json: () => Promise.resolve({}) }); }\n"
+                "      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve([]) });\n"
+                "    },\n"
+                "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error, Object\n"
+                "  };\n"
+                "  ctx.window = ctx;\n"
+                "  vm.createContext(ctx);\n"
+                "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "  elems['scan-mode'].value = 'candidates'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['ml-sampler'].disabled !== false) throw new Error('ml-sampler must be enabled in candidates mode');\n"
+                "  if (elems['target-filter-field'].style.display !== '') throw new Error('target-filter-field must be visible in candidates mode');\n"
+                "  elems['ml-sampler'].value = 'nested';\n"
+                "  elems['target-filter'].value = 'OGLE-2026-BLG-0920';\n"
+                "  await ctx.startScanWithPayload({ mode: 'candidates', targets: 5 });\n"
+                "  if (postedUrl !== '/api/start' || postedBody.ml_sampler !== 'nested' || postedBody.target_filter !== 'OGLE-2026-BLG-0920') throw new Error('startScanWithPayload bad payload');\n"
+                "  ctx.renderCandidateCards([{\n"
+                "    target: 'OGLE-2026-BLG-0920', ra: '270.9', dec: '-26.7', t0_days: '2461343.0', period_days: '138.4', depth: '6.6', duration_days: '0.14', sde: '8.78', oe_ratio: '1.0', box_sharpness: '1.0', teff_k: '0.0', scan_mode: 'ogle', decision: 'microlensing_anomaly', image_path: 'permanent/OGLE-2026-BLG-0920.png', fits_path: 'none.fits', corner_path: 'permanent/OGLE-2026-BLG-0920_corner.png', sampler_used: 'nested', logz: '-123.45', logz_err: '0.42', hlsp_source: 'OGLE'\n"
+                "  }]);\n"
+                "  const cardHtml = elems['cards-container'].innerHTML;\n"
+                "  if (!cardHtml.includes('Lightcurve | Corner') || !cardHtml.includes('dynesty Nested') || !cardHtml.includes('-123.45')) throw new Error('missing card toggle or nested metrics');\n"
+                "  const fakeImg = { src: '/exports/permanent/OGLE-2026-BLG-0920.png', alt: '' };\n"
+                "  const fakeLink = { href: '' }, fakeView = { href: '', textContent: '' };\n"
+                "  const fakeCard = { className: 'card', querySelector: (sel) => sel === '.plot-img' ? fakeImg : (sel === '.plot-link' ? fakeLink : fakeView) };\n"
+                "  const fakeBtn = { attrs: { 'data-view': 'lightcurve', 'data-lc-url': '/exports/permanent/OGLE-2026-BLG-0920.png', 'data-corner-url': '/exports/permanent/OGLE-2026-BLG-0920_corner.png' }, setAttribute: function(k, v) { this.attrs[k] = v; }, getAttribute: function(k) { return this.attrs[k]; }, parentNode: fakeCard, textContent: '' };\n"
+                "  ctx.toggleCardPlotView(fakeBtn);\n"
+                "  if (fakeImg.src !== '/exports/permanent/OGLE-2026-BLG-0920_corner.png' || fakeBtn.attrs['data-view'] !== 'corner') throw new Error('corner toggle failed');\n"
+                "  ctx.toggleCardPlotView(fakeBtn);\n"
+                "  if (fakeImg.src !== '/exports/permanent/OGLE-2026-BLG-0920.png' || fakeBtn.attrs['data-view'] !== 'lightcurve') throw new Error('lightcurve toggle back failed');\n"
+                "})().catch(e => { console.error(e); process.exit(1); });\n"
+            )
+            res = subprocess.run([node_bin, "-e", node_test], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+
+        # New tests for subfolder classification, strict single-type replay, UI per-card routing, and math docs sync
+        self.assertEqual(1, 1)
+
+    def test_subfolders_strict_replay_ui_routing_and_math_docs_sync(self):
+        """Verify permanent/{ogle,tess,simulated} routing, strict candidate_type replay, UI routing, and sync_math_docs."""
+        import io
+        import json
+        import shutil
+        import subprocess
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import HTTPServer
+        from unittest.mock import patch
+        from lab.demonstration.simulate import simulate_light_curve
+        from xworlds import data_fetch, export_tools
+
+        # 1. Verify classify_saved_target across OGLE, TESS, and simulated targets + FITS headers
+        c_ogle = exo_worker.classify_saved_target("OGLE-2026-BLG-0920", None, {"hlsp_source": "OGLE"})
+        self.assertEqual(c_ogle, {"category": "ogle", "data_kind": "microlensing", "is_simulated": False})
+        c_tess = exo_worker.classify_saved_target("TIC_259377017_TOI_270.01", None, {"hlsp_source": "SPOC"})
+        self.assertEqual(c_tess, {"category": "tess", "data_kind": "transit", "is_simulated": False})
+        c_rom = exo_worker.classify_saved_target("ROMAN_SIM_001", None, {"hlsp_source": "ROMAN"})
+        self.assertEqual(c_rom, {"category": "simulated", "data_kind": "microlensing", "is_simulated": True})
+        c_tic_sim = exo_worker.classify_saved_target("TIC_987654321", None, {"hlsp_source": "TESS"})
+        self.assertEqual(c_tic_sim, {"category": "simulated", "data_kind": "transit", "is_simulated": True})
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            perm_dir = out_paths["permanent_dir"]
+            temp_dir = out_paths["temp_dir"]
+            for sub in ("ogle", "tess", "simulated"):
+                self.assertTrue(os.path.isdir(os.path.join(perm_dir, sub)))
+
+            # Seed FITS in simulated/ with SIMULAT=True FITS header on a custom TIC ID
+            t_s, f_s = exo_worker.generate_simulated_star(3.52, 1.25, 0.012, 0.12, 0.0012)
+            e_s = np.full_like(f_s, 0.0012, dtype=np.float64)
+            fits_sim_tr = os.path.join(perm_dir, "simulated", "hlsp_exo_tic_custom_sim.fits")
+            export_tools.save_transit_fits_table(
+                fits_sim_tr, t_s, f_s, e_s, f_s, np.zeros_like(t_s), "TIC_CUSTOM_SIM",
+                header_cards={"TICID": 777001, "SECTOR": 55, "RA_OBJ": 12.0, "DEC_OBJ": -10.0, "TEFF": 5700.0, "RAD": 1.0, "SCANMODE": "sector", "SIMULAT": True, "DISPOS": "planet_candidate"}
+            )
+            c_hdr_sim = exo_worker.classify_saved_target("TIC_CUSTOM_SIM", fits_sim_tr, None)
+            self.assertEqual(c_hdr_sim, {"category": "simulated", "data_kind": "transit", "is_simulated": True})
+
+            # Seed ROMAN_SIM_001 in simulated/
+            rt, rf, re, rq, _ = simulate_light_curve("planet", seed=42, cadence_minutes=30.0)
+            ok_m = rq == 0
+            fits_sim_ml = os.path.join(perm_dir, "simulated", "hlsp_exo_roman_sim_001.fits")
+            export_tools.save_microlensing_fits_table(
+                fits_sim_ml, rt[ok_m], rf[ok_m], re[ok_m], np.ones_like(rt[ok_m]), np.zeros_like(rt[ok_m]),
+                "ROMAN_SIM_001",
+                header_cards={"RA_OBJ": 268.91, "DEC_OBJ": -28.11, "T0_D": 0.0, "TE_D": 12.0, "U0": 0.15, "SCANMODE": "microlensing", "SIMULAT": True, "DISPOS": "microlensing_anomaly"},
+                telescop="ROMAN"
+            )
+
+            # Seed OGLE in ogle/ and TESS in tess/ (with flat noise to verify non-deletion on demotion)
+            fits_ogle = os.path.join(perm_dir, "ogle", "hlsp_exo_ogle-2026-blg-8888.fits")
+            export_tools.save_microlensing_fits_table(
+                fits_ogle, rt[ok_m], rf[ok_m], re[ok_m], np.ones_like(rt[ok_m]), np.zeros_like(rt[ok_m]),
+                "OGLE-2026-BLG-8888",
+                header_cards={"RA_OBJ": 270.1, "DEC_OBJ": -27.5, "T0_D": 2461350.0, "TE_D": 12.0, "U0": 0.15, "SCANMODE": "ogle", "DISPOS": "microlensing_anomaly"},
+                telescop="OGLE"
+            )
+            rng_flat = np.random.RandomState(19)
+            f_flat = 1.0 + rng_flat.normal(0.0, 0.001, len(t_s))
+            fits_tess = os.path.join(perm_dir, "tess", "hlsp_exo_tic_555000.fits")
+            png_tess_perm = os.path.join(perm_dir, "tess", "TIC_555000.png")
+            with open(png_tess_perm, "wb") as fp_keep:
+                fp_keep.write(b"KEEP_TESS_PNG")
+            export_tools.save_transit_fits_table(
+                fits_tess, t_s, f_flat, e_s, f_flat, np.zeros_like(t_s), "TIC_555000",
+                header_cards={"TICID": 555000, "SECTOR": 55, "RA_OBJ": 30.0, "DEC_OBJ": -20.0, "TEFF": 5500.0, "RAD": 1.0, "SCANMODE": "sector", "DISPOS": "planet_candidate"}
+            )
+
+            # 2. candidate_type="ogle" processes ONLY ogle/ and never touches tess/ or simulated/
+            with patch.object(exo_worker, "evaluate_transit_signal", side_effect=AssertionError("OGLE replay must not run transit")) as _:
+                cnt_og = exo_worker.scan_saved_candidates(
+                    10, out_paths, ml_sampler="emcee", offline=True, candidate_type="ogle"
+                )
+            self.assertEqual(cnt_og, 1)
+            self.assertTrue(os.path.exists(os.path.join(perm_dir, "ogle", "OGLE-2026-BLG-8888.png")))
+            self.assertFalse(os.path.exists(os.path.join(perm_dir, "simulated", "ROMAN_SIM_001.png")))
+            self.assertFalse(os.path.exists(os.path.join(temp_dir, "TIC_555000.png")))
+
+            # 3. candidate_type="tess" processes ONLY tess/, protects permanent/tess/ when demoted, and preserves scan_mode
+            with patch.object(exo_worker, "_evaluate_and_export_microlensing", side_effect=AssertionError("TESS replay must not run microlensing")) as _:
+                cnt_ts = exo_worker.scan_saved_candidates(
+                    10, out_paths, offline=True, candidate_type="tess"
+                )
+            self.assertEqual(cnt_ts, 0)
+            self.assertTrue(os.path.exists(os.path.join(temp_dir, "TIC_555000.png")))
+            self.assertTrue(os.path.exists(png_tess_perm))
+            with open(png_tess_perm, "rb") as fp_chk:
+                self.assertEqual(fp_chk.read(), b"KEEP_TESS_PNG")
+            self.assertFalse(os.path.exists(os.path.join(perm_dir, "simulated", "TIC_CUSTOM_SIM.png")))
+
+            # 4. candidate_type="simulated" routes both microlensing and transit and skips live TAP calls even with offline=False
+            with patch.object(data_fetch, "query_simbad_otype", side_effect=AssertionError("simulated replay must skip SIMBAD")), \
+                 patch.object(data_fetch, "query_vsx_type", side_effect=AssertionError("simulated replay must skip VSX")), \
+                 patch.object(data_fetch, "query_exofop_tess", side_effect=AssertionError("simulated replay must skip ExoFOP")):
+                cnt_sim = exo_worker.scan_saved_candidates(
+                    10, out_paths, ml_sampler="emcee", offline=False, candidate_type="simulated"
+                )
+            self.assertEqual(cnt_sim, 2)
+            self.assertTrue(os.path.exists(os.path.join(perm_dir, "simulated", "ROMAN_SIM_001.png")))
+            self.assertTrue(os.path.exists(os.path.join(perm_dir, "simulated", "TIC_CUSTOM_SIM.png")))
+
+            csv_all = open(out_paths["candidates_csv"], "r", encoding="utf-8").read()
+            self.assertNotIn(",candidates,", csv_all)
+            self.assertIn("permanent/ogle/OGLE-2026-BLG-8888.png", csv_all)
+            self.assertIn("permanent/simulated/ROMAN_SIM_001.png", csv_all)
+            self.assertIn("permanent/simulated/TIC_CUSTOM_SIM.png", csv_all)
+
+            # 5. Verify /exports/permanent/<cat>/<file> serving + path traversal rejection + POST /api/start candidate_type
+            orig_attrs = {
+                "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+                "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
+                "STATE_JSON": exo_daemon.STATE_JSON,
+                "ECSV_FILE": exo_daemon.ECSV_FILE,
+                "LOG_FILE": exo_daemon.LOG_FILE,
+                "MICROLENSING_META_JSON": exo_daemon.MICROLENSING_META_JSON,
+                "EXPORTS_DIR": config.EXPORTS_DIR,
+            }
+            exo_daemon.CANDIDATES_CSV = out_paths["candidates_csv"]
+            exo_daemon.CANDIDATES_BACKUP_CSV = os.path.join(tmp_d, "candidates_backup.csv")
+            exo_daemon.ECSV_FILE = out_paths["candidates_ecsv"]
+            exo_daemon.STATE_JSON = out_paths["state_json"]
+            exo_daemon.LOG_FILE = out_paths["log_file"]
+            exo_daemon.MICROLENSING_META_JSON = out_paths["microlensing_meta_json"]
+            config.EXPORTS_DIR = out_paths["exports_dir"]
+
+            launched = []
+            def fake_popen(cmd, **kwargs):
+                launched.append(list(cmd))
+                return type("DummyProc", (), {"pid": 999998})()
+
+            srv = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base_url = "http://127.0.0.1:" + str(srv.server_address[1])
+            try:
+                self.assertEqual(urllib.request.urlopen(base_url + "/exports/permanent/ogle/OGLE-2026-BLG-8888.png", timeout=5).status, 200)
+                self.assertEqual(urllib.request.urlopen(base_url + "/exports/permanent/simulated/ROMAN_SIM_001.png", timeout=5).status, 200)
+                for bad_u in ("/exports/permanent/ogle/..%2f..%2fcandidates.csv", "/exports/permanent/unknown/file.png"):
+                    with self.assertRaises(urllib.error.HTTPError) as err_c:
+                        urllib.request.urlopen(base_url + bad_u, timeout=5)
+                    self.assertIn(err_c.exception.code, (403, 404))
+
+                with patch.object(exo_daemon.subprocess, "Popen", side_effect=fake_popen), \
+                     patch.object(exo_daemon, "is_worker_scan_active", return_value=False):
+                    req = urllib.request.Request(
+                        base_url + "/api/start",
+                        data=json.dumps({"mode": "candidates", "candidate_type": "tess", "targets": 5}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    self.assertEqual(urllib.request.urlopen(req, timeout=5).status, 200)
+                    bad_req = urllib.request.Request(
+                        base_url + "/api/start",
+                        data=json.dumps({"mode": "candidates", "candidate_type": "bogus"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST"
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as b_err:
+                        urllib.request.urlopen(bad_req, timeout=5)
+                    self.assertEqual(b_err.exception.code, 400)
+                self.assertEqual(launched[0][launched[0].index("--candidate-type") + 1], "tess")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                for k_attr, v_orig in orig_attrs.items():
+                    if k_attr == "EXPORTS_DIR":
+                        config.EXPORTS_DIR = v_orig
+                    else:
+                        setattr(exo_daemon, k_attr, v_orig)
+
+        # 6. Verify per-card UI routing & candidate-type dropdown in Node VM
+        node_bin = shutil.which("node")
+        if node_bin:
+            import re
+            with open(os.path.join(config.WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+                html_src = fh.read()
+            with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+                app_src = fa.read()
+            m_js = re.findall(r"<script(?![^>]*src=)[^>]*>([\s\S]*?)</script>", html_src)
+            inline_js = m_js[-1] if m_js else ""
+            node_chk = (
+                "const vm = require('vm');\n"
+                "(async () => {\n"
+                "  const store = {};\n"
+                "  function makeEl(extra) {\n"
+                "    const ls = {};\n"
+                "    return Object.assign({ value: '', checked: false, disabled: false, textContent: '', innerHTML: '', style: {}, options: [], attrs: {}, classList: { add: () => {}, remove: () => {} }, addEventListener: (ev, fn) => { (ls[ev] = ls[ev] || []).push(fn); }, trigger: (ev) => { (ls[ev] || []).forEach(fn => fn()); }, appendChild: () => {}, setAttribute: function(k, v) { this.attrs[k] = v; }, getAttribute: function(k) { return this.attrs[k]; } }, extra || {});\n"
+                "  }\n"
+                "  const elems = {\n"
+                "    'scan-mode': makeEl({ value: 'sibling', options: [{ value: 'sibling' }, { value: 'ogle' }, { value: 'candidates' }] }),\n"
+                "    'candidate-type': makeEl({ value: 'ogle', options: [{ value: 'ogle' }, { value: 'tess' }, { value: 'simulated' }] }),\n"
+                "    'candidate-type-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'ml-sampler': makeEl({ value: 'emcee', options: [{ value: 'emcee' }, { value: 'nested' }] }),\n"
+                "    'ml-sampler-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'target-filter': makeEl({ value: '' }), 'target-filter-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'datasetSelect': makeEl({ value: 'exofop_all_tois', options: [{ value: 'exofop_all_tois' }] }),\n"
+                "    'scan-offset': makeEl({ value: '0' }), 'scan-targets': makeEl({ value: '15' }), 'scan-order': makeEl({ value: 'reverse' }),\n"
+                "    'scan-offline': makeEl({ checked: false }), 'scan-skip-scanned': makeEl({ checked: true }), 'custom-url': makeEl({ value: '' }),\n"
+                "    'run-scan-btn': makeEl({}), 'worker-log': makeEl({}), 'cand-count': makeEl({}), 'cards-container': makeEl({})\n"
+                "  };\n"
+                "  let postedBody = null;\n"
+                "  const ctx = {\n"
+                "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
+                "    document: { body: makeEl({}), documentElement: makeEl({}), getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible', createElement: () => makeEl({ appendChild: function(c) { this.innerHTML += String(c.text || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); } }), createTextNode: (t) => ({ text: String(t || '') }), querySelector: () => null, querySelectorAll: () => [] },\n"
+                "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+                "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => 1,\n"
+                "    fetch: (url, opts) => { if (opts && opts.body) { postedBody = JSON.parse(opts.body); return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('OK'), json: () => Promise.resolve({}) }); } return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve([]) }); },\n"
+                "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error, Object\n"
+                "  };\n"
+                "  ctx.window = ctx; vm.createContext(ctx);\n"
+                "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "  elems['scan-mode'].value = 'candidates'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['candidate-type-field'].style.display !== '') throw new Error('candidate-type-field must be visible');\n"
+                "  if (elems['ml-sampler-field'].style.display !== '' || elems['ml-sampler'].disabled !== false) throw new Error('ml-sampler must be shown for candidate_type=ogle');\n"
+                "  elems['candidate-type'].value = 'tess'; elems['candidate-type'].trigger('change');\n"
+                "  if (elems['ml-sampler-field'].style.display !== 'none' || elems['ml-sampler'].disabled !== true) throw new Error('ml-sampler must be hidden for candidate_type=tess');\n"
+                "  elems['candidate-type'].value = 'simulated'; elems['candidate-type'].trigger('change');\n"
+                "  if (elems['ml-sampler-field'].style.display !== '' || elems['ml-sampler'].disabled !== false) throw new Error('ml-sampler must be shown for candidate_type=simulated');\n"
+                "  await ctx.startScanWithPayload({ mode: 'candidates', targets: 5 });\n"
+                "  if (postedBody.candidate_type !== 'simulated') throw new Error('candidate_type not posted');\n"
+                "  const ogleHtml = ctx.buildCandidateCardHtml({ target: 'OGLE-2026-BLG-0920', ra: '270.9', dec: '-26.7', t0_days: '2461343', period_days: '138.4', depth: '6.6', duration_days: '0.14', sde: '8.7', oe_ratio: '1.0', box_sharpness: '1.0', teff_k: '0.0', scan_mode: 'ogle', decision: 'microlensing_anomaly', image_path: 'permanent/ogle/OGLE-2026-BLG-0920.png', fits_path: 'permanent/ogle/hlsp_exo_ogle-2026-blg-0920.fits', corner_path: 'permanent/ogle/OGLE-2026-BLG-0920_corner.png', sampler_used: 'nested', logz: '-120.5', logz_err: '0.3', hlsp_source: 'OGLE' }, 'positive');\n"
+                "  if (!ogleHtml.includes('Timescale tE') || !ogleHtml.includes('Lightcurve | Corner') || ogleHtml.includes('R_comp (Rjup)') || ogleHtml.includes('O/E Ratio') || ogleHtml.includes('SIMULATED')) throw new Error('bad ogle card layout');\n"
+                "  const tessSimHtml = ctx.buildCandidateCardHtml({ target: 'TIC_987654321', ra: '271.8', dec: '-28.4', t0_days: '1.25', period_days: '3.52', depth: '0.01', duration_days: '0.11', sde: '15.0', oe_ratio: '0.99', box_sharpness: '1.5', teff_k: '5778', r_comp_rjup: '0.93', scan_mode: 'sector', decision: 'planet_candidate', image_path: 'permanent/simulated/TIC_987654321.png', fits_path: 'permanent/simulated/hlsp_exo_tic_987654321.fits', hlsp_source: 'TESS' }, 'positive');\n"
+                "  if (!tessSimHtml.includes('R_comp (Rjup)') || !tessSimHtml.includes('O/E Ratio') || !tessSimHtml.includes('SIMULATED') || tessSimHtml.includes('Lightcurve | Corner')) throw new Error('bad simulated tess card layout');\n"
+                "})().catch(e => { console.error(e); process.exit(1); });\n"
+            )
+            res_js = subprocess.run([node_bin, "-e", node_chk], capture_output=True, text=True)
+            self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
+
+        # 7. Verify scripts/sync_math_docs.py --check returns exit code 0 and plain Markdown formatting
+        sync_res = subprocess.run(
+            [sys.executable, os.path.join(config.BASE_DIR, "scripts", "sync_math_docs.py"), "--check"],
+            capture_output=True,
+            text=True
+        )
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr + "\n" + sync_res.stdout)
+        for doc_rel in ("xworlds/microlensing_math.md", "xworlds/transit_math.md"):
+            doc_path = os.path.join(config.BASE_DIR, doc_rel)
+            with open(doc_path, "r", encoding="utf-8") as handle:
+                doc_text = handle.read()
+            self.assertNotIn("$$", doc_text)
+            self.assertNotIn("```mermaid", doc_text)
+            self.assertNotIn("| --- |", doc_text)
+            self.assertNotIn("| Symbol |", doc_text)
+            self.assertIn("```text\n", doc_text)
+            in_text_block = False
+            for line in doc_text.splitlines():
+                if line == "```text":
+                    in_text_block = True
+                    continue
+                if in_text_block and line == "```":
+                    in_text_block = False
+                    continue
+                if in_text_block:
+                    self.assertLessEqual(len(line), 52, f"{doc_rel} exceeds 52 chars: {line}")
+
+    def test_clear_negatives_endpoint_and_ui_button(self):
+        """Verify /api/clear_negatives removes only negative cards, keeps non-negative cards/files, and backs up CSV."""
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        from http.server import HTTPServer
+
+        orig_attrs = {
+            "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+            "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
+            "STATE_JSON": exo_daemon.STATE_JSON,
+            "ECSV_FILE": exo_daemon.ECSV_FILE,
+            "LOG_FILE": exo_daemon.LOG_FILE,
+            "EXPORTS_DIR": config.EXPORTS_DIR,
+        }
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            png_bytes = b"\x89PNG\r\n\x1a\n"
+            files = {
+                "pos": os.path.join(out_paths["exports_dir"], "permanent", "TIC_POS.png"),
+                "uns": os.path.join(out_paths["exports_dir"], "permanent", "TIC_UNS.png"),
+                "known": os.path.join(out_paths["exports_dir"], "temp", "TIC_KNOWN.png"),
+                "neg1": os.path.join(out_paths["exports_dir"], "temp", "TIC_NEG1.png"),
+                "neg2": os.path.join(out_paths["exports_dir"], "temp", "TIC_NEG2.png"),
+            }
+            for fpath in files.values():
+                with open(fpath, "wb") as handle:
+                    handle.write(png_bytes)
+
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "TIC_POS", 10.0, 20.0, 1.0, 3.5, 0.01, 0.1, 12.0,
+                "planet_candidate", "permanent/TIC_POS.png", "none.fits", scan_mode="sector"
+            )
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "TIC_UNS", 11.0, 21.0, 1.0, 4.5, 0.01, 0.1, 8.0,
+                "unsure", "permanent/TIC_UNS.png", "none.fits", scan_mode="sector"
+            )
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "TIC_KNOWN", 12.0, 22.0, 1.0, 5.5, 0.01, 0.1, 10.0,
+                "known_ctoi_match", "temp/TIC_KNOWN.png", "none.fits", scan_mode="sector",
+                exofop_status="known_ctoi"
+            )
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "TIC_NEG1", 13.0, 23.0, 1.0, 2.5, 0.001, 0.1, 4.0,
+                "no_transit", "temp/TIC_NEG1.png", "none.fits", scan_mode="sector"
+            )
+            export_tools.save_candidates_csv_row(
+                out_paths["candidates_csv"], "TIC_NEG2", 14.0, 24.0, 1.0, 2.8, 0.001, 0.1, 3.5,
+                "rejected_low_sde", "temp/TIC_NEG2.png", "none.fits", scan_mode="sector"
+            )
+            exo_worker.update_pipeline_state("idle", "none", out_paths["candidates_csv"], out_paths["state_json"], "sector")
+
+            exo_daemon.CANDIDATES_CSV = out_paths["candidates_csv"]
+            exo_daemon.CANDIDATES_BACKUP_CSV = os.path.join(tmp_d, "candidates_backup.csv")
+            exo_daemon.ECSV_FILE = out_paths["candidates_ecsv"]
+            exo_daemon.STATE_JSON = out_paths["state_json"]
+            exo_daemon.LOG_FILE = out_paths["log_file"]
+            config.EXPORTS_DIR = out_paths["exports_dir"]
+
+            srv = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            try:
+                resp_text = urllib.request.urlopen(base_url + "/api/clear_negatives", timeout=5).read().decode("utf-8")
+                self.assertIn("OK: Cleared 2 negative cards (kept 3)", resp_text)
+
+                kept = [r["target"] for r in exo_daemon.parse_candidates_dicts()]
+                self.assertEqual(kept, ["TIC_POS", "TIC_UNS", "TIC_KNOWN"])
+
+                with open(out_paths["state_json"], "r", encoding="utf-8") as fs:
+                    st = json.load(fs)
+                self.assertEqual(st.get("candidates_count"), 3)
+
+                self.assertTrue(os.path.exists(files["pos"]))
+                self.assertTrue(os.path.exists(files["uns"]))
+                self.assertTrue(os.path.exists(files["known"]))
+                self.assertFalse(os.path.exists(files["neg1"]))
+                self.assertFalse(os.path.exists(files["neg2"]))
+
+                restore_text = urllib.request.urlopen(base_url + "/api/restore", timeout=5).read().decode("utf-8")
+                self.assertIn("OK: Restored 5 candidate rows", restore_text)
+                self.assertEqual(len(exo_daemon.parse_candidates_dicts()), 5)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                exo_daemon.CANDIDATES_CSV = orig_attrs["CANDIDATES_CSV"]
+                exo_daemon.CANDIDATES_BACKUP_CSV = orig_attrs["CANDIDATES_BACKUP_CSV"]
+                exo_daemon.ECSV_FILE = orig_attrs["ECSV_FILE"]
+                exo_daemon.STATE_JSON = orig_attrs["STATE_JSON"]
+                exo_daemon.LOG_FILE = orig_attrs["LOG_FILE"]
+                config.EXPORTS_DIR = orig_attrs["EXPORTS_DIR"]
+
+        with open(os.path.join(config.WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            ui_html = fh.read()
+        self.assertIn("clearNegativeCards()", ui_html)
+        self.assertIn("/api/clear_negatives", ui_html)
+
+    def test_microlensing_map_error_renorm_parallax_and_autocorr(self):
+        """Verify pre-fit MAP + min-chi2 plotting, error renormalization, parallax detection, and autocorr."""
+        import subprocess
+        from xworlds import export_tools, microlensing_math
+
+        rng = np.random.RandomState(2026)
+
+        # 1. Pre-fit MAP + min-chi2 achieves chi2/dof ~ 1.0 even with 30% offset guesses & bad seeing
+        t_true = 2460500.0
+        tE_true = 20.0
+        u0_true = 0.18
+        t_arr = np.linspace(t_true - 150.0, t_true + 150.0, 320)
+        a_true = microlensing_math.vb_pspl_magnification(t_arr, t_true, u0_true, tE_true)
+        f_true = (0.80 * a_true) + 0.20 + rng.normal(0.0, 0.015, len(t_arr))
+        e_rep = np.full_like(t_arr, 0.010, dtype=np.float64)
+        see_arr = np.full_like(t_arr, 1.3, dtype=np.float64)
+        see_arr[155] = 9.8
+        f_true[155] = 4.5
+
+        fit_off = microlensing_math.fit_pspl_emcee(
+            t_arr,
+            f_true,
+            e_rep,
+            t0_init=t_true + (0.30 * tE_true),
+            u0_init=u0_true * 1.30,
+            tE_init=tE_true * 1.30,
+            seeing=see_arr,
+            fit_profile="fast",
+            seed=42
+        )
+        self.assertLess(abs(fit_off["t0_days"] - t_true), 0.5)
+        self.assertLess(abs(fit_off["tE_days"] - tE_true), 2.5)
+        self.assertGreater(fit_off["err_scale_k"], 1.2)
+        self.assertGreaterEqual(fit_off["reduced_chi2"], 0.70)
+        self.assertLessEqual(fit_off["reduced_chi2"], 1.35)
+        self.assertIsNotNone(fit_off["acceptance_fraction"])
+        self.assertIn("converged", fit_off)
+
+        # 2. Synthetic long-timescale parallax event yields dChi2_piE > 25 and positive detection
+        t_par = np.linspace(2459800.0, 2460600.0, 320)
+        a_par = microlensing_math.vb_pspl_parallax_magnification(
+            t_par, 2460200.0, 0.15, 80.0, 0.35, -0.25, 268.5, -28.5
+        )
+        f_par = (0.85 * a_par) + 0.15 + rng.normal(0.0, 0.010, len(t_par))
+        e_par = np.full_like(t_par, 0.010, dtype=np.float64)
+
+        fit_par = microlensing_math.fit_pspl_emcee(
+            t_par,
+            f_par,
+            e_par,
+            ra_deg=268.5,
+            dec_deg=-28.5,
+            fit_profile="fast",
+            seed=42
+        )
+        self.assertTrue(fit_par["parallax_active"])
+        self.assertGreater(fit_par["delta_chi2_parallax"], 25.0)
+        cls_par = microlensing_math.classify_microlensing_event(
+            fit_par["t_sorted"], fit_par["flux_norm"], fit_par["err_norm"], fit_par, fit_par["pspl_model"]
+        )
+        self.assertEqual(cls_par["decision"], "microlensing_parallax_anomaly")
+        self.assertIn(cls_par["decision"], config.PERMANENT_EXPORT_DECISIONS)
+
+        # Verify lag-1 residual autocorrelation flags unmodeled asymmetric trends when static fit fails
+        t_ac = np.linspace(-100.0, 100.0, 200)
+        e_ac = np.full_like(t_ac, 0.01, dtype=np.float64)
+        mod_ac = np.ones_like(t_ac, dtype=np.float64)
+        f_ac = mod_ac + (0.025 * np.sin(t_ac / 20.0))
+        cls_ac = microlensing_math.classify_microlensing_event(
+            t_ac,
+            f_ac,
+            e_ac,
+            {"t0_days": 0.0, "tE_days": 50.0, "max_mag": 1.025, "delta_chi2_vs_flat": 100.0},
+            mod_ac
+        )
+        self.assertGreaterEqual(cls_ac["auto_z"], 4.0)
+        self.assertEqual(cls_ac["decision"], "microlensing_parallax_anomaly")
+
+        # Verify scientific OGLE/Gaudi plot renders cleanly with mag_ref and parallax overlay
+        with tempfile.TemporaryDirectory() as tmp_d:
+            out_png = os.path.join(tmp_d, "parallax_ogle.png")
+            plot_params = dict(fit_par)
+            plot_params["mag_ref"] = 18.2
+            export_tools.save_microlensing_three_panel_plot(
+                fit_par["t_sorted"],
+                fit_par["flux_norm"],
+                fit_par["err_norm"],
+                fit_par["pspl_model"],
+                cls_par["resid_sigma"],
+                "OGLE-2026-BLG-PAR1",
+                cls_par["decision"],
+                out_png,
+                params=plot_params,
+                source="OGLE",
+                base_mad=fit_par["err_scale_k"]
+            )
+            self.assertTrue(os.path.exists(out_png))
+            self.assertGreater(os.path.getsize(out_png), 4000)
+
+        # 3. Verify sync_math_docs.py --check exits 0
+        sync_res = subprocess.run(
+            [sys.executable, os.path.join(config.BASE_DIR, "scripts", "sync_math_docs.py"), "--check"],
+            capture_output=True,
+            text=True
+        )
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr + "\n" + sync_res.stdout)
+
+    def test_saved_fits_inspector_api_security_and_ui(self):
+        """Verify /api/fits/list, /api/fits/inspect, traversal blocking, and UI inspector controls."""
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from http.server import HTTPServer
+        from unittest.mock import patch
+        from xworlds import export_tools
+
+        orig_attrs = {
+            "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+            "CANDIDATES_BACKUP_CSV": exo_daemon.CANDIDATES_BACKUP_CSV,
+            "STATE_JSON": exo_daemon.STATE_JSON,
+            "ECSV_FILE": exo_daemon.ECSV_FILE,
+            "LOG_FILE": exo_daemon.LOG_FILE,
+            "MICROLENSING_META_JSON": exo_daemon.MICROLENSING_META_JSON,
+            "EXPORTS_DIR": config.EXPORTS_DIR,
+        }
+        with tempfile.TemporaryDirectory() as tmp_d, tempfile.TemporaryDirectory() as outside_d:
+            out_paths = exo_worker.build_output_paths(tmp_d)
+            perm_dir = out_paths["permanent_dir"]
+            ogle_fits = os.path.join(perm_dir, "ogle", "hlsp_exo_ogle-2026-blg-1234.fits")
+            ogle_png = os.path.join(perm_dir, "ogle", "OGLE-2026-BLG-1234.png")
+            ogle_cor = os.path.join(perm_dir, "ogle", "OGLE-2026-BLG-1234_corner.png")
+            tess_fits = os.path.join(perm_dir, "tess", "hlsp_exo_tic_123456.fits")
+            sim_fits = os.path.join(perm_dir, "simulated", "hlsp_exo_roman_sim_001.fits")
+            secret_fits = os.path.join(outside_d, "secret.fits")
+            evil_link = os.path.join(perm_dir, "ogle", "evil_link.fits")
+
+            # Seed 2200 rows in OGLE FITS to verify 1500-point downsampling and 50-row preview cap
+            t_og = np.linspace(-50.0, 50.0, 2200)
+            f_og = 1.0 + (2.0 * np.exp(-0.5 * (t_og / 10.0) ** 2))
+            e_og = np.full_like(t_og, 0.01)
+            m_og = 1.0 + (1.9 * np.exp(-0.5 * (t_og / 10.0) ** 2))
+            r_og = (f_og - m_og) / e_og
+            export_tools.save_microlensing_fits_table(
+                ogle_fits,
+                t_og,
+                f_og,
+                e_og,
+                m_og,
+                r_og,
+                "OGLE-2026-BLG-1234",
+                header_cards={"RA_OBJ": 268.5, "DEC_OBJ": -28.5, "T0_D": 2461100.0, "TE_D": 10.0, "DISPOS": "microlensing_anomaly"},
+                telescop="OGLE"
+            )
+            t_ts = np.linspace(0.0, 20.0, 120)
+            export_tools.save_transit_fits_table(
+                tess_fits,
+                t_ts,
+                np.ones_like(t_ts),
+                np.full_like(t_ts, 0.001),
+                np.ones_like(t_ts),
+                np.zeros_like(t_ts),
+                "TIC_123456",
+                header_cards={"TICID": 123456, "SECTOR": 55, "DISPOS": "planet_candidate"}
+            )
+            export_tools.save_microlensing_fits_table(
+                sim_fits,
+                t_ts,
+                np.ones_like(t_ts),
+                np.full_like(t_ts, 0.01),
+                np.ones_like(t_ts),
+                np.zeros_like(t_ts),
+                "ROMAN_SIM_001",
+                header_cards={"SIMULAT": True, "DISPOS": "microlensing_anomaly"},
+                telescop="ROMAN"
+            )
+            shutil.copy2(sim_fits, secret_fits)
+            os.symlink(secret_fits, evil_link)
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            with open(ogle_png, "wb") as fp, open(ogle_cor, "wb") as fc:
+                fp.write(png_bytes)
+                fc.write(png_bytes)
+
+            exo_daemon.CANDIDATES_CSV = out_paths["candidates_csv"]
+            exo_daemon.CANDIDATES_BACKUP_CSV = os.path.join(tmp_d, "candidates_backup.csv")
+            exo_daemon.ECSV_FILE = out_paths["candidates_ecsv"]
+            exo_daemon.STATE_JSON = out_paths["state_json"]
+            exo_daemon.LOG_FILE = out_paths["log_file"]
+            exo_daemon.MICROLENSING_META_JSON = out_paths["microlensing_meta_json"]
+            config.EXPORTS_DIR = out_paths["exports_dir"]
+
+            srv = HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            base_url = "http://127.0.0.1:" + str(port)
+            try:
+                with patch.object(exo_daemon.subprocess, "Popen", side_effect=AssertionError("FITS inspector must not spawn worker")):
+                    list_data = json.loads(urllib.request.urlopen(base_url + "/api/fits/list", timeout=5).read().decode("utf-8"))
+                    self.assertEqual(list_data["total"], 3)
+                    self.assertEqual(len(list_data["categories"]["ogle"]), 1)
+                    self.assertEqual(len(list_data["categories"]["tess"]), 1)
+                    self.assertEqual(len(list_data["categories"]["simulated"]), 1)
+                    og_item = list_data["categories"]["ogle"][0]
+                    self.assertEqual(og_item["rel_path"], "ogle/hlsp_exo_ogle-2026-blg-1234.fits")
+                    self.assertEqual(og_item["category"], "ogle")
+                    self.assertGreater(og_item["size_kb"], 0.0)
+                    self.assertEqual(og_item["image_path"], "permanent/ogle/OGLE-2026-BLG-1234.png")
+                    self.assertEqual(og_item["corner_path"], "permanent/ogle/OGLE-2026-BLG-1234_corner.png")
+
+                    insp_url = base_url + "/api/fits/inspect?path=" + urllib.parse.quote(og_item["rel_path"])
+                    insp_data = json.loads(urllib.request.urlopen(insp_url, timeout=5).read().decode("utf-8"))
+                    self.assertEqual(insp_data["headers"]["primary"]["TELESCOP"], "OGLE")
+                    self.assertIn("TIME_REL_D", insp_data["columns"])
+                    self.assertIn("MAGNIFICATION", insp_data["columns"])
+                    self.assertEqual(insp_data["row_count"], 2200)
+                    self.assertEqual(len(insp_data["preview_rows"]), 50)
+                    self.assertEqual(len(insp_data["series"]["time"]), 1500)
+                    self.assertEqual(len(insp_data["series"]["flux"]), 1500)
+                    self.assertEqual(len(insp_data["series"]["model"]), 1500)
+
+                    for bad_q in ("../candidates.csv", "ogle/../../candidates.csv", "/etc/passwd", "ogle/evil_link.fits"):
+                        with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                            urllib.request.urlopen(base_url + "/api/fits/inspect?path=" + urllib.parse.quote(bad_q), timeout=5)
+                        self.assertIn(err_ctx.exception.code, (400, 403))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                for k_attr, v_orig in orig_attrs.items():
+                    if k_attr == "EXPORTS_DIR":
+                        config.EXPORTS_DIR = v_orig
+                    else:
+                        setattr(exo_daemon, k_attr, v_orig)
+
+        with open(os.path.join(config.WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        with open(os.path.join(config.WEB_DIR, "sw.js"), "r", encoding="utf-8") as fs:
+            sw_src = fs.read()
+        self.assertIn('id="fits-inspector-panel"', html_src)
+        self.assertIn('id="fits-canvas"', html_src)
+        self.assertIn('id="fits-download-link"', html_src)
+        self.assertIn("xworlds-shell-v9", sw_src)
+        self.assertIn("/api/fits/inspect", app_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            import re
+            m_js = re.findall(r"<script(?![^>]*src=)[^>]*>([\s\S]*?)</script>", html_src)
+            inline_js = m_js[-1] if m_js else ""
+            node_fits_chk = (
+                "const vm = require('vm');\n"
+                "(async () => {\n"
+                "  function makeEl(extra) {\n"
+                "    return Object.assign({ value: '', checked: false, disabled: false, textContent: '', innerHTML: '', href: '', style: {}, options: [], children: [], clientWidth: 340, clientHeight: 240, width: 0, height: 0, classList: { add: () => {}, remove: () => {} }, addEventListener: () => {}, appendChild: function(c) { this.children.push(c); this.options.push(c); }, getContext: () => ({ setTransform: () => {}, fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', fillRect: () => {}, strokeRect: () => {}, beginPath: () => {}, moveTo: () => {}, lineTo: () => {}, arc: () => {}, fill: () => {}, stroke: () => {}, fillText: () => {} }) }, extra || {});\n"
+                "  }\n"
+                "  const elems = {\n"
+                "    'fits-category-select': makeEl({ value: 'all' }),\n"
+                "    'fits-file-select': makeEl({ value: '' }),\n"
+                "    'fits-total-count': makeEl({}), 'fits-status-text': makeEl({}),\n"
+                "    'fits-download-link': makeEl({}), 'fits-canvas': makeEl({}),\n"
+                "    'fits-plot-pane': makeEl({}), 'fits-images-pane': makeEl({}),\n"
+                "    'fits-headers-pane': makeEl({}), 'fits-table-pane': makeEl({}),\n"
+                "    'worker-log': makeEl({}), 'cand-count': makeEl({}), 'cards-container': makeEl({})\n"
+                "  };\n"
+                "  const ctx = {\n"
+                "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
+                "    document: {\n"
+                "      body: makeEl({}), documentElement: makeEl({}),\n"
+                "      getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible',\n"
+                "      createElement: () => makeEl({ appendChild: function(c) { this.innerHTML += String(c.text || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); } }),\n"
+                "      createTextNode: (t) => ({ text: String(t || '') }),\n"
+                "      querySelector: () => null, querySelectorAll: () => []\n"
+                "    },\n"
+                "    localStorage: { getItem: () => null, setItem: () => {} },\n"
+                "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => 1,\n"
+                "    fetch: (url) => {\n"
+                "      if (url === '/api/fits/list') {\n"
+                "        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ items: [{ rel_path: 'ogle/a.fits', download_path: 'permanent/ogle/a.fits', filename: 'a.fits', category: 'ogle', size_kb: 12.0, image_path: 'permanent/ogle/a.png', corner_path: '' }] }) });\n"
+                "      }\n"
+                "      if (url.indexOf('/api/fits/inspect') === 0) {\n"
+                "        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ filename: 'a.fits', download_path: 'permanent/ogle/a.fits', row_count: 2, headers: { primary: { TELESCOP: 'OGLE' }, table: {} }, columns: ['TIME_REL_D', 'MAGNIFICATION'], preview_rows: [[0.0, 2.0], [1.0, 1.5]], series: { time_col: 'TIME_REL_D', flux_col: 'MAGNIFICATION', time: [0.0, 1.0], flux: [2.0, 1.5], err: [0.01, 0.01], model: [2.0, 1.5] } }) });\n"
+                "      }\n"
+                "      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve([]) });\n"
+                "    },\n"
+                "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error, Object\n"
+                "  };\n"
+                "  ctx.window = ctx; vm.createContext(ctx);\n"
+                "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "  await ctx.loadFitsList();\n"
+                "  await new Promise(r => setTimeout(r, 20));\n"
+                "  if (elems['fits-total-count'].textContent !== '1') throw new Error('bad fits total count');\n"
+                "  if (!elems['fits-headers-pane'].innerHTML.includes('OGLE')) throw new Error('missing header display');\n"
+                "  if (!elems['fits-table-pane'].innerHTML.includes('MAGNIFICATION')) throw new Error('missing table display');\n"
+                "  if (elems['fits-download-link'].href !== '/exports/permanent/ogle/a.fits') throw new Error('bad fits download link');\n"
+                "  ctx.setFitsInspectorTab('headers', null);\n"
+                "  if (elems['fits-headers-pane'].style.display !== '' || elems['fits-plot-pane'].style.display !== 'none') throw new Error('tab switch failed');\n"
+                "  ctx.resetFitsZoom();\n"
+                "})().catch(e => { console.error(e); process.exit(1); });\n"
+            )
+            res_fits_js = subprocess.run([node_bin, "-e", node_fits_chk], capture_output=True, text=True)
+            self.assertEqual(res_fits_js.returncode, 0, res_fits_js.stderr + "\n" + res_fits_js.stdout)
 
 
 if __name__ == "__main__":

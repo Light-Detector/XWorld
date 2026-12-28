@@ -10,6 +10,7 @@ outputs/
 .exo_worker.*
 data/.exo_daemon.*
 data/.exo_worker.*
+*.pid
 *.log
 backup_old_workspace/
 backup_compressed_code/
