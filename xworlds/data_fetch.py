@@ -4577,4 +4577,733 @@ def fetch_ogle_photometry(phot_url, alt_phot_url="", offline=False, extra_urls=N
     return hjd, flx, ferr
 
 
+ROMAN_MAST_MAX_RADIUS_ARCMIN = 30.0
+ROMAN_SAFE_MAX_BYTES = 100_000_000
+ROMAN_SAFE_DEFAULT_EXT = (".parquet", ".ecsv", ".csv", ".txt")
+_ROMAN_PRODUCT_NAME_KEYS = (
+    "productFilename",
+    "filename",
+    "file_name",
+    "name",
+    "dataURI",
+    "data_uri",
+    "dataURL",
+    "url",
+    "uri",
+    "fileSetName",
+)
+_ROMAN_PRODUCT_SIZE_KEYS = (
+    "size",
+    "file_size",
+    "filesize",
+    "size_bytes",
+    "bytes",
+    "content_length",
+    "productSize",
+)
+_PARQUET_TIME_CANDIDATES = (
+    "bjd",
+    "hjd",
+    "mjd",
+    "jd",
+    "btjd",
+    "time",
+    "time_days",
+    "time_rel_d",
+    "t",
+    "epoch",
+    "obs_time",
+)
+_PARQUET_FLUX_CANDIDATES = (
+    "flux",
+    "psf_flux",
+    "cal_psf_flux",
+    "aper_flux",
+    "aperture_flux",
+    "flux_norm",
+    "relative_flux",
+    "f",
+)
+_PARQUET_MAG_CANDIDATES = (
+    "mag",
+    "magnitude",
+    "ab_mag",
+    "vega_mag",
+    "f146_mag",
+    "f146",
+    "w149_mag",
+    "i_mag",
+    "m",
+)
+_PARQUET_FLUX_ERR_CANDIDATES = (
+    "flux_err",
+    "flux_error",
+    "psf_flux_err",
+    "aper_flux_err",
+    "aperture_flux_err",
+    "flux_err_norm",
+    "err",
+    "error",
+    "ferr",
+    "sigma",
+)
+_PARQUET_MAG_ERR_CANDIDATES = (
+    "mag_err",
+    "mag_error",
+    "merr",
+    "err",
+    "error",
+    "sigma",
+)
+_PARQUET_ID_CANDIDATES = (
+    "target_id",
+    "source_id",
+    "object_id",
+    "object",
+    "star_id",
+    "event_id",
+    "id",
+    "ticid",
+    "epic_id",
+)
+
+
+def _clean_mast_scalar(raw_val):
+    if raw_val is None or np.ma.is_masked(raw_val):
+        return None
+    val = raw_val
+    if isinstance(val, np.generic):
+        val = val.item()
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        return val
+    if isinstance(val, str):
+        return val
+    return str(val)
+
+
+def _strip_url_query_path(raw_name):
+    txt = str(raw_name or "").strip().lower()
+    if len(txt) == 0:
+        return ""
+    # Strip URL query strings and fragments before checking file extensions.
+    txt = txt.split("?", 1)[0].split("#", 1)[0]
+    return txt
+
+
+def _is_blocked_asdf_name(raw_name):
+    clean = _strip_url_query_path(raw_name)
+    if len(clean) == 0:
+        return False
+    base = clean.rsplit("/", 1)[-1]
+    if base.endswith(".asdf"):
+        return True
+    if ".asdf." in base:
+        return True
+    return False
+
+
+def _extract_product_field(row_obj, keys):
+    is_dict = isinstance(row_obj, dict)
+    for key in keys:
+        val = None
+        if is_dict:
+            if key in row_obj:
+                val = row_obj.get(key)
+        else:
+            colnames = getattr(row_obj, "colnames", None)
+            if colnames is not None and key in colnames:
+                val = row_obj[key]
+        cleaned = _clean_mast_scalar(val)
+        if cleaned is not None and str(cleaned).strip() != "":
+            return cleaned
+    return None
+
+
+def _parse_product_size_bytes(raw_val):
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, bool):
+        return None
+    try:
+        size_f = float(raw_val)
+    except Exception:
+        return None
+    if not math.isfinite(size_f):
+        return None
+    return size_f
+
+
+def _resolve_parquet_col(explicit_name, candidates, schema_names, col_lookup, label):
+    if explicit_name is not None:
+        raw_name = str(explicit_name).strip()
+        if raw_name in schema_names:
+            return raw_name
+        low_match = col_lookup.get(raw_name.lower())
+        if low_match is not None:
+            return low_match
+        raise ValueError(
+            "Column '" + raw_name + "' for " + str(label) + " not found in Parquet schema: " + str(schema_names)
+        )
+    for cand in candidates:
+        matched = col_lookup.get(cand.lower())
+        if matched is not None:
+            return matched
+    return None
+
+
+def _estimate_scatter_error(values):
+    n_pts = len(values)
+    if n_pts == 0:
+        return np.array([], dtype=np.float64)
+    if n_pts >= 10:
+        diffs = np.diff(values)
+        med_abs_diff = float(np.median(np.abs(diffs)))
+        sigma_est = (1.4826 * med_abs_diff) / float(np.sqrt(2.0))
+    else:
+        med_val = float(np.median(values))
+        sigma_est = 1.4826 * float(np.median(np.abs(values - med_val)))
+    scale = max(abs(float(np.median(values))), 1.0)
+    sigma_floor = 1e-5 * scale
+    if (not math.isfinite(sigma_est)) or sigma_est < sigma_floor:
+        sigma_est = sigma_floor
+    return np.full_like(values, sigma_est, dtype=np.float64)
+
+
+def _extract_roman_batch_arrays(
+    arrow_obj,
+    resolved_time,
+    resolved_val,
+    resolved_err,
+    resolved_id,
+    target_id,
+    use_mag,
+    pa,
+    pc
+):
+    if arrow_obj.num_rows == 0:
+        return None, None, None
+
+    work_obj = arrow_obj
+    if resolved_id is not None and target_id is not None:
+        id_col_data = work_obj.column(resolved_id)
+        if pa.types.is_string(id_col_data.type) or pa.types.is_large_string(id_col_data.type):
+            id_str = id_col_data
+        else:
+            id_str = pc.cast(id_col_data, pa.string())
+        mask = pc.equal(id_str, str(target_id))
+        mask = pc.fill_null(mask, False)
+        work_obj = work_obj.filter(mask)
+        if work_obj.num_rows == 0:
+            return None, None, None
+
+    t_arr = np.asarray(work_obj.column(resolved_time).to_numpy(zero_copy_only=False), dtype=np.float64)
+    v_arr = np.asarray(work_obj.column(resolved_val).to_numpy(zero_copy_only=False), dtype=np.float64)
+    if resolved_err is not None:
+        e_arr = np.asarray(work_obj.column(resolved_err).to_numpy(zero_copy_only=False), dtype=np.float64)
+    else:
+        e_arr = None
+
+    valid_mask = np.isfinite(t_arr) & np.isfinite(v_arr)
+    if not use_mag:
+        valid_mask = valid_mask & (v_arr > 0.0)
+    if e_arr is not None:
+        valid_mask = valid_mask & np.isfinite(e_arr) & (e_arr > 0.0)
+
+    if not bool(np.any(valid_mask)):
+        return None, None, None
+
+    t_keep = np.array(t_arr[valid_mask], dtype=np.float64, copy=True)
+    v_keep = np.array(v_arr[valid_mask], dtype=np.float64, copy=True)
+    if e_arr is not None:
+        e_keep = np.array(e_arr[valid_mask], dtype=np.float64, copy=True)
+    else:
+        e_keep = None
+    return t_keep, v_keep, e_keep
+
+
+# ---------------------------------------------------------------------
+# NAME: Roman MAST Mission Metadata Query
+# FORMULA: radius_arcmin = min(float(radius_arcmin), 30.0)
+# WHAT IT DOES: Queries Roman MAST metadata via astroquery MastMissions safely
+# HOW IT HELPS: Discovers Roman WFI datasets without downloading large ASDF files
+# QUANTITIES:
+#   ra_deg        : Right ascension search center in degrees (float, deg)
+#   dec_deg       : Declination search center in degrees (float, deg)
+#   radius_arcmin : Search radius in arcminutes, clamped to <= 30.0 (float, arcmin)
+#   mission       : MastMissions mission identifier (default "roman_wfi") (string)
+#   filters       : Optional optical_element filter string or iterable
+#   max_rows      : Maximum number of dataset metadata records to return (integer)
+#   criteria      : Extra MastMissions column criteria forwarded to query_criteria
+#   records       : List of clean JSON-friendly metadata dictionaries (list)
+# ---------------------------------------------------------------------
+def query_roman_mast(
+    ra_deg,
+    dec_deg,
+    radius_arcmin=12.0,
+    mission="roman_wfi",
+    filters=None,
+    max_rows=200,
+    **criteria
+):
+    # Step 1: Validate coordinates, search radius cap, and row limit
+    ra_val = float(ra_deg)
+    dec_val = float(dec_deg)
+    if (not math.isfinite(ra_val)) or (not math.isfinite(dec_val)):
+        raise ValueError("ra_deg and dec_deg must be finite numbers.")
+    if ra_val < -360.0 or ra_val > 360.0 or dec_val < -90.0 or dec_val > 90.0:
+        raise ValueError("Coordinates out of range: ra_deg in [-360, 360], dec_deg in [-90, 90].")
+    ra_norm = ra_val % 360.0
+
+    raw_radius = float(radius_arcmin)
+    if (not math.isfinite(raw_radius)) or raw_radius <= 0.0:
+        raise ValueError("radius_arcmin must be finite and positive.")
+    safe_radius = min(raw_radius, ROMAN_MAST_MAX_RADIUS_ARCMIN)
+    if raw_radius > ROMAN_MAST_MAX_RADIUS_ARCMIN:
+        _log_telemetry(
+            "Roman MAST radius clamped from "
+            + str(raw_radius)
+            + " to "
+            + str(ROMAN_MAST_MAX_RADIUS_ARCMIN)
+            + " arcmin."
+        )
+
+    safe_limit = max(1, int(max_rows))
+    clean_mission = str(mission or "roman_wfi").strip() or "roman_wfi"
+
+    # Step 2: Import astroquery lazily and build MastMissions query criteria
+    from astropy import units as u
+    from astroquery.mast import MastMissions
+
+    query_kwargs = dict(criteria)
+    query_kwargs["coordinates"] = format(ra_norm, ".6f") + " " + format(dec_val, "+.6f")
+    query_kwargs["radius"] = safe_radius * u.arcmin
+    query_kwargs["limit"] = safe_limit
+
+    if filters is not None and "optical_element" not in query_kwargs:
+        if isinstance(filters, str):
+            norm_filters = filters.strip()
+        else:
+            norm_filters = []
+            for f_item in filters:
+                clean_f = str(f_item).strip()
+                if len(clean_f) > 0:
+                    norm_filters.append(clean_f)
+        if norm_filters:
+            query_kwargs["optical_element"] = norm_filters
+
+    # Step 3: Execute metadata query and unpack Astropy Table into clean dicts
+    client = MastMissions(mission=clean_mission)
+    result_table = client.query_criteria(**query_kwargs)
+    if result_table is None or len(result_table) == 0:
+        return []
+
+    records = []
+    if hasattr(result_table, "colnames"):
+        col_names = list(result_table.colnames)
+        for row in result_table[:safe_limit]:
+            rec = {}
+            for col_name in col_names:
+                rec[str(col_name)] = _clean_mast_scalar(row[col_name])
+            records.append(rec)
+    else:
+        for row in list(result_table)[:safe_limit]:
+            if isinstance(row, dict):
+                clean_rec = {}
+                for k, v in row.items():
+                    clean_rec[str(k)] = _clean_mast_scalar(v)
+                records.append(clean_rec)
+            else:
+                records.append({"value": _clean_mast_scalar(row)})
+
+    return records
+
+
+# ---------------------------------------------------------------------
+# NAME: Safe Roman Product Filter
+# FORMULA: keep = (not .asdf) and (ext in allowed_ext) and (0 < size <= max_bytes)
+# WHAT IT DOES: Blocks ASDF pixel products and oversized files before download
+# HOW IT HELPS: Protects mobile PRoot RAM and disk from multi-GB Roman products
+# QUANTITIES:
+#   products    : Astropy Table or iterable of product metadata dicts
+#   max_bytes   : Maximum permitted product size in bytes (default 100 MB)
+#   allowed_ext : Tuple of permitted lowercase file extensions (excludes .asdf)
+#   filtered    : Filtered Table (if input was Table) or list of safe product dicts
+# ---------------------------------------------------------------------
+def filter_safe_roman_products(
+    products,
+    max_bytes=ROMAN_SAFE_MAX_BYTES,
+    allowed_ext=ROMAN_SAFE_DEFAULT_EXT
+):
+    # Step 1: Validate size threshold and build normalized non-ASDF extension allowlist
+    if products is None:
+        return []
+    safe_max = int(max_bytes)
+    if safe_max <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+
+    norm_ext = []
+    for raw_ext in allowed_ext:
+        ext_s = str(raw_ext or "").strip().lower()
+        if len(ext_s) == 0:
+            continue
+        if not ext_s.startswith("."):
+            ext_s = "." + ext_s
+        # Never permit ASDF pixel files even if passed explicitly.
+        if ext_s == ".asdf" or ext_s.startswith(".asdf."):
+            continue
+        if ext_s not in norm_ext:
+            norm_ext.append(ext_s)
+    allowed_tuple = tuple(norm_ext)
+
+    is_table = isinstance(products, Table)
+    keep_indices = []
+    kept_rows = []
+
+    # Step 2: Inspect every product name, URI, and byte size (fail closed on missing size)
+    for idx, row_obj in enumerate(products):
+        # Reject if any filename or URI field references an ASDF product.
+        has_asdf = False
+        for name_key in _ROMAN_PRODUCT_NAME_KEYS:
+            cand_val = _extract_product_field(row_obj, (name_key,))
+            if cand_val is not None and _is_blocked_asdf_name(cand_val):
+                has_asdf = True
+                break
+        if has_asdf:
+            continue
+
+        primary_name = _extract_product_field(row_obj, _ROMAN_PRODUCT_NAME_KEYS)
+        if primary_name is None:
+            continue
+        clean_path = _strip_url_query_path(primary_name)
+        ext_ok = False
+        for ext in allowed_tuple:
+            if clean_path.endswith(ext):
+                ext_ok = True
+                break
+        if len(allowed_tuple) == 0 or (not ext_ok):
+            continue
+
+        raw_size = _extract_product_field(row_obj, _ROMAN_PRODUCT_SIZE_KEYS)
+        size_val = _parse_product_size_bytes(raw_size)
+        if size_val is None or size_val <= 0.0 or size_val > float(safe_max):
+            continue
+
+        keep_indices.append(idx)
+        if not is_table:
+            kept_rows.append(row_obj)
+
+    if is_table:
+        return products[keep_indices]
+    return kept_rows
+
+
+# ---------------------------------------------------------------------
+# NAME: Roman MAST Product List Helper
+# FORMULA: products = filter_safe_roman_products(get_product_list(file_sets))
+# WHAT IT DOES: Lists product metadata for Roman datasets and filters unsafe files
+# HOW IT HELPS: Exposes safe Parquet/CSV/ECSV/TXT products while blocking ASDF dumps
+# QUANTITIES:
+#   datasets    : List of fileSetName strings, dataset dicts, or Astropy Table
+#   mission     : MastMissions mission identifier (default "roman_wfi") (string)
+#   safe_only   : Filter out .asdf, disallowed, and oversized files when True (bool)
+#   max_bytes   : Maximum permitted file size in bytes when safe_only=True (int)
+#   allowed_ext : Tuple of permitted lowercase extensions when safe_only=True
+#   records     : List of clean product metadata dictionaries (list)
+# ---------------------------------------------------------------------
+def list_roman_products(
+    datasets,
+    mission="roman_wfi",
+    safe_only=True,
+    max_bytes=ROMAN_SAFE_MAX_BYTES,
+    allowed_ext=ROMAN_SAFE_DEFAULT_EXT
+):
+    # Step 1: Extract deduplicated non-empty fileSetName values
+    if datasets is None:
+        return []
+
+    raw_items = []
+    if isinstance(datasets, str):
+        raw_items.append(datasets)
+    elif isinstance(datasets, Table):
+        if "fileSetName" in datasets.colnames:
+            for row in datasets:
+                raw_items.append(row["fileSetName"])
+    else:
+        for item in datasets:
+            if isinstance(item, dict):
+                raw_items.append(item.get("fileSetName"))
+            else:
+                colnames = getattr(item, "colnames", None)
+                if colnames is not None and "fileSetName" in colnames:
+                    raw_items.append(item["fileSetName"])
+                else:
+                    raw_items.append(item)
+
+    file_sets = []
+    seen_sets = set()
+    for raw_fs in raw_items:
+        clean_val = _clean_mast_scalar(raw_fs)
+        if clean_val is None:
+            continue
+        fs_str = str(clean_val).strip()
+        if len(fs_str) == 0:
+            continue
+        if fs_str not in seen_sets:
+            seen_sets.add(fs_str)
+            file_sets.append(fs_str)
+
+    if len(file_sets) == 0:
+        return []
+
+    clean_mission = str(mission or "roman_wfi").strip()
+    if len(clean_mission) == 0:
+        clean_mission = "roman_wfi"
+
+    # Step 2: Query MastMissions product list lazily and unpack clean dicts
+    from astroquery.mast import MastMissions
+
+    client = MastMissions(mission=clean_mission)
+    product_table = client.get_product_list(file_sets)
+    if product_table is None or len(product_table) == 0:
+        return []
+
+    records = []
+    if hasattr(product_table, "colnames"):
+        col_names = list(product_table.colnames)
+        for row in product_table:
+            rec = {}
+            for col_name in col_names:
+                rec[str(col_name)] = _clean_mast_scalar(row[col_name])
+            records.append(rec)
+    else:
+        for row in list(product_table):
+            if isinstance(row, dict):
+                clean_rec = {}
+                for k, v in row.items():
+                    clean_rec[str(k)] = _clean_mast_scalar(v)
+                records.append(clean_rec)
+            else:
+                records.append({"value": _clean_mast_scalar(row)})
+
+    # Step 3: Optionally filter out .asdf and oversized products before returning
+    if safe_only:
+        return filter_safe_roman_products(
+            records,
+            max_bytes=max_bytes,
+            allowed_ext=allowed_ext
+        )
+    return records
+
+
+# ---------------------------------------------------------------------
+# NAME: Roman Parquet Projected / Streaming Light-Curve Reader
+# FORMULA: F = 10^(-0.4*(mag - mag_ref)) when loading magnitude columns
+# WHAT IT DOES: Reads only required Parquet columns, streaming large files in batches
+# HOW IT HELPS: Loads Roman catalogs and light curves under the 3.50 GiB RAM cap
+# QUANTITIES:
+#   path                : Local path to a .parquet light-curve file (string/Path)
+#   time_col            : Optional explicit timestamp column name (string or None)
+#   flux_col            : Optional explicit linear flux column name (string or None)
+#   err_col             : Optional explicit flux/mag error column name (string or None)
+#   mag_col             : Optional explicit magnitude column name (string or None)
+#   max_full_load_bytes : Size threshold above which iter_batches streaming runs (int)
+#   batch_size          : Row count per Arrow batch when streaming (int)
+#   id_col              : Optional target identifier column name (string or None)
+#   target_id           : Optional target ID value to filter rows on (scalar or None)
+#   t, flux, err, meta  : Standard XWorlds float64 arrays and provenance dictionary
+# ---------------------------------------------------------------------
+def load_roman_parquet_lightcurve(
+    path,
+    time_col=None,
+    flux_col=None,
+    err_col=None,
+    mag_col=None,
+    max_full_load_bytes=ROMAN_SAFE_MAX_BYTES,
+    batch_size=50_000,
+    id_col=None,
+    target_id=None
+):
+    # Step 1: Validate local file path and streaming thresholds
+    file_path = os.fspath(path)
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError("Parquet file not found: " + str(file_path))
+    file_size = int(os.path.getsize(file_path))
+    safe_threshold = int(max_full_load_bytes)
+    if safe_threshold < 0:
+        raise ValueError("max_full_load_bytes must be non-negative.")
+    safe_batch_size = int(batch_size)
+    if safe_batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    # Step 2: Inspect schema metadata only and resolve projected columns
+    pf = pq.ParquetFile(file_path)
+    schema_names = list(pf.schema_arrow.names)
+    col_lookup = {}
+    for name in schema_names:
+        col_lookup[name.lower()] = name
+
+    resolved_time = _resolve_parquet_col(time_col, _PARQUET_TIME_CANDIDATES, schema_names, col_lookup, "time")
+    if resolved_time is None:
+        raise ValueError("No time column found in Parquet schema: " + str(schema_names))
+
+    resolved_flux = None
+    resolved_mag = None
+    if flux_col is not None:
+        resolved_flux = _resolve_parquet_col(flux_col, _PARQUET_FLUX_CANDIDATES, schema_names, col_lookup, "flux")
+    elif mag_col is not None:
+        resolved_mag = _resolve_parquet_col(mag_col, _PARQUET_MAG_CANDIDATES, schema_names, col_lookup, "mag")
+    else:
+        resolved_flux = _resolve_parquet_col(None, _PARQUET_FLUX_CANDIDATES, schema_names, col_lookup, "flux")
+        if resolved_flux is None:
+            resolved_mag = _resolve_parquet_col(None, _PARQUET_MAG_CANDIDATES, schema_names, col_lookup, "mag")
+
+    if resolved_flux is None and resolved_mag is None:
+        raise ValueError("No flux or magnitude column found in Parquet schema: " + str(schema_names))
+
+    use_mag = resolved_flux is None
+    if use_mag:
+        resolved_val = resolved_mag
+        err_candidates = _PARQUET_MAG_ERR_CANDIDATES
+    else:
+        resolved_val = resolved_flux
+        err_candidates = _PARQUET_FLUX_ERR_CANDIDATES
+    resolved_err = _resolve_parquet_col(err_col, err_candidates, schema_names, col_lookup, "error")
+
+    resolved_id = None
+    if target_id is not None:
+        resolved_id = _resolve_parquet_col(id_col, _PARQUET_ID_CANDIDATES, schema_names, col_lookup, "target_id")
+        if resolved_id is None:
+            raise ValueError("target_id was specified, but no ID column was found in schema: " + str(schema_names))
+
+    projected_cols = []
+    for cname in (resolved_time, resolved_val, resolved_err, resolved_id):
+        if cname is not None and cname not in projected_cols:
+            projected_cols.append(cname)
+
+    # Step 3: Read projected columns directly or stream via iter_batches above threshold
+    should_stream = file_size > safe_threshold
+    t_chunks = []
+    v_chunks = []
+    e_chunks = []
+    batches_read = 0
+
+    if not should_stream:
+        table = pq.read_table(file_path, columns=projected_cols)
+        t_c, v_c, e_c = _extract_roman_batch_arrays(
+            table,
+            resolved_time,
+            resolved_val,
+            resolved_err,
+            resolved_id,
+            target_id,
+            use_mag,
+            pa,
+            pc
+        )
+        del table
+        if t_c is not None:
+            t_chunks.append(t_c)
+            v_chunks.append(v_c)
+            if e_c is not None:
+                e_chunks.append(e_c)
+    else:
+        for batch in pf.iter_batches(batch_size=safe_batch_size, columns=projected_cols):
+            batches_read = (batches_read + 1)
+            t_c, v_c, e_c = _extract_roman_batch_arrays(
+                batch,
+                resolved_time,
+                resolved_val,
+                resolved_err,
+                resolved_id,
+                target_id,
+                use_mag,
+                pa,
+                pc
+            )
+            # Release Arrow batch immediately so memory stays bounded.
+            del batch
+            if t_c is not None:
+                t_chunks.append(t_c)
+                v_chunks.append(v_c)
+                if e_c is not None:
+                    e_chunks.append(e_c)
+        config.check_ram_limit()
+
+    # Step 4: Combine filtered chunks, convert magnitudes globally if needed, and sort by time
+    if target_id is None:
+        target_id_meta = None
+    else:
+        target_id_meta = str(target_id)
+    meta = {
+        "source": "roman_parquet",
+        "path": str(file_path),
+        "file_size_bytes": file_size,
+        "streamed": bool(should_stream),
+        "batches_read": int(batches_read),
+        "projected_columns": list(projected_cols),
+        "time_col": resolved_time,
+        "flux_col": resolved_flux,
+        "err_col": resolved_err,
+        "mag_col": resolved_mag,
+        "id_col": resolved_id,
+        "target_id": target_id_meta,
+        "mag_ref": None,
+        "n_points": 0,
+    }
+
+    if len(t_chunks) == 0:
+        empty = np.array([], dtype=np.float64)
+        return empty, empty.copy(), empty.copy(), meta
+
+    t_all = np.concatenate(t_chunks)
+    v_all = np.concatenate(v_chunks)
+    if len(e_chunks) > 0:
+        e_all = np.concatenate(e_chunks)
+    else:
+        e_all = None
+    del t_chunks, v_chunks, e_chunks
+
+    order = np.argsort(t_all)
+    t_out = t_all[order]
+    v_out = v_all[order]
+    if e_all is not None:
+        e_sorted = e_all[order]
+    else:
+        e_sorted = None
+
+    if use_mag:
+        mag_ref = float(np.median(v_out))
+        meta["mag_ref"] = mag_ref
+        f_out = np.power(10.0, (-0.4 * (v_out - mag_ref)))
+        if e_sorted is not None:
+            err_out = f_out * 0.921034 * e_sorted
+        else:
+            err_out = _estimate_scatter_error(f_out)
+        post_mask = np.isfinite(f_out) & (f_out > 0.0) & np.isfinite(err_out) & (err_out > 0.0)
+        t_out = t_out[post_mask]
+        f_out = f_out[post_mask]
+        err_out = err_out[post_mask]
+    else:
+        f_out = v_out
+        if e_sorted is not None:
+            err_out = e_sorted
+        else:
+            err_out = _estimate_scatter_error(f_out)
+
+    meta["n_points"] = int(len(t_out))
+    return t_out, f_out, err_out, meta
+
+
 load_persisted_doh_url()

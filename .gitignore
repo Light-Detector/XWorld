@@ -16,6 +16,7 @@ backup_old_workspace/
 backup_compressed_code/
 
 .superpowers/
+.agents/
 attachments/
 shared-manager
 shared-graph
