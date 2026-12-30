@@ -454,3 +454,108 @@ def test_load_roman_source_catalog_projection_cone_and_streaming(tmp_path):
         data_fetch.load_roman_source_catalog(cat_path, max_rows=0)
 
 
+def _write_visit_catalog_parquet(path, rows):
+    table = pa.table(
+        {
+            "label": [r["label"] for r in rows],
+            "ra": [r["ra"] for r in rows],
+            "dec": [r["dec"] for r in rows],
+            "ra_psf": [r["ra_psf"] for r in rows],
+            "dec_psf": [r["dec_psf"] for r in rows],
+            "psf_flux": [r["psf_flux"] for r in rows],
+            "psf_flux_err": [r["psf_flux_err"] for r in rows],
+            "psf_flags": [r.get("psf_flags", 0) for r in rows],
+            "is_extended": [r.get("is_extended", False) for r in rows],
+            "dust_ebv": [r.get("dust_ebv", 0.35) for r in rows],
+            "nn_distance": [r.get("nn_distance", 0.9) for r in rows],
+            "det_significance": [r.get("det_significance", 25.0) for r in rows],
+        }
+    )
+    pq.write_table(table, path)
+    return path
+
+
+def test_build_roman_multivisit_lightcurves_matching_and_sorting(tmp_path):
+    """Verify <=0.05\" jitter matching, >radius rejection, chronological sorting, and min_visits."""
+    ra0, dec0 = 268.9100, -28.1100
+    arcsec_deg = 1.0 / 3600.0
+    cos_dec = float(np.cos(np.radians(dec0)))
+
+    # Anchor coordinates for 3 stars:
+    # S_ALL: observed in all 3 visits with <= 0.04" jitter
+    # S_TWO: observed in visits 1 and 3 only (shifted 0.40" in visit 2 -> rejected)
+    # S_ONE: observed only in visit 1 (shifted 0.50" in visits 2 & 3 -> dropped by min_visits=2)
+    v1_path = _write_visit_catalog_parquet(
+        tmp_path / "visit1_cat.parquet",
+        [
+            {"label": "S_ALL", "ra": ra0, "dec": dec0, "ra_psf": ra0, "dec_psf": dec0, "psf_flux": 100.0, "psf_flux_err": 1.0, "dust_ebv": 0.42, "nn_distance": 0.75},
+            {"label": "S_TWO", "ra": ra0 + 0.002, "dec": dec0, "ra_psf": ra0 + 0.002, "dec_psf": dec0, "psf_flux": 50.0, "psf_flux_err": 0.8},
+            {"label": "S_ONE", "ra": ra0, "dec": dec0 + 0.002, "ra_psf": ra0, "dec_psf": dec0 + 0.002, "psf_flux": 25.0, "psf_flux_err": 0.5},
+        ],
+    )
+    # Visit 2 (middle epoch, intentionally passed out of order in visit_entries)
+    v2_path = _write_visit_catalog_parquet(
+        tmp_path / "visit2_cat.parquet",
+        [
+            # Small 0.04" jitter -> matched
+            {"label": "V2_ALL", "ra": ra0, "dec": dec0, "ra_psf": ra0 + (0.03 * arcsec_deg / cos_dec), "dec_psf": dec0 + (0.02 * arcsec_deg), "psf_flux": 140.0, "psf_flux_err": 1.2},
+            # Shifted 0.40" > 0.15" -> rejected
+            {"label": "V2_TWO_FAR", "ra": ra0 + 0.002, "dec": dec0 + (0.40 * arcsec_deg), "ra_psf": ra0 + 0.002, "dec_psf": dec0 + (0.40 * arcsec_deg), "psf_flux": 999.0, "psf_flux_err": 1.0},
+            # Extended source sitting right on S_ONE -> filtered by point_sources_only=True
+            {"label": "V2_ONE_EXT", "ra": ra0, "dec": dec0 + 0.002, "ra_psf": ra0, "dec_psf": dec0 + 0.002, "psf_flux": 500.0, "psf_flux_err": 1.0, "is_extended": True},
+        ],
+    )
+    # Visit 3 (latest epoch)
+    v3_path = _write_visit_catalog_parquet(
+        tmp_path / "visit3_cat.parquet",
+        [
+            # Fallback to ra/dec when ra_psf/dec_psf are NaN; 0.05" jitter -> matched
+            {"label": "V3_ALL", "ra": ra0 - (0.04 * arcsec_deg / cos_dec), "dec": dec0 + (0.03 * arcsec_deg), "ra_psf": np.nan, "dec_psf": np.nan, "psf_flux": 110.0, "psf_flux_err": 1.1},
+            {"label": "V3_TWO", "ra": ra0 + 0.002, "dec": dec0 + (0.02 * arcsec_deg), "ra_psf": ra0 + 0.002, "dec_psf": dec0 + (0.02 * arcsec_deg), "psf_flux": 55.0, "psf_flux_err": 0.9},
+            {"label": "V3_ONE_FAR", "ra": ra0, "dec": dec0 + 0.002 + (0.50 * arcsec_deg), "ra_psf": ra0, "dec_psf": dec0 + 0.002 + (0.50 * arcsec_deg), "psf_flux": 80.0, "psf_flux_err": 1.0},
+        ],
+    )
+
+    # Pass visits unsorted (v3, v1, v2)
+    visits = [
+        {"path": str(v3_path), "time_mjd": 61202.5, "fileSetName": "fs_v3", "optical_element": "F146"},
+        {"path": str(v1_path), "time_mjd": 61200.5, "fileSetName": "fs_v1", "optical_element": "F146"},
+        {"path": str(v2_path), "time_mjd": 61201.5, "fileSetName": "fs_v2", "optical_element": "F146"},
+    ]
+
+    with patch.object(data_fetch.config, "check_ram_limit", return_value=True) as spy_ram:
+        lcs = data_fetch.build_roman_multivisit_lightcurves(
+            visits,
+            match_radius_arcsec=0.15,
+            point_sources_only=True,
+            min_visits=2,
+            max_stars=50,
+        )
+    assert spy_ram.call_count == 3
+
+    by_label = {meta["label"]: (t, f, e, meta) for t, f, e, meta in lcs}
+    assert set(by_label.keys()) == {"S_ALL", "S_TWO"}
+
+    t_all, f_all, e_all, m_all = by_label["S_ALL"]
+    np.testing.assert_allclose(t_all, [61200.5, 61201.5, 61202.5])
+    np.testing.assert_allclose(f_all, [100.0, 140.0, 110.0])
+    np.testing.assert_allclose(e_all, [1.0, 1.2, 1.1])
+    assert m_all["visit_count"] == 3
+    assert m_all["fileSetName"] == ["fs_v1", "fs_v2", "fs_v3"]
+    assert m_all["match_radius_arcsec"] == pytest.approx(0.15)
+    assert m_all["ra_psf"] == pytest.approx(ra0)
+    assert m_all["dec_psf"] == pytest.approx(dec0)
+    assert m_all["dust_ebv"] == pytest.approx(0.42)
+    assert m_all["nn_distance"] == pytest.approx(0.75)
+
+    t_two, f_two, _, m_two = by_label["S_TWO"]
+    np.testing.assert_allclose(t_two, [61200.5, 61202.5])
+    np.testing.assert_allclose(f_two, [50.0, 55.0])
+    assert m_two["fileSetName"] == ["fs_v1", "fs_v3"]
+
+    # min_visits=3 keeps only S_ALL
+    lcs_3 = data_fetch.build_roman_multivisit_lightcurves(visits, min_visits=3)
+    assert [m["label"] for _, _, _, m in lcs_3] == ["S_ALL"]
+
+
+

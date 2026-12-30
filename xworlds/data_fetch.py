@@ -5626,4 +5626,288 @@ def load_roman_source_catalog(
     return kept_rows, meta
 
 
+def _extract_catalog_row_coords(row_obj):
+    ra_out = None
+    dec_out = None
+    for ra_key in ("ra_psf", "ra"):
+        raw_ra = row_obj.get(ra_key)
+        if raw_ra is not None:
+            try:
+                parsed_ra = float(raw_ra)
+                if math.isfinite(parsed_ra):
+                    ra_out = parsed_ra % 360.0
+                    break
+            except Exception:
+                pass
+    for dec_key in ("dec_psf", "dec"):
+        raw_dec = row_obj.get(dec_key)
+        if raw_dec is not None:
+            try:
+                parsed_dec = float(raw_dec)
+                if math.isfinite(parsed_dec) and -90.0 <= parsed_dec <= 90.0:
+                    dec_out = parsed_dec
+                    break
+            except Exception:
+                pass
+    return ra_out, dec_out
+
+
+def _extract_catalog_row_photometry(row_obj):
+    raw_f = row_obj.get("psf_flux")
+    raw_e = row_obj.get("psf_flux_err")
+    if raw_f is None or raw_e is None:
+        return None, None
+    try:
+        flux_v = float(raw_f)
+        err_v = float(raw_e)
+    except Exception:
+        return None, None
+    if (not math.isfinite(flux_v)) or (not math.isfinite(err_v)):
+        return None, None
+    if flux_v <= 0.0 or err_v <= 0.0:
+        return None, None
+    return flux_v, err_v
+
+
+# ---------------------------------------------------------------------
+# NAME: Multi-Visit Roman Level 4 Star Matcher & Light-Curve Builder
+# FORMULA: sep_arcsec(anchor, visit) <= match_radius_arcsec (dec-band prefilter)
+# WHAT IT DOES: Matches stars across separate _cat.parquet visits one visit at a time
+# HOW IT HELPS: Builds XWorlds (t, flux, err, meta) curves under the 3.50 GiB RAM cap
+# QUANTITIES:
+#   visit_entries       : List of dicts with path, time_mjd, optional fileSetName/optical_element
+#   match_radius_arcsec : Maximum angular match radius in arcseconds (default 0.15)
+#   point_sources_only  : Keep is_extended == False and psf_flags == 0 when True
+#   min_visits          : Minimum matched epochs required to emit a light curve (default 2)
+#   max_stars           : Maximum anchor/visit stars read per catalog (default 500)
+#   ra_deg              : Optional cone center RA in degrees (float or None)
+#   dec_deg             : Optional cone center Dec in degrees (float or None)
+#   radius_arcsec       : Optional cone radius in arcseconds (float or None)
+#   lightcurves         : List of (t, flux, err, meta) tuples sorted chronologically
+# ---------------------------------------------------------------------
+def build_roman_multivisit_lightcurves(
+    visit_entries,
+    match_radius_arcsec=0.15,
+    point_sources_only=True,
+    min_visits=2,
+    max_stars=500,
+    ra_deg=None,
+    dec_deg=None,
+    radius_arcsec=None
+):
+    # Step 1: Validate parameters and sort visit entries chronologically by time_mjd
+    safe_radius = float(match_radius_arcsec)
+    if (not math.isfinite(safe_radius)) or safe_radius <= 0.0:
+        raise ValueError("match_radius_arcsec must be finite and positive.")
+    safe_min_visits = int(min_visits)
+    if safe_min_visits < 1:
+        raise ValueError("min_visits must be at least 1.")
+    safe_max_stars = int(max_stars)
+    if safe_max_stars < 1:
+        raise ValueError("max_stars must be at least 1.")
+
+    if visit_entries is None:
+        return []
+
+    norm_visits = []
+    for raw_entry in visit_entries:
+        if not isinstance(raw_entry, dict):
+            continue
+        raw_path = raw_entry.get("path")
+        raw_time = raw_entry.get("time_mjd")
+        if raw_path is None or raw_time is None:
+            continue
+        path_str = str(os.fspath(raw_path)).strip()
+        if len(path_str) == 0:
+            continue
+        try:
+            time_val = float(raw_time)
+        except Exception:
+            continue
+        if not math.isfinite(time_val):
+            continue
+        raw_fs = raw_entry.get("fileSetName")
+        if raw_fs is None:
+            fs_name = ""
+        else:
+            fs_name = str(raw_fs).strip()
+        raw_oe = raw_entry.get("optical_element")
+        if raw_oe is None:
+            oe_name = ""
+        else:
+            oe_name = str(raw_oe).strip()
+        norm_visits.append(
+            {
+                "path": path_str,
+                "time_mjd": time_val,
+                "fileSetName": fs_name,
+                "optical_element": oe_name,
+            }
+        )
+
+    if len(norm_visits) < safe_min_visits:
+        return []
+
+    def _visit_time_key(item):
+        return float(item["time_mjd"])
+
+    norm_visits.sort(key=_visit_time_key)
+
+    # Step 2: Load the first visit as the reference anchor catalog and release raw rows
+    anchor_visit = norm_visits[0]
+    anchor_rows, _ = load_roman_source_catalog(
+        anchor_visit["path"],
+        ra_deg=ra_deg,
+        dec_deg=dec_deg,
+        radius_arcsec=radius_arcsec,
+        point_sources_only=bool(point_sources_only),
+        max_rows=safe_max_stars
+    )
+
+    anchors = []
+    anchor_ra_list = []
+    anchor_dec_list = []
+    for a_row in anchor_rows:
+        a_ra, a_dec = _extract_catalog_row_coords(a_row)
+        if a_ra is None or a_dec is None:
+            continue
+        raw_lbl = a_row.get("label")
+        if raw_lbl is None or str(raw_lbl).strip() == "":
+            lbl_val = "STAR_" + str(len(anchors)).zfill(4)
+        else:
+            lbl_val = str(raw_lbl).strip()
+        t_series = []
+        f_series = []
+        e_series = []
+        fs_series = []
+        oe_series = []
+        f_v, e_v = _extract_catalog_row_photometry(a_row)
+        if f_v is not None and e_v is not None:
+            t_series.append(anchor_visit["time_mjd"])
+            f_series.append(f_v)
+            e_series.append(e_v)
+            fs_series.append(anchor_visit["fileSetName"])
+            oe_series.append(anchor_visit["optical_element"])
+        anchors.append(
+            {
+                "label": lbl_val,
+                "ra_psf": a_ra,
+                "dec_psf": a_dec,
+                "dust_ebv": a_row.get("dust_ebv"),
+                "nn_distance": a_row.get("nn_distance"),
+                "t": t_series,
+                "flux": f_series,
+                "err": e_series,
+                "fileSetName": fs_series,
+                "optical_element": oe_series,
+            }
+        )
+        anchor_ra_list.append(a_ra)
+        anchor_dec_list.append(a_dec)
+
+    del anchor_rows
+    config.check_ram_limit()
+
+    if len(anchors) == 0:
+        return []
+
+    anchor_ra_arr = np.asarray(anchor_ra_list, dtype=np.float64)
+    anchor_dec_arr = np.asarray(anchor_dec_list, dtype=np.float64)
+    anchor_order = np.argsort(anchor_dec_arr)
+    anchor_dec_sorted = anchor_dec_arr[anchor_order]
+    anchor_ra_sorted = anchor_ra_arr[anchor_order]
+    dec_tol_deg = (safe_radius / 3600.0) + 1e-9
+
+    # Step 3: Stream subsequent visits one at a time and keep closest unique match per anchor
+    v_idx = 1
+    while v_idx < len(norm_visits):
+        cur_visit = norm_visits[v_idx]
+        visit_rows, _ = load_roman_source_catalog(
+            cur_visit["path"],
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            radius_arcsec=radius_arcsec,
+            point_sources_only=bool(point_sources_only),
+            max_rows=safe_max_stars
+        )
+
+        best_for_anchor = {}
+        for v_row in visit_rows:
+            v_ra, v_dec = _extract_catalog_row_coords(v_row)
+            if v_ra is None or v_dec is None:
+                continue
+            f_v, e_v = _extract_catalog_row_photometry(v_row)
+            if f_v is None or e_v is None:
+                continue
+
+            lo_idx = int(np.searchsorted(anchor_dec_sorted, v_dec - dec_tol_deg, side="left"))
+            hi_idx = int(np.searchsorted(anchor_dec_sorted, v_dec + dec_tol_deg, side="right"))
+            if hi_idx <= lo_idx:
+                continue
+
+            cand_seps = _compute_sep_arcsec(
+                anchor_ra_sorted[lo_idx:hi_idx],
+                anchor_dec_sorted[lo_idx:hi_idx],
+                v_ra,
+                v_dec
+            )
+            min_pos = int(np.argmin(cand_seps))
+            best_sep = float(cand_seps[min_pos])
+            if (not math.isfinite(best_sep)) or best_sep > safe_radius:
+                continue
+
+            anchor_idx = int(anchor_order[lo_idx + min_pos])
+            prev_match = best_for_anchor.get(anchor_idx)
+            if prev_match is None or best_sep < prev_match[0]:
+                best_for_anchor[anchor_idx] = (best_sep, f_v, e_v)
+
+        for matched_idx, match_tuple in best_for_anchor.items():
+            target_anchor = anchors[matched_idx]
+            target_anchor["t"].append(cur_visit["time_mjd"])
+            target_anchor["flux"].append(match_tuple[1])
+            target_anchor["err"].append(match_tuple[2])
+            target_anchor["fileSetName"].append(cur_visit["fileSetName"])
+            target_anchor["optical_element"].append(cur_visit["optical_element"])
+
+        del visit_rows
+        del best_for_anchor
+        config.check_ram_limit()
+        v_idx = v_idx + 1
+
+    # Step 4: Assemble chronologically sorted XWorlds (t, flux, err, meta) light curves
+    lightcurves = []
+    for anc in anchors:
+        n_obs = len(anc["t"])
+        if n_obs < safe_min_visits:
+            continue
+        t_arr = np.asarray(anc["t"], dtype=np.float64)
+        f_arr = np.asarray(anc["flux"], dtype=np.float64)
+        e_arr = np.asarray(anc["err"], dtype=np.float64)
+        order = np.argsort(t_arr)
+        t_sorted = t_arr[order]
+        f_sorted = f_arr[order]
+        e_sorted = e_arr[order]
+        fs_sorted = []
+        oe_sorted = []
+        for idx_o in order:
+            pos = int(idx_o)
+            fs_sorted.append(anc["fileSetName"][pos])
+            oe_sorted.append(anc["optical_element"][pos])
+        meta = {
+            "source": "roman_l4_multivisit",
+            "label": anc["label"],
+            "ra_psf": anc["ra_psf"],
+            "dec_psf": anc["dec_psf"],
+            "dust_ebv": anc["dust_ebv"],
+            "nn_distance": anc["nn_distance"],
+            "visit_count": int(n_obs),
+            "match_radius_arcsec": safe_radius,
+            "fileSetName": fs_sorted,
+            "optical_element": oe_sorted,
+        }
+        lightcurves.append((t_sorted, f_sorted, e_sorted, meta))
+
+    return lightcurves
+
+
 load_persisted_doh_url()

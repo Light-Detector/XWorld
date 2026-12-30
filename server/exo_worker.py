@@ -4446,10 +4446,39 @@ def scan_roman_mast_targets(
         + str(len(safe_products))
     )
 
-    found_count = 0
+    def _parse_visit_mjd(raw_val):
+        if raw_val is None:
+            return None
+        if isinstance(raw_val, (int, float)) and (not isinstance(raw_val, bool)):
+            val_f = float(raw_val)
+            if math.isfinite(val_f):
+                return val_f
+            return None
+        raw_s = str(raw_val).strip()
+        if len(raw_s) == 0:
+            return None
+        try:
+            val_f = float(raw_s)
+            if math.isfinite(val_f):
+                return val_f
+        except Exception:
+            pass
+        try:
+            from astropy.time import Time
+            return float(Time(raw_s).mjd)
+        except Exception:
+            return None
+
+    ds_meta_by_fs = {}
+    for ds_item in datasets:
+        if isinstance(ds_item, dict):
+            raw_fs = ds_item.get("fileSetName")
+            if raw_fs is not None and str(raw_fs).strip() != "":
+                ds_meta_by_fs[str(raw_fs).strip()] = ds_item
+
+    local_parquet_items = []
+    visits_by_field = {}
     for prod in safe_products:
-        if not _has_worker_ram_headroom(log_path, "roman_mast product ingest"):
-            break
         cand_path = ""
         for p_key in ("local_path", "path", "productFilename", "filename"):
             raw_p = prod.get(p_key)
@@ -4460,6 +4489,109 @@ def scan_roman_mast_targets(
                     break
         if len(cand_path) == 0:
             continue
+        low_cand = cand_path.lower()
+        is_cat_file = ("_cat.parquet" in low_cand) or ("catalog" in os.path.basename(low_cand))
+        local_parquet_items.append((cand_path, is_cat_file, prod))
+        if not is_cat_file:
+            continue
+        raw_fs_p = prod.get("fileSetName")
+        if raw_fs_p is not None and str(raw_fs_p).strip() != "":
+            fs_key = str(raw_fs_p).strip()
+        else:
+            fs_key = os.path.splitext(os.path.basename(cand_path))[0]
+        ds_info = ds_meta_by_fs.get(fs_key, {})
+        raw_time = prod.get("time_mjd")
+        if raw_time is None:
+            raw_time = prod.get("exposure_start_time")
+        if raw_time is None:
+            raw_time = ds_info.get("time_mjd")
+        if raw_time is None:
+            raw_time = ds_info.get("exposure_start_time")
+        mjd_val = _parse_visit_mjd(raw_time)
+        if mjd_val is None:
+            continue
+        oe_val = prod.get("optical_element")
+        if oe_val is None or str(oe_val).strip() == "":
+            oe_val = ds_info.get("optical_element", "")
+        field_key = prod.get("skycell_name")
+        if field_key is None or str(field_key).strip() == "":
+            field_key = ds_info.get("skycell_name")
+        if field_key is None or str(field_key).strip() == "":
+            field_key = ds_info.get("field")
+        if field_key is None or str(field_key).strip() == "":
+            field_key = "default_field"
+        field_str = str(field_key).strip()
+        if field_str not in visits_by_field:
+            visits_by_field[field_str] = []
+        visits_by_field[field_str].append(
+            {
+                "path": cand_path,
+                "time_mjd": mjd_val,
+                "fileSetName": fs_key,
+                "optical_element": str(oe_val or "").strip(),
+            }
+        )
+
+    found_count = 0
+    consumed_cat_paths = set()
+    multivisit_lc_count = 0
+    for field_name, visit_group in visits_by_field.items():
+        if len(visit_group) < 2:
+            continue
+        if not _has_worker_ram_headroom(log_path, "roman_mast multivisit match"):
+            break
+        mv_curves = data_fetch.build_roman_multivisit_lightcurves(
+            visit_group,
+            match_radius_arcsec=0.15,
+            point_sources_only=True,
+            min_visits=2,
+            max_stars=safe_targets,
+            ra_deg=ra_val,
+            dec_deg=dec_val,
+            radius_arcsec=float(radius_arcmin) * 60.0
+        )
+        for v_item in visit_group:
+            consumed_cat_paths.add(v_item["path"])
+        multivisit_lc_count = multivisit_lc_count + len(mv_curves)
+        log_worker_event(
+            log_path,
+            "Roman multi-visit match complete: field="
+            + field_name
+            + " | visits="
+            + str(len(visit_group))
+            + " | curves="
+            + str(len(mv_curves))
+        )
+        for t_mv, f_mv, e_mv, mv_meta in mv_curves:
+            if not _has_worker_ram_headroom(log_path, "roman_mast multivisit fit"):
+                break
+            if len(t_mv) < 12:
+                continue
+            star_lbl = str(mv_meta.get("label", "STAR")).strip().replace(" ", "_")
+            ev_label = "ROMAN_" + star_lbl.upper()
+            ev_ra = _safe_worker_float(mv_meta.get("ra_psf"), ra_val)
+            ev_dec = _safe_worker_float(mv_meta.get("dec_psf"), dec_val)
+            dec_mv = _evaluate_and_export_microlensing(
+                ev_label,
+                t_mv,
+                f_mv,
+                e_mv,
+                output_paths,
+                ra_val=ev_ra,
+                dec_val=ev_dec,
+                fit_telescop="ROMAN",
+                scan_mode="roman_mast",
+                ml_sampler=ml_sampler,
+                is_simulated=False
+            )
+            if is_candidate_export_decision(dec_mv):
+                found_count = found_count + 1
+
+    for cand_path, is_cat_file, _ in local_parquet_items:
+        if is_cat_file and cand_path in consumed_cat_paths:
+            continue
+        if not _has_worker_ram_headroom(log_path, "roman_mast product ingest"):
+            break
         ev_label = os.path.splitext(os.path.basename(cand_path))[0].upper()
         f_inc, _ = _ingest_local_parquet(cand_path, ev_label)
         found_count = found_count + f_inc
@@ -4474,6 +4606,7 @@ def scan_roman_mast_targets(
             "roman_mast_status": "ok",
             "roman_mast_datasets_count": len(datasets),
             "roman_mast_safe_products_count": len(safe_products),
+            "roman_mast_multivisit_curves": multivisit_lc_count,
             "roman_mast_last_query": query_summary,
         }
     )

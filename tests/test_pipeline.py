@@ -359,6 +359,55 @@ def test_roman_mast_worker_offline_and_mocked_live(tmp_path):
     assert st_lc["roman_mast_status"] == "local_parquet_ok"
     assert "ROMAN_EVENT_LC" in (tmp_path / "local_lc" / "candidates.csv").read_text()
 
+    # 4. Multi-visit _cat.parquet matching inside scan_roman_mast_targets()
+    n_visits = 14
+    ra_s, dec_s = 268.9100, -28.1100
+    mv_dir = tmp_path / "mv_visits"
+    mv_dir.mkdir()
+    mv_datasets = []
+    mv_products = []
+    for vi in range(n_visits):
+        mjd_v = 61200.0 + float(vi) * 0.5
+        u_v = np.sqrt((0.25 ** 2) + (((mjd_v - 61203.0) / 1.5) ** 2))
+        mag_v = ((u_v ** 2) + 2.0) / (u_v * np.sqrt((u_v ** 2) + 4.0))
+        flux_v = 100.0 * (0.8 * mag_v + 0.2)
+        p_v = mv_dir / ("gbtds_v" + str(vi).zfill(2) + "_cat.parquet")
+        pq.write_table(
+            pa.table(
+                {
+                    "label": ["MV_STAR_1"],
+                    "ra": [ra_s],
+                    "dec": [dec_s],
+                    "ra_psf": [ra_s + (0.01 / 3600.0) * ((vi % 2) * 2 - 1)],
+                    "dec_psf": [dec_s],
+                    "psf_flux": [flux_v],
+                    "psf_flux_err": [1.0],
+                    "psf_flags": [0],
+                    "is_extended": [False],
+                    "dust_ebv": [0.3],
+                    "nn_distance": [0.8],
+                    "det_significance": [35.0],
+                }
+            ),
+            p_v,
+        )
+        fs_v = "r_mv_" + str(vi).zfill(2)
+        mv_datasets.append({"fileSetName": fs_v, "skycell_name": "SC_001", "exposure_start_time": mjd_v})
+        mv_products.append({"fileSetName": fs_v, "productFilename": str(p_v), "size": p_v.stat().st_size})
+
+    out_mv = exo_worker.build_output_paths(str(tmp_path / "mv_out"))
+    with patch.object(data_fetch, "query_roman_mast", return_value=mv_datasets):
+        with patch.object(data_fetch, "list_roman_products", return_value=mv_products):
+            found_mv = exo_worker.scan_roman_mast_targets(
+                5, "", False, out_mv, ra_val=ra_s, dec_val=dec_s, radius_arcmin=10.0
+            )
+    assert found_mv >= 0
+    st_mv = json.loads((tmp_path / "mv_out" / "state.json").read_text())
+    assert st_mv["roman_mast_status"] == "ok"
+    assert st_mv["roman_mast_multivisit_curves"] == 1
+    assert "ROMAN_MV_STAR_1" in (tmp_path / "mv_out" / "candidates.csv").read_text()
+    assert "Roman multi-visit match complete:" in (tmp_path / "mv_out" / "pipeline.log").read_text()
+
 
 def test_microlensing_physics_vetting_daemon_and_exports(tmp_path):
     """Verify physics enrichment flows through vetting, ECSV meta, daemon JSON, and HTML report."""
