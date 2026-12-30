@@ -673,6 +673,33 @@
         var pieeRaw = (item.piee !== undefined && item.piee !== null) ? String(item.piee).trim() : "0";
         htmlOut += "    <div class='metric-item'><span class='metric-label'>Parallax piE | dChi2</span><span class='metric-val'>" + escapeCardHtml("(" + pienRaw + ", " + pieeRaw + ") | " + dchi2PieRaw) + "</span></div>";
       }
+      var topoRaw = (item.binary_topology !== undefined && item.binary_topology !== null) ? String(item.binary_topology).trim() : "";
+      if (topoRaw !== "") {
+        var topoParts = [topoRaw];
+        if (item.u_c) { topoParts.push("uc=" + item.u_c); }
+        if (item.s_mirror) { topoParts.push("1/s=" + item.s_mirror); }
+        if (item.s_w) { topoParts.push("sw=" + item.s_w); }
+        if (item.blend_warning === true) { topoParts.push("blend warn"); }
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>Topology / Mirrors</span><span class='metric-val'>" + escapeCardHtml(topoParts.join(" | ")) + "</span></div>";
+      }
+      if ((item.M_Msun && String(item.M_Msun).trim() !== "") || (item.D_l_kpc && String(item.D_l_kpc).trim() !== "")) {
+        var physParts = [];
+        if (item.M_Msun) { physParts.push("M=" + item.M_Msun + "Msun"); }
+        if (item.D_l_kpc) { physParts.push("Dl=" + item.D_l_kpc + "kpc"); }
+        if (item.r_E_AU) { physParts.push("rE=" + item.r_E_AU + "AU"); }
+        if (item.M_p_Mearth) { physParts.push("Mp=" + item.M_p_Mearth + "Me"); }
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>Physical Weighing</span><span class='metric-val'>" + escapeCardHtml(physParts.join(" | ")) + "</span></div>";
+      }
+      if (item.bs_1l2s_fp === true || item.bs_1l2s_fp === false) {
+        var bsText = item.bs_1l2s_fp ? "FP flagged" : "clear";
+        if (item.bs_1l2s_delta_chi2) { bsText += " (dChi2=" + item.bs_1l2s_delta_chi2 + ")"; }
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>1L2S Veto</span><span class='metric-val'>" + escapeCardHtml(bsText) + "</span></div>";
+      }
+      if (item.short_ffp_decision && String(item.short_ffp_decision).trim() !== "") {
+        var ffpText = String(item.short_ffp_decision).trim();
+        if (item.short_ffp_rho) { ffpText += " (rho=" + item.short_ffp_rho + ")"; }
+        htmlOut += "    <div class='metric-item'><span class='metric-label'>Short FFP</span><span class='metric-val'>" + escapeCardHtml(ffpText) + "</span></div>";
+      }
     }
     htmlOut += "    <div class='metric-item'><span class='metric-label'>Source</span><span class='metric-val'>" + escapeCardHtml(srcVal) + "</span></div>";
     htmlOut += "    <div class='metric-item'><span class='metric-label'>RA / Dec (deg)</span><span class='metric-val'>" + escapeCardHtml(item.ra) + ", " + escapeCardHtml(item.dec) + "</span></div>";

@@ -325,3 +325,132 @@ def test_list_roman_products_safe_and_raw():
     assert data_fetch.list_roman_products([{"fileSetName": ""}]) == []
     assert data_fetch.list_roman_products(None) == []
 
+
+def _write_test_roman_catalog_parquet(path, n_rows=45):
+    ra_base = np.full(n_rows, 268.9100, dtype=np.float64)
+    dec_base = np.full(n_rows, -28.1100, dtype=np.float64)
+    ra_psf = ra_base.copy()
+    dec_psf = dec_base.copy()
+    is_ext = np.zeros(n_rows, dtype=bool)
+    psf_flags = np.zeros(n_rows, dtype=np.int32)
+    det_sig = np.linspace(5.0, 50.0, n_rows)
+
+    # Place row 0 very close via fallback ra/dec (null ra_psf/dec_psf)
+    ra_psf[0] = np.nan
+    dec_psf[0] = np.nan
+    ra_base[0] = 268.91005
+    dec_base[0] = -28.11000
+
+    # Place row 1 inside cone (2 arcsec away), point source, clean flag
+    ra_psf[1] = 268.9100
+    dec_psf[1] = -28.1100 + (2.0 / 3600.0)
+
+    # Place row 2 inside cone (1 arcsec) but extended -> dropped by point_sources_only
+    dec_psf[2] = -28.1100 + (1.0 / 3600.0)
+    is_ext[2] = True
+
+    # Place row 3 inside cone (1.5 arcsec) but flagged PSF -> dropped by point_sources_only
+    dec_psf[3] = -28.1100 + (1.5 / 3600.0)
+    psf_flags[3] = 4
+
+    # Place rows 4..n_rows-1 outside the 5 arcsec cone (30+ arcsec away)
+    dec_psf[4:] = -28.1100 + np.linspace(30.0, 120.0, n_rows - 4) / 3600.0
+
+    labels = ["SRC_" + str(i).zfill(3) for i in range(n_rows)]
+    table = pa.table(
+        {
+            "label": labels,
+            "ra": ra_base,
+            "dec": dec_base,
+            "ra_psf": ra_psf,
+            "dec_psf": dec_psf,
+            "ra_psf_err": np.full(n_rows, 0.001),
+            "dec_psf_err": np.full(n_rows, 0.001),
+            "fwhm": np.full(n_rows, 0.11),
+            "psf_flux": np.full(n_rows, 100.0),
+            "psf_flux_err": np.full(n_rows, 1.0),
+            "psf_flags": psf_flags,
+            "psf_gof": np.full(n_rows, 1.0),
+            "psf_cfit": np.full(n_rows, 0.0),
+            "kron_abmag": np.full(n_rows, 20.5),
+            "kron_abmag_err": np.full(n_rows, 0.02),
+            "kron_flux": np.full(n_rows, 95.0),
+            "kron_flux_err": np.full(n_rows, 1.5),
+            "aper_bkg_flux": np.full(n_rows, 2.0),
+            "nn_label": ["NN_" + str(i) for i in range(n_rows)],
+            "nn_distance": np.full(n_rows, 0.8),
+            "is_extended": is_ext,
+            "det_significance": det_sig,
+            "dust_ebv": np.full(n_rows, 0.4),
+            "warning_flags": np.zeros(n_rows, dtype=np.int32),
+            "image_flags": np.zeros(n_rows, dtype=np.int32),
+            "image_flags2": np.zeros(n_rows, dtype=np.int32),
+            "unused_extra_col": np.arange(n_rows, dtype=np.int64),
+            "unused_blob": ["blob"] * n_rows,
+        }
+    )
+    pq.write_table(table, path, row_group_size=15)
+    return path
+
+
+def test_load_roman_source_catalog_projection_cone_and_streaming(tmp_path):
+    """Verify L4 catalog column projection, cone fallback, point_sources_only, and streaming."""
+    cat_path = _write_test_roman_catalog_parquet(tmp_path / "roman_l4_cat.parquet", n_rows=45)
+    file_size = cat_path.stat().st_size
+
+    with patch.object(pq, "read_table", wraps=pq.read_table) as spy_read:
+        rows_dir, meta_dir = data_fetch.load_roman_source_catalog(
+            cat_path,
+            ra_deg=268.9100,
+            dec_deg=-28.1100,
+            radius_arcsec=5.0,
+            point_sources_only=True,
+            max_rows=10,
+            max_full_load_bytes=file_size + 1024,
+        )
+    spy_read.assert_called_once()
+    proj_cols = spy_read.call_args.kwargs["columns"]
+    assert "unused_extra_col" not in proj_cols
+    assert "unused_blob" not in proj_cols
+    assert "ra_psf" in proj_cols and "psf_flags" in proj_cols and "is_extended" in proj_cols
+    assert meta_dir["streamed"] is False
+    assert meta_dir["total_matched"] == 2
+    assert [r["label"] for r in rows_dir] == ["SRC_000", "SRC_001"]
+    assert rows_dir[0]["sep_arcsec"] < rows_dir[1]["sep_arcsec"]
+
+    # Force streaming via tiny max_full_load_bytes and verify check_ram_limit() runs per batch.
+    with patch.object(pq, "read_table", side_effect=AssertionError("read_table must not run when streaming")):
+        with patch.object(data_fetch.config, "check_ram_limit", return_value=True) as spy_ram:
+            rows_str, meta_str = data_fetch.load_roman_source_catalog(
+                cat_path,
+                ra_deg=268.9100,
+                dec_deg=-28.1100,
+                radius_arcsec=5.0,
+                point_sources_only=True,
+                max_rows=10,
+                max_full_load_bytes=16,
+                batch_size=15,
+            )
+    assert meta_str["streamed"] is True
+    assert meta_str["batches_read"] == 3
+    assert spy_ram.call_count == 3
+    assert [r["label"] for r in rows_str] == ["SRC_000", "SRC_001"]
+
+    # Without cone filter, sort by det_significance descending and cap to max_rows.
+    top_rows, top_meta = data_fetch.load_roman_source_catalog(
+        cat_path,
+        point_sources_only=False,
+        max_rows=3,
+    )
+    assert top_meta["returned_rows"] == 3
+    assert top_rows[0]["det_significance"] > top_rows[1]["det_significance"] > top_rows[2]["det_significance"]
+    assert top_rows[0]["label"] == "SRC_044"
+
+    with pytest.raises(FileNotFoundError):
+        data_fetch.load_roman_source_catalog(tmp_path / "missing_cat.parquet")
+    with pytest.raises(ValueError, match="together"):
+        data_fetch.load_roman_source_catalog(cat_path, ra_deg=268.91)
+    with pytest.raises(ValueError, match="positive"):
+        data_fetch.load_roman_source_catalog(cat_path, max_rows=0)
+
+

@@ -853,6 +853,22 @@ def parse_candidates_dicts():
         rec["dchi2_pie"] = str(m_entry.get("dchi2_pie", "")).strip()
         rec["pien"] = str(m_entry.get("pien", "")).strip()
         rec["piee"] = str(m_entry.get("piee", "")).strip()
+        for phys_str_key in (
+            "binary_topology", "u_c", "s_mirror", "s_w", "binary_warning",
+            "theta_E_mas", "pi_E", "M_Msun", "D_l_kpc", "r_E_AU", "r_perp_AU",
+            "M_p_Mearth", "bs_1l2s_delta_chi2", "short_ffp_decision",
+            "short_ffp_rho", "fspl_peak_mag"
+        ):
+            raw_pv = m_entry.get(phys_str_key, "")
+            if raw_pv is None:
+                rec[phys_str_key] = ""
+            else:
+                rec[phys_str_key] = str(raw_pv).strip()
+        for phys_bool_key in ("blend_warning", "bs_1l2s_fp", "short_ffp_flag", "short_ffp_is_finite_source"):
+            if phys_bool_key in m_entry and m_entry.get(phys_bool_key) is not None:
+                rec[phys_bool_key] = bool(m_entry.get(phys_bool_key))
+            else:
+                rec[phys_bool_key] = None
 
     return records
 
@@ -1033,6 +1049,14 @@ def load_synchronized_state():
         st["skip_scanned"] = True
     if "candidate_type" not in st or str(st.get("candidate_type", "")).strip().lower() not in ("ogle", "tess", "simulated"):
         st["candidate_type"] = "ogle"
+    if "roman_mast_status" not in st:
+        st["roman_mast_status"] = "idle"
+    if "roman_mast_datasets_count" not in st:
+        st["roman_mast_datasets_count"] = 0
+    if "roman_mast_safe_products_count" not in st:
+        st["roman_mast_safe_products_count"] = 0
+    if "roman_mast_last_query" not in st:
+        st["roman_mast_last_query"] = ""
     if "doh_url" not in st:
         st["doh_url"] = ""
     else:
@@ -1473,7 +1497,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
     def _validate_and_resolve_scan(self, params):
         raw_mode = str(params.get("mode", ["sibling"])[0]).strip()
-        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle", "candidates"):
+        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle", "candidates", "roman_mast"):
             return None, ("Error: Unsupported discovery mode: " + raw_mode + "\n")
 
         raw_sampler = str(params.get("ml_sampler", ["emcee"])[0]).strip().lower()
@@ -1523,7 +1547,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
             scan_targets = 15
 
         scan_sector = 108
-        if (not use_offline) and (len(custom_url) == 0) and (raw_mode != "candidates"):
+        if (not use_offline) and (len(custom_url) == 0) and (raw_mode not in ("candidates", "roman_mast")):
             catalog_data = catalog_index.discover_live_catalog_options(
                 CATALOG_CACHE_FILE,
                 force_refresh=False,
@@ -1600,6 +1624,10 @@ class ExoHandler(SimpleHTTPRequestHandler):
             dataset_url=dataset_url,
             dataset_source=dataset_source
         )
+        raw_ra = str(params.get("ra", [""])[0]).strip()
+        raw_dec = str(params.get("dec", [""])[0]).strip()
+        raw_rad = str(params.get("radius_arcmin", [""])[0]).strip()
+        raw_filters = str(params.get("filters", [""])[0]).strip()
         resolved = {
             "mode": raw_mode,
             "sector": scan_sector,
@@ -1615,7 +1643,11 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "dataset_id": dataset_id,
             "dataset_url": dataset_url,
             "dataset_source": dataset_source,
-            "dataset_label": dataset_label
+            "dataset_label": dataset_label,
+            "ra": raw_ra,
+            "dec": raw_dec,
+            "radius_arcmin": raw_rad,
+            "filters": raw_filters
         }
         return resolved, ""
 
@@ -1702,6 +1734,14 @@ class ExoHandler(SimpleHTTPRequestHandler):
             cmd.extend(["--dataset-label", resolved["dataset_label"]])
         if len(resolved["dataset_source"]) > 0:
             cmd.extend(["--dataset-source", resolved["dataset_source"]])
+        if len(resolved.get("ra", "")) > 0:
+            cmd.extend(["--ra", str(resolved["ra"])])
+        if len(resolved.get("dec", "")) > 0:
+            cmd.extend(["--dec", str(resolved["dec"])])
+        if len(resolved.get("radius_arcmin", "")) > 0:
+            cmd.extend(["--radius-arcmin", str(resolved["radius_arcmin"])])
+        if len(resolved.get("filters", "")) > 0:
+            cmd.extend(["--filters", str(resolved["filters"])])
         if resolved["offline"]:
             cmd.append("--offline")
 

@@ -292,3 +292,212 @@ def test_worker_dataset_url_cli_and_fetch_routing(tmp_path):
     assert caom_items == []
 
 
+def test_roman_mast_worker_offline_and_mocked_live(tmp_path):
+    """Verify roman_mast worker uses ROMAN_SIM offline and safe MAST/Parquet ingestion live."""
+    from unittest.mock import patch
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from server import exo_worker
+    from xworlds import data_fetch
+
+    # 1. Offline fallback runs synthetic ROMAN_SIM benchmark
+    out_off = exo_worker.build_output_paths(str(tmp_path / "offline"))
+    found_off = exo_worker.scan_roman_mast_targets(1, "", True, out_off)
+    assert found_off == 1
+    st_off = json.loads((tmp_path / "offline" / "state.json").read_text())
+    assert st_off["roman_mast_status"] == "offline_fallback"
+    assert "ROMAN_SIM_001" in (tmp_path / "offline" / "candidates.csv").read_text()
+
+    # 2. Live mode calls query_roman_mast + list_roman_products(safe_only=True) and loads local _cat.parquet
+    cat_path = tmp_path / "gbtds_l4_cat.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "label": ["S1", "S2"],
+                "ra": [268.9100, 268.9102],
+                "dec": [-28.1100, -28.1102],
+                "ra_psf": [268.9100, 268.9102],
+                "dec_psf": [-28.1100, -28.1102],
+                "psf_flags": [0, 0],
+                "is_extended": [False, True],
+                "det_significance": [30.0, 20.0],
+            }
+        ),
+        cat_path,
+    )
+    out_live = exo_worker.build_output_paths(str(tmp_path / "live"))
+    mock_ds = [{"fileSetName": "r0001_gbtds_cat"}]
+    mock_prods = [{"productFilename": str(cat_path), "size": cat_path.stat().st_size}]
+    with patch.object(data_fetch, "query_roman_mast", return_value=mock_ds) as m_q:
+        with patch.object(data_fetch, "list_roman_products", return_value=mock_prods) as m_l:
+            found_live = exo_worker.scan_roman_mast_targets(
+                5, "", False, out_live, ra_val=268.91, dec_val=-28.11, radius_arcmin=10.0, filters="F146"
+            )
+    m_q.assert_called_once()
+    m_l.assert_called_once()
+    assert m_l.call_args.kwargs["safe_only"] is True
+    assert found_live == 0
+    st_live = json.loads((tmp_path / "live" / "state.json").read_text())
+    assert st_live["roman_mast_status"] == "ok"
+    assert st_live["roman_mast_datasets_count"] == 1
+    assert st_live["roman_mast_safe_products_count"] == 1
+    assert "Roman L4 catalog loaded:" in (tmp_path / "live" / "pipeline.log").read_text()
+
+    # 3. Direct local Parquet light curve ingestion
+    t_lc = np.linspace(-5.0, 5.0, 80)
+    u_lc = np.sqrt((0.2 ** 2) + ((t_lc / 1.5) ** 2))
+    f_lc = 0.8 * (((u_lc ** 2) + 2.0) / (u_lc * np.sqrt((u_lc ** 2) + 4.0))) + 0.2
+    lc_path = tmp_path / "roman_event_lc.parquet"
+    pq.write_table(
+        pa.table({"bjd": t_lc, "psf_flux": f_lc, "psf_flux_err": np.full_like(t_lc, 0.005)}),
+        lc_path,
+    )
+    out_lc = exo_worker.build_output_paths(str(tmp_path / "local_lc"))
+    found_lc = exo_worker.scan_roman_mast_targets(1, str(lc_path), False, out_lc)
+    assert found_lc >= 0
+    st_lc = json.loads((tmp_path / "local_lc" / "state.json").read_text())
+    assert st_lc["roman_mast_status"] == "local_parquet_ok"
+    assert "ROMAN_EVENT_LC" in (tmp_path / "local_lc" / "candidates.csv").read_text()
+
+
+def test_microlensing_physics_vetting_daemon_and_exports(tmp_path):
+    """Verify physics enrichment flows through vetting, ECSV meta, daemon JSON, and HTML report."""
+    from server import exo_daemon, exo_worker
+    from xworlds import export_tools, vetting
+
+    t_arr = np.linspace(-2.0, 2.0, 120)
+    u1 = np.sqrt((0.15 ** 2) + ((t_arr / 1.2) ** 2))
+    u2 = np.sqrt((0.20 ** 2) + (((t_arr - 0.5) / 1.2) ** 2))
+    a1 = ((u1 ** 2) + 2.0) / (u1 * np.sqrt((u1 ** 2) + 4.0))
+    a2 = ((u2 ** 2) + 2.0) / (u2 * np.sqrt((u2 ** 2) + 4.0))
+    f_arr = (1.0 * a1) + (0.4 * a2) + 0.2
+    e_arr = np.full_like(t_arr, 0.005)
+    pspl_mod = (1.0 * a1) + 0.2
+    resid = (f_arr - pspl_mod) / e_arr
+
+    fit_res = {
+        "t_sorted": t_arr,
+        "flux_norm": f_arr,
+        "err_norm": e_arr,
+        "t0_days": 0.0,
+        "u0": 0.15,
+        "tE_days": 1.2,
+        "fb": 0.2,
+        "max_mag": float(np.max(f_arr)),
+        "delta_chi2_vs_flat": 500.0,
+        "piEN": 0.18,
+        "piEE": 0.137,
+    }
+    cls_res = {"resid_sigma": resid}
+    enrich = exo_worker.compute_microlensing_physics_enrichment(
+        fit_res,
+        cls_res,
+        "microlensing_anomaly",
+        s_val=1.2,
+        q_val=1e-3,
+        theta_E_mas=0.5526,
+        rho=0.08,
+    )
+    assert enrich["binary_topology"] == "wide"
+    assert enrich["M_Msun"] == pytest.approx(0.3, rel=0.02)
+    assert enrich["D_l_kpc"] == pytest.approx(4.0, rel=0.02)
+    assert enrich["bs_1l2s_fp"] is True
+    assert enrich["bs_1l2s_delta_chi2"] > 25.0
+    assert enrich["short_ffp_flag"] is True
+    assert enrich["short_ffp_decision"] == "short_ffp_finite_source"
+    assert enrich["fspl_peak_mag"] > 1.0
+
+    # Persist into CSV, microlensing_meta.json, and 26-column ECSV with # meta:
+    out_paths = exo_worker.build_output_paths(str(tmp_path))
+    export_tools.save_candidates_csv_row(
+        out_paths["candidates_csv"],
+        "ROMAN_PHYS_001",
+        268.91,
+        -28.11,
+        0.0,
+        1.2,
+        3.5,
+        0.1,
+        12.0,
+        "microlensing_anomaly",
+        "none.png",
+        "none.fits",
+        scan_mode="roman_mast",
+        hlsp_source="ROMAN",
+    )
+    vetting.save_microlensing_meta_entry(
+        out_paths["microlensing_meta_json"],
+        "ROMAN_PHYS_001",
+        sampler_used="nested",
+        binary_topology=enrich["binary_topology"],
+        u_c=enrich["u_c"],
+        s_mirror=enrich["s_mirror"],
+        s_w=enrich["s_w"],
+        blend_warning=enrich["blend_warning"],
+        theta_E_mas=enrich["theta_E_mas"],
+        pi_E=enrich["pi_E"],
+        M_Msun=enrich["M_Msun"],
+        D_l_kpc=enrich["D_l_kpc"],
+        r_E_AU=enrich["r_E_AU"],
+        r_perp_AU=enrich["r_perp_AU"],
+        M_p_Mearth=enrich["M_p_Mearth"],
+        bs_1l2s_fp=enrich["bs_1l2s_fp"],
+        bs_1l2s_delta_chi2=enrich["bs_1l2s_delta_chi2"],
+        short_ffp_flag=enrich["short_ffp_flag"],
+        short_ffp_decision=enrich["short_ffp_decision"],
+        short_ffp_is_finite_source=enrich["short_ffp_is_finite_source"],
+        short_ffp_rho=enrich["short_ffp_rho"],
+        fspl_peak_mag=enrich["fspl_peak_mag"],
+    )
+    export_tools.export_ecsv_catalog(
+        out_paths["candidates_csv"],
+        out_paths["candidates_ecsv"],
+        microlensing_meta_path=out_paths["microlensing_meta_json"],
+        roman_mast_status="ok",
+    )
+    tab = Table.read(out_paths["candidates_ecsv"], format="ascii.ecsv")
+    assert len(tab.colnames) == 26
+    assert tab.meta["roman_mast_status"] == "ok"
+    assert tab.meta["microlensing_meta"]["ROMAN_PHYS_001"]["binary_topology"] == "wide"
+
+    # Verify daemon JSON enrichment, state defaults, roman_mast validation, and HTML report rendering
+    orig_csv = exo_daemon.CANDIDATES_CSV
+    orig_meta = exo_daemon.MICROLENSING_META_JSON
+    orig_state = exo_daemon.STATE_JSON
+    try:
+        exo_daemon.CANDIDATES_CSV = out_paths["candidates_csv"]
+        exo_daemon.MICROLENSING_META_JSON = out_paths["microlensing_meta_json"]
+        exo_daemon.STATE_JSON = out_paths["state_json"]
+        st = exo_daemon.load_synchronized_state()
+        assert st["roman_mast_status"] == "idle"
+        dicts = exo_daemon.parse_candidates_dicts()
+        assert len(dicts) == 1
+        rec = dicts[0]
+        assert rec["binary_topology"] == "wide"
+        assert rec["bs_1l2s_fp"] is True
+        assert rec["short_ffp_decision"] == "short_ffp_finite_source"
+        assert float(rec["M_Msun"]) == pytest.approx(0.3, rel=0.02)
+
+        html_bytes = vetting.build_offline_report_html_from_records(
+            dicts, "ok", "2026-12-30", out_paths["exports_dir"], relative_paths=True
+        )
+        html_txt = html_bytes.decode("utf-8")
+        assert "Topology / Mirrors" in html_txt
+        assert "Physical Weighing" in html_txt
+        assert "1L2S Veto" in html_txt
+        assert "short_ffp_finite_source" in html_txt
+
+        handler = object.__new__(exo_daemon.ExoHandler)
+        resolved, err_msg = handler._validate_and_resolve_scan(
+            {"mode": ["roman_mast"], "ra": ["268.91"], "dec": ["-28.11"], "radius_arcmin": ["15"], "filters": ["F146"]}
+        )
+        assert err_msg == ""
+        assert resolved["mode"] == "roman_mast"
+        assert resolved["filters"] == "F146"
+    finally:
+        exo_daemon.CANDIDATES_CSV = orig_csv
+        exo_daemon.MICROLENSING_META_JSON = orig_meta
+        exo_daemon.STATE_JSON = orig_state
+
+
+

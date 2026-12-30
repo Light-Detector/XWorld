@@ -4666,6 +4666,34 @@ _PARQUET_ID_CANDIDATES = (
     "ticid",
     "epic_id",
 )
+_ROMAN_L4_CATALOG_CORE_COLS = (
+    "label",
+    "ra",
+    "dec",
+    "ra_psf",
+    "dec_psf",
+    "ra_psf_err",
+    "dec_psf_err",
+    "fwhm",
+    "psf_flux",
+    "psf_flux_err",
+    "psf_flags",
+    "psf_gof",
+    "psf_cfit",
+    "kron_abmag",
+    "kron_abmag_err",
+    "kron_flux",
+    "kron_flux_err",
+    "aper_bkg_flux",
+    "nn_label",
+    "nn_distance",
+    "is_extended",
+    "det_significance",
+    "dust_ebv",
+    "warning_flags",
+    "image_flags",
+    "image_flags2",
+)
 
 
 def _clean_mast_scalar(raw_val):
@@ -5304,6 +5332,298 @@ def load_roman_parquet_lightcurve(
 
     meta["n_points"] = int(len(t_out))
     return t_out, f_out, err_out, meta
+
+
+def _arrow_col_to_float_array(arrow_obj, col_name):
+    raw_arr = arrow_obj.column(col_name).to_numpy(zero_copy_only=False)
+    out = np.full(len(raw_arr), np.nan, dtype=np.float64)
+    idx = 0
+    while idx < len(raw_arr):
+        val = raw_arr[idx]
+        if val is not None and (not np.ma.is_masked(val)):
+            try:
+                parsed = float(val)
+                if math.isfinite(parsed):
+                    out[idx] = parsed
+            except Exception:
+                pass
+        idx = idx + 1
+    return out
+
+
+def _compute_sep_arcsec(ra_arr, dec_arr, ra0_deg, dec0_deg):
+    ra0_rad = math.radians(ra0_deg)
+    dec0_rad = math.radians(dec0_deg)
+    ra_rad = np.radians(ra_arr)
+    dec_rad = np.radians(dec_arr)
+    dra = ra_rad - ra0_rad
+    ddec = dec_rad - dec0_rad
+    sin_ddec = np.sin(0.5 * ddec)
+    sin_dra = np.sin(0.5 * dra)
+    haversine_a = (sin_ddec * sin_ddec) + (math.cos(dec0_rad) * np.cos(dec_rad) * sin_dra * sin_dra)
+    haversine_a = np.clip(haversine_a, 0.0, 1.0)
+    sep_rad = 2.0 * np.arcsin(np.sqrt(haversine_a))
+    return np.degrees(sep_rad) * 3600.0
+
+
+def _filter_roman_catalog_chunk(
+    arrow_obj,
+    projected_cols,
+    col_lookup,
+    cone_cfg,
+    point_sources_only,
+    pa,
+    pc
+):
+    n_rows = int(arrow_obj.num_rows)
+    if n_rows == 0:
+        return [], 0
+
+    keep = np.ones(n_rows, dtype=bool)
+    if point_sources_only:
+        ext_col_name = col_lookup.get("is_extended")
+        if ext_col_name is not None:
+            ext_col = arrow_obj.column(ext_col_name)
+            if pa.types.is_boolean(ext_col.type):
+                ext_filled = pc.fill_null(ext_col, True)
+                ext_mask = np.asarray(ext_filled.to_numpy(zero_copy_only=False), dtype=bool)
+                keep = keep & (~ext_mask)
+            else:
+                ext_eq_zero = pc.fill_null(pc.equal(ext_col, 0), False)
+                keep = keep & np.asarray(ext_eq_zero.to_numpy(zero_copy_only=False), dtype=bool)
+        psf_flag_col = col_lookup.get("psf_flags")
+        if psf_flag_col is not None:
+            flag_col = arrow_obj.column(psf_flag_col)
+            flag_eq_zero = pc.fill_null(pc.equal(flag_col, 0), False)
+            keep = keep & np.asarray(flag_eq_zero.to_numpy(zero_copy_only=False), dtype=bool)
+
+    if not bool(np.any(keep)):
+        return [], 0
+
+    sep_arr = None
+    if cone_cfg is not None:
+        ra_psf_name = col_lookup.get("ra_psf")
+        dec_psf_name = col_lookup.get("dec_psf")
+        ra_fb_name = col_lookup.get("ra")
+        dec_fb_name = col_lookup.get("dec")
+
+        ra_use = None
+        if ra_psf_name is not None:
+            ra_use = _arrow_col_to_float_array(arrow_obj, ra_psf_name)
+            if ra_fb_name is not None:
+                ra_fb = _arrow_col_to_float_array(arrow_obj, ra_fb_name)
+                bad_ra = ~np.isfinite(ra_use)
+                ra_use[bad_ra] = ra_fb[bad_ra]
+        elif ra_fb_name is not None:
+            ra_use = _arrow_col_to_float_array(arrow_obj, ra_fb_name)
+
+        dec_use = None
+        if dec_psf_name is not None:
+            dec_use = _arrow_col_to_float_array(arrow_obj, dec_psf_name)
+            if dec_fb_name is not None:
+                dec_fb = _arrow_col_to_float_array(arrow_obj, dec_fb_name)
+                bad_dec = ~np.isfinite(dec_use)
+                dec_use[bad_dec] = dec_fb[bad_dec]
+        elif dec_fb_name is not None:
+            dec_use = _arrow_col_to_float_array(arrow_obj, dec_fb_name)
+
+        if ra_use is None or dec_use is None:
+            raise ValueError("Cone filter requested, but neither (ra_psf, dec_psf) nor (ra, dec) exist in schema.")
+
+        sep_arr = _compute_sep_arcsec(ra_use, dec_use, cone_cfg["ra_deg"], cone_cfg["dec_deg"])
+        in_cone = np.isfinite(sep_arr) & (sep_arr <= cone_cfg["radius_arcsec"])
+        keep = keep & in_cone
+
+    match_indices = np.nonzero(keep)[0]
+    matched_count = int(len(match_indices))
+    if matched_count == 0:
+        return [], 0
+
+    col_py_lists = {}
+    for cname in projected_cols:
+        col_py_lists[cname] = arrow_obj.column(cname).to_pylist()
+
+    out_rows = []
+    for raw_idx in match_indices:
+        row_i = int(raw_idx)
+        rec = {}
+        for cname in projected_cols:
+            rec[cname] = _clean_mast_scalar(col_py_lists[cname][row_i])
+        if sep_arr is not None:
+            rec["sep_arcsec"] = float(sep_arr[row_i])
+        out_rows.append(rec)
+    return out_rows, matched_count
+
+
+def _sort_and_cap_catalog_rows(rows, max_rows, has_cone, has_det_sig):
+    if len(rows) == 0:
+        return []
+    if has_cone:
+        def _sep_key(item):
+            val = item.get("sep_arcsec")
+            if val is None:
+                return float("inf")
+            return float(val)
+        rows.sort(key=_sep_key)
+    elif has_det_sig:
+        def _sig_key(item):
+            val = item.get("det_significance")
+            if val is None:
+                return float("-inf")
+            try:
+                parsed = float(val)
+                if math.isfinite(parsed):
+                    return parsed
+            except Exception:
+                pass
+            return float("-inf")
+        rows.sort(key=_sig_key, reverse=True)
+    if len(rows) > max_rows:
+        return rows[:max_rows]
+    return rows
+
+
+# ---------------------------------------------------------------------
+# NAME: Roman Level 4 Source Catalog Reader
+# FORMULA: sep_arcsec = 2 * arcsin(sqrt(hav)) * 180/pi * 3600 <= radius_arcsec
+# WHAT IT DOES: Projects core L4 _cat.parquet columns and optionally streams batches
+# HOW IT HELPS: Queries crowded Roman WFI source catalogs within 3.50 GiB RAM cap
+# QUANTITIES:
+#   path                : Local path to a Roman L4 _cat.parquet file (string/Path)
+#   ra_deg              : Optional cone center RA in degrees (float or None)
+#   dec_deg             : Optional cone center Dec in degrees (float or None)
+#   radius_arcsec       : Optional cone radius in arcseconds (float or None)
+#   point_sources_only  : Keep is_extended == False and psf_flags == 0 when True
+#   max_rows            : Maximum rows to return after sorting (integer)
+#   max_full_load_bytes : Size threshold above which iter_batches streaming runs (int)
+#   batch_size          : Row count per Arrow batch when streaming (int)
+#   rows, meta          : Filtered list of source dicts and provenance dictionary
+# ---------------------------------------------------------------------
+def load_roman_source_catalog(
+    path,
+    ra_deg=None,
+    dec_deg=None,
+    radius_arcsec=None,
+    point_sources_only=False,
+    max_rows=500,
+    max_full_load_bytes=ROMAN_SAFE_MAX_BYTES,
+    batch_size=50_000
+):
+    # Step 1: Validate local file, row/batch bounds, and optional cone parameters
+    file_path = os.fspath(path)
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError("Roman catalog Parquet file not found: " + str(file_path))
+    file_size = int(os.path.getsize(file_path))
+    safe_max_rows = int(max_rows)
+    if safe_max_rows <= 0:
+        raise ValueError("max_rows must be a positive integer.")
+    safe_threshold = int(max_full_load_bytes)
+    if safe_threshold < 0:
+        raise ValueError("max_full_load_bytes must be non-negative.")
+    safe_batch_size = int(batch_size)
+    if safe_batch_size <= 0:
+        raise ValueError("batch_size must be a positive integer.")
+
+    has_any_cone = (ra_deg is not None) or (dec_deg is not None) or (radius_arcsec is not None)
+    cone_cfg = None
+    if has_any_cone:
+        if ra_deg is None or dec_deg is None or radius_arcsec is None:
+            raise ValueError("Cone filter requires ra_deg, dec_deg, and radius_arcsec together.")
+        ra0 = float(ra_deg)
+        dec0 = float(dec_deg)
+        rad0 = float(radius_arcsec)
+        if (not math.isfinite(ra0)) or (not math.isfinite(dec0)) or (not math.isfinite(rad0)):
+            raise ValueError("Cone filter parameters must be finite numbers.")
+        if dec0 < -90.0 or dec0 > 90.0:
+            raise ValueError("dec_deg must be in [-90, 90].")
+        if rad0 <= 0.0:
+            raise ValueError("radius_arcsec must be positive.")
+        cone_cfg = {
+            "ra_deg": ra0 % 360.0,
+            "dec_deg": dec0,
+            "radius_arcsec": rad0,
+        }
+
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    # Step 2: Inspect schema metadata only and project existing core L4 columns
+    pf = pq.ParquetFile(file_path)
+    schema_names = list(pf.schema_arrow.names)
+    col_lookup = {}
+    for name in schema_names:
+        col_lookup[name.lower()] = name
+
+    projected_cols = []
+    for core_col in _ROMAN_L4_CATALOG_CORE_COLS:
+        matched_name = col_lookup.get(core_col.lower())
+        if matched_name is not None and matched_name not in projected_cols:
+            projected_cols.append(matched_name)
+
+    if len(projected_cols) == 0:
+        raise ValueError("No recognized Roman L4 catalog columns found in Parquet schema: " + str(schema_names))
+
+    has_det_sig = "det_significance" in col_lookup
+    has_cone = cone_cfg is not None
+
+    # Step 3: Read projected columns directly or stream via iter_batches above threshold
+    should_stream = file_size > safe_threshold
+    kept_rows = []
+    total_matched = 0
+    batches_read = 0
+
+    if not should_stream:
+        table = pq.read_table(file_path, columns=projected_cols)
+        chunk_rows, chunk_matched = _filter_roman_catalog_chunk(
+            table,
+            projected_cols,
+            col_lookup,
+            cone_cfg,
+            bool(point_sources_only),
+            pa,
+            pc
+        )
+        del table
+        total_matched = chunk_matched
+        kept_rows = _sort_and_cap_catalog_rows(chunk_rows, safe_max_rows, has_cone, has_det_sig)
+    else:
+        for batch in pf.iter_batches(batch_size=safe_batch_size, columns=projected_cols):
+            batches_read = batches_read + 1
+            chunk_rows, chunk_matched = _filter_roman_catalog_chunk(
+                batch,
+                projected_cols,
+                col_lookup,
+                cone_cfg,
+                bool(point_sources_only),
+                pa,
+                pc
+            )
+            del batch
+            total_matched = total_matched + chunk_matched
+            if len(chunk_rows) > 0:
+                if has_cone or has_det_sig:
+                    kept_rows.extend(chunk_rows)
+                    kept_rows = _sort_and_cap_catalog_rows(kept_rows, safe_max_rows, has_cone, has_det_sig)
+                elif len(kept_rows) < safe_max_rows:
+                    rem = safe_max_rows - len(kept_rows)
+                    kept_rows.extend(chunk_rows[:rem])
+            config.check_ram_limit()
+
+    meta = {
+        "source": "roman_l4_catalog",
+        "path": str(file_path),
+        "file_size_bytes": file_size,
+        "streamed": bool(should_stream),
+        "batches_read": int(batches_read),
+        "projected_columns": list(projected_cols),
+        "total_matched": int(total_matched),
+        "returned_rows": int(len(kept_rows)),
+        "max_rows": int(safe_max_rows),
+        "point_sources_only": bool(point_sources_only),
+        "cone_filter": cone_cfg,
+    }
+    return kept_rows, meta
 
 
 load_persisted_doh_url()

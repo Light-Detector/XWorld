@@ -22,7 +22,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from xworlds import config, data_fetch, transit_math, microlensing_math, export_tools, vetting, catalog_index
+from xworlds import config, data_fetch, transit_math, microlensing_math, microlensing_physics, export_tools, vetting, catalog_index
 
 
 # ---------------------------------------------------------------------
@@ -2908,6 +2908,162 @@ def _safe_worker_float(raw_val, default_val=0.0):
     return parsed
 
 
+def _opt_pos_worker_float(raw_val):
+    if raw_val is None:
+        return None
+    try:
+        parsed = float(raw_val)
+    except Exception:
+        return None
+    if (not math.isfinite(parsed)) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def compute_microlensing_physics_enrichment(
+    fit_res,
+    cls_res,
+    decision,
+    s_val=None,
+    q_val=None,
+    theta_E_mas=None,
+    mu_rel_mas_yr=None,
+    theta_star_mas=None,
+    rho=None,
+    t0_2=None,
+    u0_2=None,
+    u1_ld=0.0
+):
+    """Compute optional binary topology, lens weighing, 1L2S veto, and short-FFP metrics."""
+    out = {}
+    t_arr = np.asarray(fit_res.get("t_sorted", []), dtype=np.float64)
+    f_arr = np.asarray(fit_res.get("flux_norm", []), dtype=np.float64)
+    e_arr = np.asarray(fit_res.get("err_norm", []), dtype=np.float64)
+    resid_arr = np.asarray(cls_res.get("resid_sigma", []), dtype=np.float64)
+    t0_1 = float(fit_res.get("t0_days", 0.0))
+    u0_1 = max(abs(float(fit_res.get("u0", 0.5))), 1e-4)
+    te_days = float(fit_res.get("tE_days", 10.0))
+    max_mag = float(fit_res.get("max_mag", 1.0))
+    dchi2_flat = float(fit_res.get("delta_chi2_vs_flat", 0.0))
+
+    # 1. Binary caustic topology and close/wide mirror seeds
+    s_pos = _opt_pos_worker_float(s_val)
+    q_pos = _opt_pos_worker_float(q_val)
+    if s_pos is not None and q_pos is not None:
+        topo = microlensing_physics.classify_binary_topology(s_pos, q_pos, a_max_obs=max_mag)
+        out["binary_topology"] = topo["topology"]
+        out["u_c"] = topo["u_c"]
+        out["s_mirror"] = topo["s_mirror"]
+        out["s_w"] = topo["s_w"]
+        out["blend_warning"] = topo["blend_warning"]
+        out["binary_warning"] = topo["warning"]
+
+    # 2. Physical lens weighing when theta_E (or proxy) and pi_E are available
+    pi_e_val = _opt_pos_worker_float(fit_res.get("pi_E"))
+    if pi_e_val is None:
+        pien_v = _safe_worker_float(fit_res.get("piEN", 0.0), 0.0)
+        piee_v = _safe_worker_float(fit_res.get("piEE", 0.0), 0.0)
+        pie_norm = math.hypot(pien_v, piee_v)
+        if pie_norm > 0.0:
+            pi_e_val = pie_norm
+
+    te_mas_pos = _opt_pos_worker_float(theta_E_mas)
+    mu_pos = _opt_pos_worker_float(mu_rel_mas_yr)
+    tstar_pos = _opt_pos_worker_float(theta_star_mas)
+    rho_pos = _opt_pos_worker_float(rho)
+    has_theta_e_input = (
+        (te_mas_pos is not None)
+        or (tstar_pos is not None and rho_pos is not None)
+        or (mu_pos is not None and te_days > 0.0)
+    )
+    if pi_e_val is not None and has_theta_e_input:
+        phys = microlensing_physics.solve_lens_physical_params(
+            theta_E_mas=te_mas_pos,
+            pi_E=pi_e_val,
+            mu_rel_mas_yr=mu_pos,
+            t_E_days=te_days,
+            q=q_pos,
+            s=s_pos,
+            D_s_kpc=8.0,
+            theta_star_mas=tstar_pos,
+            rho=rho_pos
+        )
+        out["theta_E_mas"] = phys["theta_E_mas"]
+        out["pi_E"] = phys["pi_E"]
+        out["M_Msun"] = phys["M_Msun"]
+        out["D_l_kpc"] = phys["D_l_kpc"]
+        out["r_E_AU"] = phys["r_E_AU"]
+        out["r_perp_AU"] = phys["r_perp_AU"]
+        out["M_p_Mearth"] = phys["M_p_Mearth"]
+
+    # 3. Binary-source 1L2S false-positive check for smooth positive anomalies
+    is_anom_dec = str(decision) in (
+        "microlensing_anomaly",
+        "microlensing_wing_anomaly",
+        "microlensing_parallax_anomaly",
+    )
+    sec_t0 = t0_2
+    sec_u0 = u0_2
+    if (sec_t0 is None or sec_u0 is None) and is_anom_dec and len(t_arr) >= 4 and len(resid_arr) == len(t_arr):
+        pos_idx = int(np.argmax(resid_arr))
+        if float(resid_arr[pos_idx]) >= 3.0:
+            sec_t0 = float(t_arr[pos_idx])
+            excess_flux = max(float(f_arr[pos_idx]) - float(fit_res.get("fb", 0.0)), 1.05)
+            est_u0 = 1.0 / math.sqrt(max((excess_flux * excess_flux) - 1.0, 0.25))
+            sec_u0 = max(0.01, min(2.0, est_u0))
+
+    if sec_t0 is not None and sec_u0 is not None and len(t_arr) >= 4 and te_days > 0.0:
+        try:
+            bs_res = microlensing_physics.fit_binary_source_1l2s(
+                t_arr,
+                f_arr,
+                e_arr,
+                t0_1,
+                u0_1,
+                float(sec_t0),
+                float(sec_u0),
+                te_days
+            )
+            out["bs_1l2s_fp"] = bool(bs_res["is_binary_source_fp"])
+            out["bs_1l2s_delta_chi2"] = float(bs_res["delta_chi2"])
+        except Exception:
+            pass
+
+    # 4. Short-timescale (< 2.0 d) finite-source FFP evaluation and classification
+    if te_days > 0.0 and te_days < microlensing_physics.SHORT_FFP_TE_MAX_DAYS:
+        rho_eval = 0.0
+        if rho_pos is not None:
+            rho_eval = rho_pos
+        ffp_cls = microlensing_physics.classify_short_ffp_candidate(
+            te_days,
+            rho_eval,
+            dchi2_flat,
+            max_mag
+        )
+        out["short_ffp_flag"] = bool(ffp_cls["is_ffp_candidate"])
+        out["short_ffp_decision"] = ffp_cls["decision"]
+        out["short_ffp_is_finite_source"] = bool(ffp_cls["is_finite_source"])
+        out["short_ffp_rho"] = rho_eval
+        if len(t_arr) > 0:
+            if len(t_arr) > 400:
+                idx_sub = np.linspace(0, len(t_arr) - 1, 400, dtype=int)
+                t_eval = t_arr[idx_sub]
+            else:
+                t_eval = t_arr
+            fspl_curve = microlensing_physics.evaluate_fspl_ffp(
+                t_eval,
+                t0_1,
+                u0_1,
+                te_days,
+                rho_eval,
+                u1=float(u1_ld)
+            )
+            if len(fspl_curve) > 0 and bool(np.any(np.isfinite(fspl_curve))):
+                out["fspl_peak_mag"] = float(np.nanmax(fspl_curve))
+
+    return out
+
+
 def _evaluate_and_export_microlensing(
     event_id,
     t_in,
@@ -2928,7 +3084,16 @@ def _evaluate_and_export_microlensing(
     protect_permanent=False,
     is_simulated=None,
     fit_profile="fast",
-    mag_ref=None
+    mag_ref=None,
+    s_val=None,
+    q_val=None,
+    theta_E_mas=None,
+    mu_rel_mas_yr=None,
+    theta_star_mas=None,
+    rho=None,
+    t0_2=None,
+    u0_2=None,
+    u1_ld=0.0
 ):
     log_path = output_paths["log_file"]
     t_start = time.time()
@@ -2981,6 +3146,20 @@ def _evaluate_and_export_microlensing(
     )
 
     decision = cls_res["decision"]
+    phys_enrich = compute_microlensing_physics_enrichment(
+        fit_res,
+        cls_res,
+        decision,
+        s_val=s_val,
+        q_val=q_val,
+        theta_E_mas=theta_E_mas,
+        mu_rel_mas_yr=mu_rel_mas_yr,
+        theta_star_mas=theta_star_mas,
+        rho=rho,
+        t0_2=t0_2,
+        u0_2=u0_2,
+        u1_ld=u1_ld
+    )
     elapsed_s = round(time.time() - t_start, 2)
     ram_mb = round(get_worker_ram_mb(), 2)
     max_mag = float(fit_res["max_mag"])
@@ -3108,6 +3287,9 @@ def _evaluate_and_export_microlensing(
         "static_fb": fit_res.get("static_fb"),
         "source": fit_telescop
     }
+    for p_key, p_val in phys_enrich.items():
+        if p_val is not None:
+            plot_params[p_key] = p_val
     export_tools.save_microlensing_three_panel_plot(
         fit_res["t_sorted"],
         fit_res["flux_norm"],
@@ -3181,6 +3363,34 @@ def _evaluate_and_export_microlensing(
                 ogle_cards["LOGZ"] = round(float(logz_val), 4)
             if logz_err_val is not None and math.isfinite(float(logz_err_val)):
                 ogle_cards["LOGZERR"] = round(float(logz_err_val), 4)
+            if "binary_topology" in phys_enrich:
+                ogle_cards["TOPO"] = str(phys_enrich["binary_topology"])[:12]
+                ogle_cards["UC"] = round(float(phys_enrich["u_c"]), 4)
+                ogle_cards["SMIRROR"] = round(float(phys_enrich["s_mirror"]), 4)
+                ogle_cards["SW"] = round(float(phys_enrich["s_w"]), 4)
+                ogle_cards["BLNDWARN"] = bool(phys_enrich["blend_warning"])
+            if phys_enrich.get("M_Msun") is not None:
+                ogle_cards["M_MSUN"] = round(float(phys_enrich["M_Msun"]), 4)
+            if phys_enrich.get("D_l_kpc") is not None:
+                ogle_cards["DL_KPC"] = round(float(phys_enrich["D_l_kpc"]), 3)
+            if phys_enrich.get("r_E_AU") is not None:
+                ogle_cards["RE_AU"] = round(float(phys_enrich["r_E_AU"]), 3)
+            if phys_enrich.get("r_perp_AU") is not None:
+                ogle_cards["RPERP"] = round(float(phys_enrich["r_perp_AU"]), 3)
+            if phys_enrich.get("M_p_Mearth") is not None:
+                ogle_cards["MP_ME"] = round(float(phys_enrich["M_p_Mearth"]), 2)
+            if phys_enrich.get("theta_E_mas") is not None:
+                ogle_cards["THETAE"] = round(float(phys_enrich["theta_E_mas"]), 5)
+            if phys_enrich.get("pi_E") is not None:
+                ogle_cards["PIE_ABS"] = round(float(phys_enrich["pi_E"]), 5)
+            if "bs_1l2s_fp" in phys_enrich:
+                ogle_cards["BS1L2S"] = bool(phys_enrich["bs_1l2s_fp"])
+                ogle_cards["BS_DCHI2"] = round(float(phys_enrich["bs_1l2s_delta_chi2"]), 2)
+            if "short_ffp_flag" in phys_enrich:
+                ogle_cards["SFFP"] = bool(phys_enrich["short_ffp_flag"])
+                ogle_cards["SFFP_RHO"] = round(float(phys_enrich["short_ffp_rho"]), 5)
+            if phys_enrich.get("fspl_peak_mag") is not None:
+                ogle_cards["FSPL_MAX"] = round(float(phys_enrich["fspl_peak_mag"]), 3)
             export_tools.save_microlensing_fits_table(
                 fits_path,
                 t_rel_d,
@@ -3222,10 +3432,6 @@ def _evaluate_and_export_microlensing(
         extra_sectors_checked=0,
         hlsp_source=fit_telescop
     )
-    export_tools.export_ecsv_catalog(
-        output_paths["candidates_csv"],
-        output_paths["candidates_ecsv"]
-    )
     meta_json_path = output_paths.get(
         "microlensing_meta_json",
         os.path.join(output_paths["data_dir"], "microlensing_meta.json")
@@ -3241,7 +3447,32 @@ def _evaluate_and_export_microlensing(
         auto_z=auto_z_val,
         dchi2_pie=dchi2_pie_val,
         pien=fit_res.get("piEN"),
-        piee=fit_res.get("piEE")
+        piee=fit_res.get("piEE"),
+        binary_topology=phys_enrich.get("binary_topology"),
+        u_c=phys_enrich.get("u_c"),
+        s_mirror=phys_enrich.get("s_mirror"),
+        s_w=phys_enrich.get("s_w"),
+        blend_warning=phys_enrich.get("blend_warning"),
+        binary_warning=phys_enrich.get("binary_warning"),
+        theta_E_mas=phys_enrich.get("theta_E_mas"),
+        pi_E=phys_enrich.get("pi_E"),
+        M_Msun=phys_enrich.get("M_Msun"),
+        D_l_kpc=phys_enrich.get("D_l_kpc"),
+        r_E_AU=phys_enrich.get("r_E_AU"),
+        r_perp_AU=phys_enrich.get("r_perp_AU"),
+        M_p_Mearth=phys_enrich.get("M_p_Mearth"),
+        bs_1l2s_fp=phys_enrich.get("bs_1l2s_fp"),
+        bs_1l2s_delta_chi2=phys_enrich.get("bs_1l2s_delta_chi2"),
+        short_ffp_flag=phys_enrich.get("short_ffp_flag"),
+        short_ffp_decision=phys_enrich.get("short_ffp_decision"),
+        short_ffp_is_finite_source=phys_enrich.get("short_ffp_is_finite_source"),
+        short_ffp_rho=phys_enrich.get("short_ffp_rho"),
+        fspl_peak_mag=phys_enrich.get("fspl_peak_mag")
+    )
+    export_tools.export_ecsv_catalog(
+        output_paths["candidates_csv"],
+        output_paths["candidates_ecsv"],
+        microlensing_meta_path=meta_json_path
     )
 
     del fit_res, cls_res
@@ -4072,11 +4303,191 @@ def _parse_bool_flag(raw_val):
     return True
 
 
+def scan_roman_mast_targets(
+    targets_count,
+    custom_url,
+    offline,
+    output_paths,
+    ra_val=268.9102,
+    dec_val=-28.1122,
+    radius_arcmin=12.0,
+    filters=None,
+    ml_sampler="emcee",
+    scan_meta=None
+):
+    """Query live Roman MAST safe products and ingest local Parquet catalogs/curves, with offline sim fallback."""
+    log_path = output_paths["log_file"]
+    if offline:
+        log_worker_event(log_path, "roman_mast offline=True: running synthetic ROMAN_SIM benchmark fallback.")
+        update_pipeline_state(
+            "running",
+            "roman_mast_offline",
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "roman_mast_status": "offline_fallback",
+                "roman_mast_last_query": "local://ROMAN_SIM",
+            }
+        )
+        return scan_microlensing_targets(targets_count, output_paths, offline=True)
+
+    safe_targets = max(1, min(200, int(targets_count)))
+    clean_custom = str(custom_url or "").strip()
+    if clean_custom.startswith("file://"):
+        clean_custom = clean_custom[len("file://"):]
+
+    def _ingest_local_parquet(pq_path, event_label):
+        low_p = str(pq_path).lower()
+        is_cat = ("_cat.parquet" in low_p) or ("catalog" in os.path.basename(low_p))
+        if is_cat:
+            cat_rows, cat_meta = data_fetch.load_roman_source_catalog(
+                pq_path,
+                ra_deg=ra_val,
+                dec_deg=dec_val,
+                radius_arcsec=float(radius_arcmin) * 60.0,
+                point_sources_only=True,
+                max_rows=safe_targets,
+                max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+            )
+            log_worker_event(
+                log_path,
+                "Roman L4 catalog loaded: "
+                + os.path.basename(pq_path)
+                + " | matched="
+                + str(cat_meta["total_matched"])
+                + " | returned="
+                + str(cat_meta["returned_rows"])
+                + " | streamed="
+                + str(cat_meta["streamed"])
+            )
+            return 0, len(cat_rows)
+
+        t_arr, f_arr, e_arr, lc_meta = data_fetch.load_roman_parquet_lightcurve(
+            pq_path,
+            max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+        )
+        if len(t_arr) < 12:
+            log_worker_event(log_path, "Roman Parquet light curve too short (<12 pts): " + os.path.basename(pq_path))
+            return 0, 0
+        dec_out = _evaluate_and_export_microlensing(
+            event_label,
+            t_arr,
+            f_arr,
+            e_arr,
+            output_paths,
+            ra_val=ra_val,
+            dec_val=dec_val,
+            fit_telescop="ROMAN",
+            scan_mode="roman_mast",
+            ml_sampler=ml_sampler,
+            is_simulated=False,
+            mag_ref=lc_meta.get("mag_ref")
+        )
+        if is_candidate_export_decision(dec_out):
+            return 1, 1
+        return 0, 1
+
+    # Direct local Parquet path bypasses MAST network calls
+    if len(clean_custom) > 0 and clean_custom.lower().endswith(".parquet") and os.path.isfile(clean_custom):
+        base_label = os.path.splitext(os.path.basename(clean_custom))[0].upper()
+        found_c, ingested_c = _ingest_local_parquet(clean_custom, base_label)
+        update_pipeline_state(
+            "running",
+            base_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "roman_mast_status": "local_parquet_ok",
+                "roman_mast_datasets_count": 1,
+                "roman_mast_safe_products_count": ingested_c,
+                "roman_mast_last_query": clean_custom,
+            }
+        )
+        if isinstance(scan_meta, dict):
+            scan_meta["total_count"] = 1
+            scan_meta["next_offset"] = 1
+        return found_c
+
+    # Live MAST metadata discovery + safe product filtering (no .asdf downloads)
+    norm_filters = None
+    if filters is not None and str(filters).strip() != "":
+        norm_filters = str(filters).strip()
+    query_summary = (
+        "roman_wfi ra="
+        + format(float(ra_val), ".4f")
+        + " dec="
+        + format(float(dec_val), "+.4f")
+        + " r="
+        + format(min(float(radius_arcmin), 30.0), ".1f")
+        + "arcmin"
+    )
+    log_worker_event(log_path, "Querying live Roman MAST metadata: " + query_summary)
+    datasets = data_fetch.query_roman_mast(
+        ra_val,
+        dec_val,
+        radius_arcmin=radius_arcmin,
+        mission="roman_wfi",
+        filters=norm_filters,
+        max_rows=safe_targets
+    )
+    safe_products = data_fetch.list_roman_products(
+        datasets,
+        mission="roman_wfi",
+        safe_only=True,
+        max_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+    )
+    log_worker_event(
+        log_path,
+        "Roman MAST query complete: datasets="
+        + str(len(datasets))
+        + " | safe_products="
+        + str(len(safe_products))
+    )
+
+    found_count = 0
+    for prod in safe_products:
+        if not _has_worker_ram_headroom(log_path, "roman_mast product ingest"):
+            break
+        cand_path = ""
+        for p_key in ("local_path", "path", "productFilename", "filename"):
+            raw_p = prod.get(p_key)
+            if raw_p is not None and str(raw_p).strip() != "":
+                p_str = str(raw_p).strip()
+                if p_str.lower().endswith(".parquet") and os.path.isfile(p_str):
+                    cand_path = p_str
+                    break
+        if len(cand_path) == 0:
+            continue
+        ev_label = os.path.splitext(os.path.basename(cand_path))[0].upper()
+        f_inc, _ = _ingest_local_parquet(cand_path, ev_label)
+        found_count = found_count + f_inc
+
+    update_pipeline_state(
+        "running",
+        "roman_mast_done",
+        output_paths["candidates_csv"],
+        output_paths["state_json"],
+        "roman_mast",
+        extra_fields={
+            "roman_mast_status": "ok",
+            "roman_mast_datasets_count": len(datasets),
+            "roman_mast_safe_products_count": len(safe_products),
+            "roman_mast_last_query": query_summary,
+        }
+    )
+    if isinstance(scan_meta, dict):
+        scan_meta["total_count"] = len(datasets)
+        scan_meta["next_offset"] = len(datasets)
+    return found_count
+
+
 def parse_worker_args():
     parser = argparse.ArgumentParser(description="XWorlds Roman-Prep Discovery Worker")
     parser.add_argument(
         "--mode",
-        choices=["sibling", "sector", "faint", "microlensing", "ogle", "candidates"],
+        choices=["sibling", "sector", "faint", "microlensing", "ogle", "candidates", "roman_mast"],
         default="sibling"
     )
     parser.add_argument("--sector", type=int, default=config.SECTOR_DEFAULT)
@@ -4094,6 +4505,10 @@ def parse_worker_args():
     parser.add_argument("--ml-sampler", choices=["emcee", "nested"], default="emcee")
     parser.add_argument("--candidate-type", choices=["ogle", "tess", "simulated"], default="ogle")
     parser.add_argument("--target-filter", type=str, default="")
+    parser.add_argument("--ra", type=float, default=268.9102)
+    parser.add_argument("--dec", type=float, default=-28.1122)
+    parser.add_argument("--radius-arcmin", type=float, default=12.0)
+    parser.add_argument("--filters", type=str, default="")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--output-dir", type=str, default="")
     return parser.parse_args()
@@ -4207,7 +4622,7 @@ def run_worker_pipeline():
         "latest_release_id": None
     }
 
-    if (not args.offline) and (args.mode != "candidates"):
+    if (not args.offline) and (args.mode not in ("candidates", "roman_mast")):
         run_live_preflight_probe(args.mode, log_path, offline=False)
 
     # Step 3: Dispatch selected science scan mode
@@ -4280,6 +4695,19 @@ def run_worker_pipeline():
             offline=args.offline,
             scan_meta=batch_meta,
             candidate_type=args.candidate_type
+        )
+    elif args.mode == "roman_mast":
+        new_found = scan_roman_mast_targets(
+            args.targets,
+            args.custom_url,
+            args.offline,
+            output_paths,
+            ra_val=args.ra,
+            dec_val=args.dec,
+            radius_arcmin=args.radius_arcmin,
+            filters=args.filters,
+            ml_sampler=args.ml_sampler,
+            scan_meta=batch_meta
         )
 
     # Step 4: Persist scan_progress.json and synchronize idle state

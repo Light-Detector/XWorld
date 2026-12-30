@@ -52,6 +52,8 @@ _POSITIVE_DECISION_TOKENS = (
     "microlensing_parallax_anomaly",
     "microlensing_ffp_candidate",
     "ffp_candidate",
+    "short_ffp_finite_source",
+    "short_ffp_point_source",
     "anomaly_candidate"
 )
 
@@ -248,9 +250,30 @@ def save_microlensing_meta_entry(
     auto_z=None,
     dchi2_pie=None,
     pien=None,
-    piee=None
+    piee=None,
+    binary_topology=None,
+    u_c=None,
+    s_mirror=None,
+    s_w=None,
+    blend_warning=None,
+    binary_warning=None,
+    theta_E_mas=None,
+    pi_E=None,
+    M_Msun=None,
+    D_l_kpc=None,
+    r_E_AU=None,
+    r_perp_AU=None,
+    M_p_Mearth=None,
+    bs_1l2s_fp=None,
+    bs_1l2s_delta_chi2=None,
+    short_ffp_flag=None,
+    short_ffp_decision=None,
+    short_ffp_is_finite_source=None,
+    short_ffp_rho=None,
+    fspl_peak_mag=None,
+    extra_fields=None
 ):
-    """Persist per-target corner_path, sampler_used, and fit metrics atomically without altering 26-col CSVs."""
+    """Persist per-target microlensing fit and physics metadata atomically without altering 26-col CSVs."""
     clean_target = str(target).strip().replace(" ", "_")
     if len(clean_target) == 0 or not meta_path:
         return
@@ -279,6 +302,48 @@ def save_microlensing_meta_entry(
         entry_obj["pien"] = str(round(float(pien), 4))
     if piee is not None and math.isfinite(float(piee)):
         entry_obj["piee"] = str(round(float(piee), 4))
+
+    float_specs = (
+        ("u_c", u_c, 4),
+        ("s_mirror", s_mirror, 4),
+        ("s_w", s_w, 4),
+        ("theta_E_mas", theta_E_mas, 5),
+        ("pi_E", pi_E, 5),
+        ("M_Msun", M_Msun, 4),
+        ("D_l_kpc", D_l_kpc, 3),
+        ("r_E_AU", r_E_AU, 3),
+        ("r_perp_AU", r_perp_AU, 3),
+        ("M_p_Mearth", M_p_Mearth, 2),
+        ("bs_1l2s_delta_chi2", bs_1l2s_delta_chi2, 2),
+        ("short_ffp_rho", short_ffp_rho, 5),
+        ("fspl_peak_mag", fspl_peak_mag, 3),
+    )
+    for f_key, f_val, f_prec in float_specs:
+        if f_val is not None:
+            parsed_f = _safe_float(f_val, float("nan"))
+            if math.isfinite(parsed_f):
+                entry_obj[f_key] = str(round(parsed_f, f_prec))
+
+    if binary_topology is not None and str(binary_topology).strip() != "":
+        entry_obj["binary_topology"] = str(binary_topology).strip()
+    if blend_warning is not None:
+        entry_obj["blend_warning"] = bool(blend_warning)
+    if binary_warning is not None and str(binary_warning).strip() != "":
+        entry_obj["binary_warning"] = str(binary_warning).strip()
+    if bs_1l2s_fp is not None:
+        entry_obj["bs_1l2s_fp"] = bool(bs_1l2s_fp)
+    if short_ffp_flag is not None:
+        entry_obj["short_ffp_flag"] = bool(short_ffp_flag)
+    if short_ffp_decision is not None and str(short_ffp_decision).strip() != "":
+        entry_obj["short_ffp_decision"] = str(short_ffp_decision).strip()
+    if short_ffp_is_finite_source is not None:
+        entry_obj["short_ffp_is_finite_source"] = bool(short_ffp_is_finite_source)
+
+    if isinstance(extra_fields, dict):
+        for ek, ev in extra_fields.items():
+            if ev is not None:
+                entry_obj[str(ek)] = ev
+
     data[clean_target] = entry_obj
     try:
         abs_meta = os.path.abspath(meta_path)
@@ -444,6 +509,75 @@ def build_offline_report_html_from_records(records, telemetry_text, gen_time, ex
                 micro_parts.append(
                     "<div class='metric-item'><span class='metric-label'>ln(Z)</span><span class='metric-val'>"
                     + html.escape(lnz_disp)
+                    + "</span></div>"
+                )
+            topo_raw = str(rec.get("binary_topology", "")).strip()
+            if len(topo_raw) > 0:
+                topo_disp = topo_raw
+                uc_raw = str(rec.get("u_c", "")).strip()
+                sm_raw = str(rec.get("s_mirror", "")).strip()
+                sw_raw = str(rec.get("s_w", "")).strip()
+                if len(uc_raw) > 0:
+                    topo_disp = topo_disp + " | uc=" + uc_raw
+                if len(sm_raw) > 0:
+                    topo_disp = topo_disp + " | 1/s=" + sm_raw
+                if len(sw_raw) > 0:
+                    topo_disp = topo_disp + " | sw=" + sw_raw
+                if rec.get("blend_warning") is True:
+                    topo_disp = topo_disp + " (blend warn)"
+                micro_parts.append(
+                    "<div class='metric-item'><span class='metric-label'>Topology / Mirrors</span><span class='metric-val'>"
+                    + html.escape(topo_disp)
+                    + "</span></div>"
+                )
+            mass_raw = str(rec.get("M_Msun", "")).strip()
+            dl_raw = str(rec.get("D_l_kpc", "")).strip()
+            re_raw = str(rec.get("r_E_AU", "")).strip()
+            mp_raw = str(rec.get("M_p_Mearth", "")).strip()
+            if len(mass_raw) > 0 or len(dl_raw) > 0:
+                phys_parts = []
+                if len(mass_raw) > 0:
+                    phys_parts.append("M=" + mass_raw + "Msun")
+                if len(dl_raw) > 0:
+                    phys_parts.append("Dl=" + dl_raw + "kpc")
+                if len(re_raw) > 0:
+                    phys_parts.append("rE=" + re_raw + "AU")
+                if len(mp_raw) > 0:
+                    phys_parts.append("Mp=" + mp_raw + "Me")
+                micro_parts.append(
+                    "<div class='metric-item'><span class='metric-label'>Physical Weighing</span><span class='metric-val'>"
+                    + html.escape(" | ".join(phys_parts))
+                    + "</span></div>"
+                )
+            bs_flag = rec.get("bs_1l2s_fp")
+            bs_dchi2 = str(rec.get("bs_1l2s_delta_chi2", "")).strip()
+            if (bs_flag is not None and str(bs_flag) != "") or len(bs_dchi2) > 0:
+                if bs_flag is True or str(bs_flag).lower() == "true":
+                    bs_disp = "FP flagged"
+                else:
+                    bs_disp = "clear"
+                if len(bs_dchi2) > 0:
+                    bs_disp = bs_disp + " (dChi2=" + bs_dchi2 + ")"
+                micro_parts.append(
+                    "<div class='metric-item'><span class='metric-label'>1L2S Veto</span><span class='metric-val'>"
+                    + html.escape(bs_disp)
+                    + "</span></div>"
+                )
+            sffp_dec = str(rec.get("short_ffp_decision", "")).strip()
+            sffp_flag = rec.get("short_ffp_flag")
+            if len(sffp_dec) > 0 or (sffp_flag is not None and str(sffp_flag) != ""):
+                if len(sffp_dec) > 0:
+                    sffp_disp = sffp_dec
+                elif sffp_flag is True or str(sffp_flag).lower() == "true":
+                    sffp_disp = "short_ffp_candidate"
+                else:
+                    sffp_disp = "not_short_ffp"
+                sffp_rho = str(rec.get("short_ffp_rho", "")).strip()
+                if len(sffp_rho) > 0:
+                    sffp_disp = sffp_disp + " (rho=" + sffp_rho + ")"
+                micro_parts.append(
+                    "<div class='metric-item'><span class='metric-label'>Short FFP</span><span class='metric-val'>"
+                    + html.escape(sffp_disp)
                     + "</span></div>"
                 )
             extra_metrics_html = "".join(micro_parts)

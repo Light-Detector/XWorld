@@ -7,6 +7,7 @@
 
 import os
 import csv
+import json
 import math
 import numpy as np
 import matplotlib
@@ -293,6 +294,7 @@ def save_three_panel_diagnostic_plot(
     finally:
         if fig is not None:
             plt.close(fig)
+        plt.close("all")
     return output_png_path
 
 
@@ -596,6 +598,24 @@ def save_microlensing_three_panel_plot(
             box_lines.append("piEN = " + format(pien_val, "+.3f"))
             box_lines.append("piEE = " + format(piee_val, "+.3f"))
             box_lines.append("dChi2_piE = " + format(dchi2_pie_val, ".1f"))
+        if isinstance(params, dict):
+            topo_lbl = str(params.get("binary_topology", "")).strip()
+            if len(topo_lbl) > 0:
+                box_lines.append("Topo = " + topo_lbl)
+            m_sun_v = params.get("M_Msun")
+            dl_v = params.get("D_l_kpc")
+            if m_sun_v is not None and dl_v is not None:
+                try:
+                    box_lines.append(
+                        "M=" + format(float(m_sun_v), ".2f") + "Msun Dl=" + format(float(dl_v), ".1f") + "kpc"
+                    )
+                except Exception:
+                    pass
+            if params.get("bs_1l2s_fp") is True:
+                box_lines.append("1L2S FP veto")
+            sffp_lbl = str(params.get("short_ffp_decision", "")).strip()
+            if params.get("short_ffp_flag") is True and len(sffp_lbl) > 0:
+                box_lines.append("FFP = " + sffp_lbl)
         if len(box_lines) > 0:
             ax1.text(
                 0.02,
@@ -674,6 +694,7 @@ def save_microlensing_three_panel_plot(
     finally:
         if fig is not None:
             plt.close(fig)
+        plt.close("all")
     return output_png_path
 
 
@@ -1054,7 +1075,7 @@ def deduplicate_catalog_files(csv_path, ecsv_path):
 #   csv_path  : Input CSV path (string)
 #   ecsv_path : Output ECSV path (string)
 # ---------------------------------------------------------------------
-def export_ecsv_catalog(csv_path, ecsv_path):
+def export_ecsv_catalog(csv_path, ecsv_path, microlensing_meta_path=None, roman_mast_status=None):
     # Step 1: Verify input CSV exists
     if not os.path.exists(csv_path):
         return
@@ -1077,6 +1098,19 @@ def export_ecsv_catalog(csv_path, ecsv_path):
         norm_r = normalize_catalog_row(raw_rows[idx])
         if norm_r is not None:
             norm_data_rows.append(norm_r)
+
+    meta_file = microlensing_meta_path
+    if meta_file is None:
+        cand_meta = os.path.join(os.path.dirname(os.path.abspath(csv_path)), "microlensing_meta.json")
+        if os.path.isfile(cand_meta):
+            meta_file = cand_meta
+    extra_meta_obj = {}
+    if meta_file and os.path.isfile(meta_file):
+        loaded_meta = vetting.load_microlensing_meta_map(meta_file)
+        if len(loaded_meta) > 0:
+            extra_meta_obj["microlensing_meta"] = loaded_meta
+    if roman_mast_status is not None and str(roman_mast_status).strip() != "":
+        extra_meta_obj["roman_mast_status"] = str(roman_mast_status).strip()
 
     # Step 3: Write Astropy ECSV 1.0 YAML header with explicit physical units
     f_out = open(ecsv_path, "w", encoding="utf-8", newline="")
@@ -1109,6 +1143,8 @@ def export_ecsv_catalog(csv_path, ecsv_path):
     f_out.write("# - {name: multisector_status, datatype: string}\n")
     f_out.write("# - {name: extra_sectors_checked, datatype: int64}\n")
     f_out.write("# - {name: hlsp_source, datatype: string}\n")
+    if len(extra_meta_obj) > 0:
+        f_out.write("# meta: " + json.dumps(extra_meta_obj, ensure_ascii=True) + "\n")
     f_out.write(" ".join(CATALOG_HEADER) + "\n")
 
     # Step 4: Write space-delimited quoted ECSV rows cleanly for strings with spaces
@@ -1338,7 +1374,10 @@ def save_microlensing_fits_table(
 
     for opt_key in (
         "SAMPLER", "LOGZ", "LOGZERR", "SCANMODE", "MISSION", "SIMULAT",
-        "MAG_REF", "PIEN", "PIEE", "DCHI2PIE", "RCHI2", "AUTOZ"
+        "MAG_REF", "PIEN", "PIEE", "DCHI2PIE", "RCHI2", "AUTOZ",
+        "TOPO", "UC", "SMIRROR", "SW", "BLNDWARN",
+        "THETAE", "PIE_ABS", "M_MSUN", "DL_KPC", "RE_AU", "RPERP", "MP_ME",
+        "BS1L2S", "BS_DCHI2", "SFFP", "SFFP_RHO", "FSPL_MAX"
     ):
         if opt_key in cards and cards[opt_key] is not None and str(cards[opt_key]).strip() != "":
             opt_val = cards[opt_key]
