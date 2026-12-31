@@ -4548,7 +4548,9 @@ def scan_roman_mast_targets(
             max_stars=safe_targets,
             ra_deg=ra_val,
             dec_deg=dec_val,
-            radius_arcsec=float(radius_arcmin) * 60.0
+            radius_arcsec=float(radius_arcmin) * 60.0,
+            visit_point_sources_only=False,
+            visit_max_rows=50000
         )
         for v_item in visit_group:
             consumed_cat_paths.add(v_item["path"])

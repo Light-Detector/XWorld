@@ -5675,15 +5675,17 @@ def _extract_catalog_row_photometry(row_obj):
 # WHAT IT DOES: Matches stars across separate _cat.parquet visits one visit at a time
 # HOW IT HELPS: Builds XWorlds (t, flux, err, meta) curves under the 3.50 GiB RAM cap
 # QUANTITIES:
-#   visit_entries       : List of dicts with path, time_mjd, optional fileSetName/optical_element
-#   match_radius_arcsec : Maximum angular match radius in arcseconds (default 0.15)
-#   point_sources_only  : Keep is_extended == False and psf_flags == 0 when True
-#   min_visits          : Minimum matched epochs required to emit a light curve (default 2)
-#   max_stars           : Maximum anchor/visit stars read per catalog (default 500)
-#   ra_deg              : Optional cone center RA in degrees (float or None)
-#   dec_deg             : Optional cone center Dec in degrees (float or None)
-#   radius_arcsec       : Optional cone radius in arcseconds (float or None)
-#   lightcurves         : List of (t, flux, err, meta) tuples sorted chronologically
+#   visit_entries             : List of dicts with path, time_mjd, optional fileSetName/optical_element
+#   match_radius_arcsec       : Maximum angular match radius in arcseconds (default 0.15)
+#   point_sources_only        : Filter anchor visit to is_extended == False and psf_flags == 0
+#   min_visits                : Minimum matched epochs required to emit a light curve (default 2)
+#   max_stars                 : Maximum anchor stars read from the reference catalog (default 500)
+#   ra_deg                    : Optional cone center RA in degrees (float or None)
+#   dec_deg                   : Optional cone center Dec in degrees (float or None)
+#   radius_arcsec             : Optional cone radius in arcseconds (float or None)
+#   visit_point_sources_only  : Filter subsequent visits to point sources when True (default False)
+#   visit_max_rows            : Maximum rows read per subsequent visit catalog (default 50000)
+#   lightcurves               : List of (t, flux, err, meta) tuples sorted chronologically
 # ---------------------------------------------------------------------
 def build_roman_multivisit_lightcurves(
     visit_entries,
@@ -5693,7 +5695,9 @@ def build_roman_multivisit_lightcurves(
     max_stars=500,
     ra_deg=None,
     dec_deg=None,
-    radius_arcsec=None
+    radius_arcsec=None,
+    visit_point_sources_only=False,
+    visit_max_rows=50000
 ):
     # Step 1: Validate parameters and sort visit entries chronologically by time_mjd
     safe_radius = float(match_radius_arcsec)
@@ -5705,6 +5709,11 @@ def build_roman_multivisit_lightcurves(
     safe_max_stars = int(max_stars)
     if safe_max_stars < 1:
         raise ValueError("max_stars must be at least 1.")
+    safe_visit_max_rows = int(visit_max_rows)
+    if safe_visit_max_rows < 1:
+        raise ValueError("visit_max_rows must be at least 1.")
+    anchor_pso = bool(point_sources_only)
+    visit_pso = bool(visit_point_sources_only)
 
     if visit_entries is None:
         return []
@@ -5760,7 +5769,7 @@ def build_roman_multivisit_lightcurves(
         ra_deg=ra_deg,
         dec_deg=dec_deg,
         radius_arcsec=radius_arcsec,
-        point_sources_only=bool(point_sources_only),
+        point_sources_only=anchor_pso,
         max_rows=safe_max_stars
     )
 
@@ -5827,8 +5836,8 @@ def build_roman_multivisit_lightcurves(
             ra_deg=ra_deg,
             dec_deg=dec_deg,
             radius_arcsec=radius_arcsec,
-            point_sources_only=bool(point_sources_only),
-            max_rows=safe_max_stars
+            point_sources_only=visit_pso,
+            max_rows=safe_visit_max_rows
         )
 
         best_for_anchor = {}
@@ -5902,6 +5911,8 @@ def build_roman_multivisit_lightcurves(
             "nn_distance": anc["nn_distance"],
             "visit_count": int(n_obs),
             "match_radius_arcsec": safe_radius,
+            "anchor_point_sources_only": anchor_pso,
+            "visit_point_sources_only": visit_pso,
             "fileSetName": fs_sorted,
             "optical_element": oe_sorted,
         }

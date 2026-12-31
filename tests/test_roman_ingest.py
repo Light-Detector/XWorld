@@ -530,6 +530,7 @@ def test_build_roman_multivisit_lightcurves_matching_and_sorting(tmp_path):
             point_sources_only=True,
             min_visits=2,
             max_stars=50,
+            visit_point_sources_only=True,
         )
     assert spy_ram.call_count == 3
 
@@ -543,6 +544,8 @@ def test_build_roman_multivisit_lightcurves_matching_and_sorting(tmp_path):
     assert m_all["visit_count"] == 3
     assert m_all["fileSetName"] == ["fs_v1", "fs_v2", "fs_v3"]
     assert m_all["match_radius_arcsec"] == pytest.approx(0.15)
+    assert m_all["anchor_point_sources_only"] is True
+    assert m_all["visit_point_sources_only"] is True
     assert m_all["ra_psf"] == pytest.approx(ra0)
     assert m_all["dec_psf"] == pytest.approx(dec0)
     assert m_all["dust_ebv"] == pytest.approx(0.42)
@@ -553,9 +556,152 @@ def test_build_roman_multivisit_lightcurves_matching_and_sorting(tmp_path):
     np.testing.assert_allclose(f_two, [50.0, 55.0])
     assert m_two["fileSetName"] == ["fs_v1", "fs_v3"]
 
-    # min_visits=3 keeps only S_ALL
+    # min_visits=3 keeps only S_ALL and uses default visit_point_sources_only=False
     lcs_3 = data_fetch.build_roman_multivisit_lightcurves(visits, min_visits=3)
     assert [m["label"] for _, _, _, m in lcs_3] == ["S_ALL"]
+    assert lcs_3[0][3]["match_radius_arcsec"] == pytest.approx(0.15)
+    assert lcs_3[0][3]["anchor_point_sources_only"] is True
+    assert lcs_3[0][3]["visit_point_sources_only"] is False
+
+
+def test_build_roman_multivisit_lightcurves_recovers_flagged_visit_source(tmp_path):
+    """Verify visit_point_sources_only=False retains stars whose psf_flags turn non-zero in visit 1."""
+    ra0, dec0 = 268.9100, -28.1100
+    arcsec_deg = 1.0 / 3600.0
+
+    v0_path = _write_visit_catalog_parquet(
+        tmp_path / "flag_v0.parquet",
+        [
+            {"label": "S_FLAG_FLIP", "ra": ra0, "dec": dec0, "ra_psf": ra0, "dec_psf": dec0, "psf_flux": 100.0, "psf_flux_err": 1.0, "psf_flags": 0},
+            {"label": "S_ANCHOR_FLAGGED", "ra": ra0 + 0.002, "dec": dec0, "ra_psf": ra0 + 0.002, "dec_psf": dec0, "psf_flux": 200.0, "psf_flux_err": 2.0, "psf_flags": 4},
+            {"label": "S_WIDE_MATCH", "ra": ra0, "dec": dec0 + 0.002, "ra_psf": ra0, "dec_psf": dec0 + 0.002, "psf_flux": 80.0, "psf_flux_err": 0.9, "psf_flags": 0},
+        ],
+    )
+    v1_path = _write_visit_catalog_parquet(
+        tmp_path / "flag_v1.parquet",
+        [
+            # psf_flags flips to non-zero (8) in visit 1
+            {"label": "V1_FLAG_FLIP", "ra": ra0, "dec": dec0 + (0.02 * arcsec_deg), "ra_psf": ra0, "dec_psf": dec0 + (0.02 * arcsec_deg), "psf_flux": 135.0, "psf_flux_err": 1.3, "psf_flags": 8},
+            # Clean counterpart for anchor-flagged star -> must stay excluded by anchor point_sources_only=True
+            {"label": "V1_ANCHOR_FLAGGED", "ra": ra0 + 0.002, "dec": dec0, "ra_psf": ra0 + 0.002, "dec_psf": dec0, "psf_flux": 210.0, "psf_flux_err": 2.0, "psf_flags": 0},
+            # 0.35" offset star -> misses default 0.15", matches 0.50"
+            {"label": "V1_WIDE_MATCH", "ra": ra0, "dec": dec0 + 0.002 + (0.35 * arcsec_deg), "ra_psf": ra0, "dec_psf": dec0 + 0.002 + (0.35 * arcsec_deg), "psf_flux": 90.0, "psf_flux_err": 1.0, "psf_flags": 0},
+        ],
+    )
+    visits = [
+        {"path": str(v0_path), "time_mjd": 61210.0, "fileSetName": "fs_a", "optical_element": "F146"},
+        {"path": str(v1_path), "time_mjd": 61211.0, "fileSetName": "fs_b", "optical_element": "F146"},
+    ]
+
+    # Default call: point_sources_only=True, visit_point_sources_only=False, match_radius_arcsec=0.15
+    lcs_default = data_fetch.build_roman_multivisit_lightcurves(visits, min_visits=2)
+    assert len(lcs_default) == 1
+    t_arr, f_arr, e_arr, meta = lcs_default[0]
+    assert meta["label"] == "S_FLAG_FLIP"
+    np.testing.assert_allclose(t_arr, [61210.0, 61211.0])
+    np.testing.assert_allclose(f_arr, [100.0, 135.0])
+    np.testing.assert_allclose(e_arr, [1.0, 1.3])
+    assert meta["match_radius_arcsec"] == pytest.approx(0.15)
+    assert meta["anchor_point_sources_only"] is True
+    assert meta["visit_point_sources_only"] is False
+
+    # Passing visit_point_sources_only=True drops the flagged visit-1 match
+    lcs_strict = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        point_sources_only=True,
+        visit_point_sources_only=True,
+        min_visits=2,
+    )
+    assert lcs_strict == []
+
+    # Passing match_radius_arcsec=0.50 also recovers S_WIDE_MATCH
+    lcs_wide = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        match_radius_arcsec=0.50,
+        min_visits=2,
+    )
+    assert [m["label"] for _, _, _, m in lcs_wide] == ["S_FLAG_FLIP", "S_WIDE_MATCH"]
+    assert lcs_wide[1][3]["match_radius_arcsec"] == pytest.approx(0.50)
+
+
+def test_build_roman_multivisit_lightcurves_visit_not_capped_by_max_stars(tmp_path):
+    """Verify subsequent visits use visit_max_rows instead of truncating to anchor max_stars."""
+    ra0, dec0 = 268.9100, -28.1100
+    v0_path = _write_visit_catalog_parquet(
+        tmp_path / "cap_v0.parquet",
+        [
+            {"label": "S_TARGET", "ra": ra0, "dec": dec0, "ra_psf": ra0, "dec_psf": dec0, "psf_flux": 100.0, "psf_flux_err": 1.0, "det_significance": 100.0},
+            {"label": "S_DIM_1", "ra": ra0 + 0.005, "dec": dec0, "ra_psf": ra0 + 0.005, "dec_psf": dec0, "psf_flux": 20.0, "psf_flux_err": 0.5, "det_significance": 20.0},
+        ],
+    )
+    v1_rows = []
+    for i in range(5):
+        ra_d = ra0 + 0.01 * (i + 1)
+        v1_rows.append(
+            {
+                "label": "V1_BRIGHT_" + str(i),
+                "ra": ra_d,
+                "dec": dec0,
+                "ra_psf": ra_d,
+                "dec_psf": dec0,
+                "psf_flux": 900.0 + i,
+                "psf_flux_err": 2.0,
+                "det_significance": 500.0 + i,
+            }
+        )
+    # Matching star has low det_significance so truncating visit 1 to max_stars=1 would drop it.
+    v1_rows.append(
+        {
+            "label": "V1_TARGET",
+            "ra": ra0,
+            "dec": dec0,
+            "ra_psf": ra0,
+            "dec_psf": dec0,
+            "psf_flux": 120.0,
+            "psf_flux_err": 1.1,
+            "det_significance": 10.0,
+        }
+    )
+    v1_path = _write_visit_catalog_parquet(tmp_path / "cap_v1.parquet", v1_rows)
+
+    visits = [
+        {"path": str(v0_path), "time_mjd": 61220.0, "fileSetName": "fs_c0", "optical_element": "F146"},
+        {"path": str(v1_path), "time_mjd": 61221.0, "fileSetName": "fs_c1", "optical_element": "F146"},
+    ]
+
+    with patch.object(
+        data_fetch,
+        "load_roman_source_catalog",
+        wraps=data_fetch.load_roman_source_catalog,
+    ) as spy_load:
+        lcs = data_fetch.build_roman_multivisit_lightcurves(
+            visits,
+            min_visits=2,
+            max_stars=1,
+        )
+
+    assert len(spy_load.call_args_list) == 2
+    assert spy_load.call_args_list[0].kwargs["max_rows"] == 1
+    assert spy_load.call_args_list[1].kwargs["max_rows"] == 50000
+    assert len(lcs) == 1
+    t_arr, f_arr, e_arr, meta = lcs[0]
+    assert meta["label"] == "S_TARGET"
+    np.testing.assert_allclose(t_arr, [61220.0, 61221.0])
+    np.testing.assert_allclose(f_arr, [100.0, 120.0])
+    np.testing.assert_allclose(e_arr, [1.0, 1.1])
+
+    # Explicit small visit_max_rows=1 drops V1_TARGET because V1_BRIGHT_* rank higher.
+    lcs_capped = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        min_visits=2,
+        max_stars=1,
+        visit_max_rows=1,
+    )
+    assert lcs_capped == []
+
+    with pytest.raises(ValueError, match="visit_max_rows"):
+        data_fetch.build_roman_multivisit_lightcurves(visits, visit_max_rows=0)
+
 
 
 
