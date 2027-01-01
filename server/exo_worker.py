@@ -10,6 +10,7 @@ import sys
 import gc
 import csv
 import math
+import re
 import json
 import time
 import shutil
@@ -82,6 +83,7 @@ def build_output_paths(output_dir):
     paths["permanent_dir"] = os.path.join(paths["exports_dir"], "permanent")
     paths["permanent_ogle_dir"] = os.path.join(paths["permanent_dir"], "ogle")
     paths["permanent_tess_dir"] = os.path.join(paths["permanent_dir"], "tess")
+    paths["permanent_roman_dir"] = os.path.join(paths["permanent_dir"], "roman")
     paths["permanent_simulated_dir"] = os.path.join(paths["permanent_dir"], "simulated")
     paths["temp_dir"] = os.path.join(paths["exports_dir"], "temp")
     paths["microlensing_meta_json"] = os.path.join(paths["data_dir"], "microlensing_meta.json")
@@ -90,6 +92,7 @@ def build_output_paths(output_dir):
     os.makedirs(paths["permanent_dir"], exist_ok=True)
     os.makedirs(paths["permanent_ogle_dir"], exist_ok=True)
     os.makedirs(paths["permanent_tess_dir"], exist_ok=True)
+    os.makedirs(paths["permanent_roman_dir"], exist_ok=True)
     os.makedirs(paths["permanent_simulated_dir"], exist_ok=True)
     os.makedirs(paths["temp_dir"], exist_ok=True)
 
@@ -541,10 +544,17 @@ def classify_saved_target(target_id, fits_path=None, row_meta=None):
             is_sim_hdr_tok = True
             break
 
-    if ("ROMAN" in tel_vals) or ("ROMAN" in mission_vals) or ("ROMAN" in hlsp_vals):
-        is_sim_hdr_tok = True
-
     is_simulated = bool(hdr_sim_flag or is_sim_id or is_sim_hdr_tok)
+    is_roman_live = (
+        (not is_simulated)
+        and (
+            ("ROMAN" in tel_vals)
+            or ("ROMAN" in mission_vals)
+            or ("ROMAN" in hlsp_vals)
+            or ("ROMAN_MAST" in scanmode_vals)
+            or upper_tid.startswith("ROMAN_")
+        )
+    )
 
     # Derive data_kind ('microlensing' or 'transit') from headers, columns, and ID prefix
     micro_tokens = ("OGLE", "ROMAN", "MICROLENSING", "KMTNET", "MOA", "PRIME")
@@ -590,6 +600,8 @@ def classify_saved_target(target_id, fits_path=None, row_meta=None):
 
     if is_simulated:
         category = "simulated"
+    elif is_roman_live:
+        category = "roman"
     elif data_kind == "microlensing":
         category = "ogle"
     else:
@@ -3034,16 +3046,54 @@ def compute_microlensing_physics_enrichment(
         rho_eval = 0.0
         if rho_pos is not None:
             rho_eval = rho_pos
-        ffp_cls = microlensing_physics.classify_short_ffp_candidate(
-            te_days,
-            rho_eval,
-            dchi2_flat,
-            max_mag
-        )
-        out["short_ffp_flag"] = bool(ffp_cls["is_ffp_candidate"])
-        out["short_ffp_decision"] = ffp_cls["decision"]
-        out["short_ffp_is_finite_source"] = bool(ffp_cls["is_finite_source"])
-        out["short_ffp_rho"] = rho_eval
+        k_mad_eval = max(1.0, _safe_worker_float(cls_res.get("base_mad", 1.0), 1.0))
+        dchi2_eval = dchi2_flat / (k_mad_eval * k_mad_eval)
+        peak_sig_eval = cls_res.get("peak_sig_flat")
+        if peak_sig_eval is None and len(f_arr) > 0 and len(e_arr) == len(f_arr):
+            fin_fe = np.isfinite(f_arr) & np.isfinite(e_arr) & (e_arr > 0.0)
+            if bool(np.any(fin_fe)):
+                f_fe = f_arr[fin_fe]
+                e_fe = np.maximum(e_arr[fin_fe], 1e-6)
+                flat_m = float(np.median(f_fe))
+                peak_sig_eval = float(np.max((f_fe - flat_m) / (e_fe * k_mad_eval)))
+        te_err_eval = fit_res.get("tE_err")
+        rchi2_eval = fit_res.get("reduced_chi2")
+        if cls_res.get("has_deep_neg_drop") is False:
+            z_min_eval = None
+        else:
+            z_min_eval = cls_res.get("z_min_unity")
+            if z_min_eval is None and len(f_arr) > 0 and len(e_arr) == len(f_arr):
+                fin_fe = np.isfinite(f_arr) & np.isfinite(e_arr) & (e_arr > 0.0)
+                if bool(np.any(fin_fe)):
+                    f_fe = f_arr[fin_fe]
+                    e_fe = np.maximum(e_arr[fin_fe], 1e-6)
+                    z_min_eval = float(np.min((f_fe - 1.0) / (e_fe * k_mad_eval)))
+        a_max_mod_eval = cls_res.get("a_max_model")
+        if a_max_mod_eval is None:
+            a_max_mod_eval = fit_res.get("a_max_model")
+        bracket_eval = cls_res.get("has_two_sided_bracket")
+        if bracket_eval is None and len(t_arr) > 0:
+            fin_t = np.isfinite(t_arr)
+            if bool(np.any(fin_t)):
+                t_br = t_arr[fin_t]
+                bracket_half = max(
+                    microlensing_math.FFP_BRACKET_TE_MULT * max(te_days, 0.05),
+                    microlensing_math.FFP_BRACKET_MIN_DAYS
+                )
+                has_left_br = bool(np.any((t_br < t0_1) & ((t0_1 - t_br) <= bracket_half)))
+                has_right_br = bool(np.any((t_br > t0_1) & ((t_br - t0_1) <= bracket_half)))
+                bracket_eval = has_left_br and has_right_br
+        n_pos_3sig_eval = cls_res.get("n_pos_3sig")
+        if n_pos_3sig_eval is None and len(f_arr) > 0 and len(e_arr) == len(f_arr):
+            fin_fe = np.isfinite(f_arr) & np.isfinite(e_arr) & (e_arr > 0.0)
+            if bool(np.any(fin_fe)):
+                f_fe = f_arr[fin_fe]
+                e_fe = np.maximum(e_arr[fin_fe], 1e-6)
+                z_u_fe = (f_fe - 1.0) / (e_fe * k_mad_eval)
+                n_pos_3sig_eval = int(
+                    np.sum(np.isfinite(z_u_fe) & (z_u_fe >= microlensing_physics.SHORT_FFP_POS_EPOCH_Z_MIN))
+                )
+        fspl_peak_eval = None
         if len(t_arr) > 0:
             if len(t_arr) > 400:
                 idx_sub = np.linspace(0, len(t_arr) - 1, 400, dtype=int)
@@ -3059,7 +3109,49 @@ def compute_microlensing_physics_enrichment(
                 u1=float(u1_ld)
             )
             if len(fspl_curve) > 0 and bool(np.any(np.isfinite(fspl_curve))):
-                out["fspl_peak_mag"] = float(np.nanmax(fspl_curve))
+                fspl_peak_eval = float(np.nanmax(fspl_curve))
+        unblended_peak_check = fspl_peak_eval
+        for cand_pk in (cls_res.get("a_unblended_peak"), fit_res.get("fspl_peak_mag")):
+            if cand_pk is not None:
+                try:
+                    cand_f = float(cand_pk)
+                    if math.isfinite(cand_f):
+                        if unblended_peak_check is None or cand_f > unblended_peak_check:
+                            unblended_peak_check = cand_f
+                except Exception:
+                    pass
+        raw_u0_fit = fit_res.get("u0")
+        if raw_u0_fit is not None:
+            try:
+                u0_fit_abs = abs(float(raw_u0_fit))
+                if math.isfinite(u0_fit_abs) and u0_fit_abs > 0.0:
+                    u0_sq_fit = u0_fit_abs * u0_fit_abs
+                    a_u0_fit = (u0_sq_fit + 2.0) / (u0_fit_abs * math.sqrt(u0_sq_fit + 4.0))
+                    if math.isfinite(a_u0_fit):
+                        if unblended_peak_check is None or a_u0_fit > unblended_peak_check:
+                            unblended_peak_check = a_u0_fit
+            except Exception:
+                pass
+        ffp_cls = microlensing_physics.classify_short_ffp_candidate(
+            te_days,
+            rho_eval,
+            dchi2_eval,
+            max_mag,
+            peak_sig=peak_sig_eval,
+            t_E_err=te_err_eval,
+            reduced_chi2=rchi2_eval,
+            z_min=z_min_eval,
+            a_max_model=a_max_mod_eval,
+            has_two_sided_bracket=bracket_eval,
+            n_pos_3sig=n_pos_3sig_eval,
+            fspl_peak_mag=unblended_peak_check
+        )
+        out["short_ffp_flag"] = bool(ffp_cls["is_ffp_candidate"])
+        out["short_ffp_decision"] = ffp_cls["decision"]
+        out["short_ffp_is_finite_source"] = bool(ffp_cls["is_finite_source"])
+        out["short_ffp_rho"] = rho_eval
+        if fspl_peak_eval is not None:
+            out["fspl_peak_mag"] = fspl_peak_eval
 
     return out
 
@@ -3238,7 +3330,7 @@ def _evaluate_and_export_microlensing(
         cls_meta_ml["is_simulated"] = bool(is_simulated)
     cls_info = classify_saved_target(event_id, None, cls_meta_ml)
     sub_cat = cls_info["category"]
-    if sub_cat not in ("ogle", "simulated"):
+    if sub_cat not in ("ogle", "roman", "simulated"):
         if cls_info["is_simulated"]:
             sub_cat = "simulated"
         else:
@@ -4313,7 +4405,10 @@ def scan_roman_mast_targets(
     radius_arcmin=12.0,
     filters=None,
     ml_sampler="emcee",
-    scan_meta=None
+    scan_meta=None,
+    download_roman=False,
+    roman_cache_dir="",
+    roman_max_mb=150.0
 ):
     """Query live Roman MAST safe products and ingest local Parquet catalogs/curves, with offline sim fallback."""
     log_path = output_paths["log_file"]
@@ -4327,6 +4422,7 @@ def scan_roman_mast_targets(
             "roman_mast",
             extra_fields={
                 "roman_mast_status": "offline_fallback",
+                "roman_mast_downloaded_count": 0,
                 "roman_mast_last_query": "local://ROMAN_SIM",
             }
         )
@@ -4402,6 +4498,7 @@ def scan_roman_mast_targets(
                 "roman_mast_status": "local_parquet_ok",
                 "roman_mast_datasets_count": 1,
                 "roman_mast_safe_products_count": ingested_c,
+                "roman_mast_downloaded_count": 0,
                 "roman_mast_last_query": clean_custom,
             }
         )
@@ -4475,10 +4572,156 @@ def scan_roman_mast_targets(
             raw_fs = ds_item.get("fileSetName")
             if raw_fs is not None and str(raw_fs).strip() != "":
                 ds_meta_by_fs[str(raw_fs).strip()] = ds_item
+    ds_keys_by_len = sorted(list(ds_meta_by_fs.keys()), key=len, reverse=True)
+
+    def _strip_parquet_basename(raw_val):
+        if raw_val is None:
+            return "", ""
+        clean_raw = str(raw_val).strip().split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
+        base_name = os.path.basename(clean_raw).strip()
+        if len(base_name) == 0:
+            return "", ""
+        low_base = base_name.lower()
+        if low_base.endswith("_cat.parquet"):
+            stem_name = base_name[:-len("_cat.parquet")]
+        elif low_base.endswith(".parquet"):
+            stem_name = base_name[:-len(".parquet")]
+        else:
+            stem_name = base_name
+        return base_name, stem_name
+
+    def _lookup_prod_ds_info(prod_obj):
+        if not isinstance(prod_obj, dict):
+            return {}, ""
+        first_nonempty_key = ""
+        for fs_cand_key in ("fileSetName", "dataset", "datasetName"):
+            raw_fs_val = prod_obj.get(fs_cand_key)
+            if raw_fs_val is not None and str(raw_fs_val).strip() != "":
+                fs_val = str(raw_fs_val).strip()
+                if fs_val in ds_meta_by_fs:
+                    return ds_meta_by_fs[fs_val], fs_val
+                if len(first_nonempty_key) == 0:
+                    first_nonempty_key = fs_val
+        base_candidates = []
+        for p_key in ("local_path", "path", "productFilename", "filename"):
+            base_name, stem_name = _strip_parquet_basename(prod_obj.get(p_key))
+            if len(base_name) == 0:
+                continue
+            if stem_name in ds_meta_by_fs:
+                return ds_meta_by_fs[stem_name], stem_name
+            base_candidates.append(base_name)
+        for base_name in base_candidates:
+            for known_fs in ds_keys_by_len:
+                if base_name.startswith(known_fs):
+                    if len(base_name) == len(known_fs):
+                        return ds_meta_by_fs[known_fs], known_fs
+                    if known_fs.endswith(("_", ".", "-")):
+                        return ds_meta_by_fs[known_fs], known_fs
+                    if base_name[len(known_fs)] in ("_", ".", "-"):
+                        return ds_meta_by_fs[known_fs], known_fs
+        return {}, first_nonempty_key
+
+    def _extract_skycell_token(raw_name, cat_val, oe_val_str=""):
+        _, stem_val = _strip_parquet_basename(raw_name)
+        if len(stem_val) == 0:
+            return ""
+        parts = stem_val.split("_")
+        for seg in parts:
+            low_seg = seg.strip().lower()
+            if re.fullmatch(r"\d+[pm]\d+x\d+y\d+", low_seg) is not None:
+                return low_seg
+        if cat_val == "skycell":
+            oe_low = str(oe_val_str or "").strip().lower()
+            for idx in range(1, len(parts)):
+                low_seg = parts[idx].strip().lower()
+                is_filter = re.fullmatch(r"f\d{3,4}[a-z]?", low_seg) is not None
+                if (not is_filter) and len(oe_low) > 0 and low_seg == oe_low:
+                    is_filter = True
+                if is_filter:
+                    prev_seg = parts[idx - 1].strip()
+                    if len(prev_seg) > 0:
+                        return prev_seg.lower()
+        return ""
+
+    def _resolve_prod_category(prod_obj, ds_obj):
+        raw_cat = prod_obj.get("dataset_category")
+        if raw_cat is None or str(raw_cat).strip() == "":
+            raw_cat = ds_obj.get("dataset_category")
+        return str(raw_cat or "").strip().lower()
+
+    def _is_prod_catalog(prod_obj):
+        for p_key in ("local_path", "path", "productFilename", "filename"):
+            raw_p = prod_obj.get(p_key)
+            if raw_p is not None and str(raw_p).strip() != "":
+                low_p = str(raw_p).strip().lower()
+                if ("_cat.parquet" in low_p) or ("catalog" in os.path.basename(low_p)):
+                    return True
+        return False
+
+    downloaded_count = 0
+    products_to_ingest = safe_products
+    if download_roman:
+        max_mb_val = float(roman_max_mb)
+        if (not math.isfinite(max_mb_val)) or max_mb_val <= 0.0:
+            raise ValueError("roman_max_mb must be finite and positive.")
+        max_total_bytes = max(1, int(max_mb_val * 1_000_000.0))
+        max_per_file = min(data_fetch.ROMAN_SAFE_MAX_BYTES, max_total_bytes)
+        cache_dir = str(roman_cache_dir or "").strip()
+        if len(cache_dir) == 0:
+            cache_dir = os.path.join(output_paths["data_dir"], "roman_cache")
+        else:
+            cache_dir = os.path.abspath(cache_dir)
+
+        cat_skycell_items = []
+        cat_other_items = []
+        lc_skycell_items = []
+        other_items = []
+        for prod in safe_products:
+            if not isinstance(prod, dict):
+                continue
+            ds_obj, _ = _lookup_prod_ds_info(prod)
+            cat_str = _resolve_prod_category(prod, ds_obj)
+            is_cat_entry = _is_prod_catalog(prod)
+            if is_cat_entry and cat_str == "skycell":
+                cat_skycell_items.append(prod)
+            elif is_cat_entry:
+                cat_other_items.append(prod)
+            elif cat_str == "skycell":
+                lc_skycell_items.append(prod)
+            else:
+                other_items.append(prod)
+
+        prioritized_products = []
+        prioritized_products.extend(cat_skycell_items)
+        prioritized_products.extend(cat_other_items)
+        prioritized_products.extend(lc_skycell_items)
+        prioritized_products.extend(other_items)
+
+        if _has_worker_ram_headroom(log_path, "roman_mast safe download"):
+            log_worker_event(
+                log_path,
+                "Downloading bounded safe Roman Parquet products to "
+                + cache_dir
+                + " | candidates="
+                + str(len(prioritized_products))
+                + " | max_mb="
+                + format(max_mb_val, ".1f")
+            )
+            products_to_ingest = data_fetch.download_safe_roman_products(
+                prioritized_products,
+                cache_dir,
+                mission="roman_wfi",
+                max_files=15,
+                max_bytes_per_file=max_per_file,
+                max_total_bytes=max_total_bytes
+            )
+            downloaded_count = len(products_to_ingest)
+        else:
+            products_to_ingest = []
 
     local_parquet_items = []
     visits_by_field = {}
-    for prod in safe_products:
+    for prod in products_to_ingest:
         cand_path = ""
         for p_key in ("local_path", "path", "productFilename", "filename"):
             raw_p = prod.get(p_key)
@@ -4494,12 +4737,11 @@ def scan_roman_mast_targets(
         local_parquet_items.append((cand_path, is_cat_file, prod))
         if not is_cat_file:
             continue
-        raw_fs_p = prod.get("fileSetName")
-        if raw_fs_p is not None and str(raw_fs_p).strip() != "":
-            fs_key = str(raw_fs_p).strip()
+        ds_info, fs_from_prod = _lookup_prod_ds_info(prod)
+        if len(fs_from_prod) > 0:
+            fs_key = fs_from_prod
         else:
             fs_key = os.path.splitext(os.path.basename(cand_path))[0]
-        ds_info = ds_meta_by_fs.get(fs_key, {})
         raw_time = prod.get("time_mjd")
         if raw_time is None:
             raw_time = prod.get("exposure_start_time")
@@ -4513,17 +4755,45 @@ def scan_roman_mast_targets(
         oe_val = prod.get("optical_element")
         if oe_val is None or str(oe_val).strip() == "":
             oe_val = ds_info.get("optical_element", "")
+        oe_str = str(oe_val or "").strip()
+        cat_str = _resolve_prod_category(prod, ds_info)
+        det_val = prod.get("detector")
+        if det_val is None or str(det_val).strip() == "":
+            det_val = ds_info.get("detector", "")
+        det_str = str(det_val or "").strip().lower()
         field_key = prod.get("skycell_name")
         if field_key is None or str(field_key).strip() == "":
             field_key = ds_info.get("skycell_name")
+        if (field_key is None or str(field_key).strip() == "") and cat_str == "skycell":
+            for name_cand in (fs_key, prod.get("productFilename"), prod.get("filename"), os.path.basename(cand_path)):
+                parsed_sc = _extract_skycell_token(name_cand, cat_str, oe_str)
+                if len(parsed_sc) > 0:
+                    field_key = parsed_sc
+                    break
+        if field_key is None or str(field_key).strip() == "":
+            if len(det_str) > 0:
+                field_key = det_str
         if field_key is None or str(field_key).strip() == "":
             field_key = ds_info.get("field")
         if field_key is None or str(field_key).strip() == "":
+            for name_cand in (fs_key, prod.get("productFilename"), prod.get("filename"), os.path.basename(cand_path)):
+                parsed_sc = _extract_skycell_token(name_cand, cat_str, oe_str)
+                if len(parsed_sc) > 0:
+                    field_key = parsed_sc
+                    break
+        if field_key is None or str(field_key).strip() == "":
             field_key = "default_field"
         field_str = str(field_key).strip()
-        if field_str not in visits_by_field:
-            visits_by_field[field_str] = []
-        visits_by_field[field_str].append(
+        if len(cat_str) > 0:
+            if cat_str != "skycell" and len(det_str) > 0 and det_str != field_str.lower():
+                group_key = cat_str + "::" + det_str + "::" + field_str
+            else:
+                group_key = cat_str + "::" + field_str
+        else:
+            group_key = field_str
+        if group_key not in visits_by_field:
+            visits_by_field[group_key] = []
+        visits_by_field[group_key].append(
             {
                 "path": cand_path,
                 "time_mjd": mjd_val,
@@ -4608,6 +4878,7 @@ def scan_roman_mast_targets(
             "roman_mast_status": "ok",
             "roman_mast_datasets_count": len(datasets),
             "roman_mast_safe_products_count": len(safe_products),
+            "roman_mast_downloaded_count": downloaded_count,
             "roman_mast_multivisit_curves": multivisit_lc_count,
             "roman_mast_last_query": query_summary,
         }
@@ -4644,6 +4915,9 @@ def parse_worker_args():
     parser.add_argument("--dec", type=float, default=-28.1122)
     parser.add_argument("--radius-arcmin", type=float, default=12.0)
     parser.add_argument("--filters", type=str, default="")
+    parser.add_argument("--download-roman", action="store_true", default=False)
+    parser.add_argument("--roman-cache-dir", type=str, default="")
+    parser.add_argument("--roman-max-mb", type=float, default=150.0)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--output-dir", type=str, default="")
     return parser.parse_args()
@@ -4842,7 +5116,10 @@ def run_worker_pipeline():
             radius_arcmin=args.radius_arcmin,
             filters=args.filters,
             ml_sampler=args.ml_sampler,
-            scan_meta=batch_meta
+            scan_meta=batch_meta,
+            download_roman=args.download_roman,
+            roman_cache_dir=args.roman_cache_dir,
+            roman_max_mb=args.roman_max_mb
         )
 
     # Step 4: Persist scan_progress.json and synchronize idle state

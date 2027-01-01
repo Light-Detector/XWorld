@@ -991,6 +991,7 @@ def list_permanent_fits_files():
         "categories": grouped,
         "ogle": grouped.get("ogle", []),
         "tess": grouped.get("tess", []),
+        "roman": grouped.get("roman", []),
         "simulated": grouped.get("simulated", []),
         "items": all_items,
         "total": len(all_items)

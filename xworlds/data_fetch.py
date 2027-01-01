@@ -5131,6 +5131,211 @@ def list_roman_products(
     return records
 
 
+def _roman_product_basename(row_obj):
+    raw_name = _extract_product_field(row_obj, _ROMAN_PRODUCT_NAME_KEYS)
+    if raw_name is None:
+        return ""
+    clean_raw = str(raw_name).strip().split("?", 1)[0].split("#", 1)[0]
+    if len(clean_raw) == 0:
+        return ""
+    normalized = clean_raw.replace("\\", "/")
+    base_name = normalized.rsplit("/", 1)[-1].strip()
+    return base_name
+
+
+def _product_row_to_clean_dict(row_obj):
+    if isinstance(row_obj, dict):
+        return dict(row_obj)
+    clean_rec = {}
+    colnames = getattr(row_obj, "colnames", None)
+    if colnames is not None:
+        for col_name in colnames:
+            clean_rec[str(col_name)] = _clean_mast_scalar(row_obj[col_name])
+    return clean_rec
+
+
+# ---------------------------------------------------------------------
+# NAME: Bounded Safe Roman Parquet Downloader
+# FORMULA: keep = (.parquet and not .asdf and 0 < size <= max_bytes_per_file)
+#          and count <= max_files and cumulative_bytes <= max_total_bytes
+# WHAT IT DOES: Re-filters Roman products, reuses local cache, downloads bounded set
+# HOW IT HELPS: Enables safe multi-visit Roman photometry under PRoot RAM/disk caps
+# QUANTITIES:
+#   products           : Astropy Table or iterable of product metadata dicts
+#   download_dir       : Local directory for cached and downloaded .parquet files
+#   mission            : MastMissions mission identifier (default "roman_wfi")
+#   max_files          : Maximum total cached + downloaded files returned (default 15)
+#   max_bytes_per_file : Maximum permitted size per file in bytes (default 100 MB)
+#   max_total_bytes    : Maximum cumulative byte budget across files (default 150 MB)
+#   resolved           : List of product dicts with local_path set for ready files
+# ---------------------------------------------------------------------
+def download_safe_roman_products(
+    products,
+    download_dir,
+    mission="roman_wfi",
+    max_files=15,
+    max_bytes_per_file=100_000_000,
+    max_total_bytes=150_000_000
+):
+    # Step 1: Validate bounds and prepare local download directory
+    if products is None:
+        return []
+    safe_max_files = int(max_files)
+    if safe_max_files <= 0:
+        raise ValueError("max_files must be a positive integer.")
+    safe_max_per_file = int(max_bytes_per_file)
+    if safe_max_per_file <= 0:
+        raise ValueError("max_bytes_per_file must be a positive integer.")
+    safe_max_total = int(max_total_bytes)
+    if safe_max_total <= 0:
+        raise ValueError("max_total_bytes must be a positive integer.")
+
+    target_dir = os.path.abspath(str(os.fspath(download_dir)))
+    os.makedirs(target_dir, exist_ok=True)
+    clean_mission = str(mission or "roman_wfi").strip()
+    if len(clean_mission) == 0:
+        clean_mission = "roman_wfi"
+
+    # Step 2: Re-filter products strictly to non-ASDF .parquet files within size cap
+    safe_filtered = filter_safe_roman_products(
+        products,
+        max_bytes=safe_max_per_file,
+        allowed_ext=(".parquet",)
+    )
+    if len(safe_filtered) == 0:
+        return []
+
+    # Step 3: Index existing non-empty local .parquet files inside download_dir
+    existing_by_name = {}
+    for walk_root, _, walk_files in os.walk(target_dir):
+        for w_file in walk_files:
+            if w_file.lower().endswith(".parquet"):
+                full_w = os.path.join(walk_root, w_file)
+                try:
+                    if os.path.isfile(full_w) and os.path.getsize(full_w) > 0:
+                        if w_file not in existing_by_name or walk_root == target_dir:
+                            existing_by_name[w_file] = os.path.abspath(full_w)
+                except OSError:
+                    pass
+
+    # Step 4: Enforce max_files and cumulative max_total_bytes, splitting cache vs download
+    ordered_selected = []
+    cached_count = 0
+    to_download_dicts = []
+    pending_by_name = {}
+    seen_names = set()
+    cumulative_bytes = 0
+
+    for row_obj in safe_filtered:
+        if len(ordered_selected) >= safe_max_files:
+            break
+        prod_dict = _product_row_to_clean_dict(row_obj)
+        base_name = _roman_product_basename(prod_dict)
+        if len(base_name) == 0:
+            continue
+        if _is_blocked_asdf_name(base_name):
+            continue
+        if not base_name.lower().endswith(".parquet"):
+            continue
+        if base_name in seen_names:
+            continue
+
+        raw_size = _extract_product_field(prod_dict, _ROMAN_PRODUCT_SIZE_KEYS)
+        size_val = _parse_product_size_bytes(raw_size)
+        if size_val is None or size_val <= 0.0 or size_val > float(safe_max_per_file):
+            continue
+        size_int = int(size_val)
+        if (cumulative_bytes + size_int) > safe_max_total:
+            break
+
+        seen_names.add(base_name)
+        cumulative_bytes = cumulative_bytes + size_int
+
+        cached_path = existing_by_name.get(base_name)
+        if cached_path is not None:
+            prod_dict["local_path"] = cached_path
+            ordered_selected.append((base_name, prod_dict, True))
+            cached_count = cached_count + 1
+        else:
+            dl_dict = dict(prod_dict)
+            raw_fn = _extract_product_field(dl_dict, ("filename",))
+            if raw_fn is None or str(raw_fn).strip() == "":
+                prod_fn = _extract_product_field(dl_dict, ("productFilename",))
+                if prod_fn is not None and str(prod_fn).strip() != "":
+                    dl_dict["filename"] = str(prod_fn).strip()
+                else:
+                    dl_dict["filename"] = base_name
+            raw_uri = _extract_product_field(dl_dict, ("uri",))
+            if raw_uri is None or str(raw_uri).strip() == "":
+                data_uri = _extract_product_field(dl_dict, ("dataURI", "data_uri"))
+                if data_uri is not None and str(data_uri).strip() != "":
+                    dl_dict["uri"] = str(data_uri).strip()
+            to_download_dicts.append(dl_dict)
+            pending_by_name[base_name] = prod_dict
+            ordered_selected.append((base_name, prod_dict, False))
+
+    # Step 5: Download only uncached files via MastMissions and attach verified local paths
+    downloaded_count = 0
+    if len(to_download_dicts) > 0:
+        from astroquery.mast import MastMissions
+
+        client = MastMissions(mission=clean_mission)
+        manifest = client.download_products(
+            to_download_dicts,
+            download_dir=target_dir,
+            flat=True,
+            cache=True,
+            verbose=False
+        )
+        config.check_ram_limit()
+
+        if manifest is not None:
+            for m_row in manifest:
+                raw_local = _extract_product_field(m_row, ("Local Path", "local_path", "path"))
+                if raw_local is None:
+                    continue
+                loc_str = str(raw_local).strip()
+                if len(loc_str) == 0:
+                    continue
+                raw_status = _extract_product_field(m_row, ("Status", "status"))
+                if raw_status is not None and str(raw_status).strip().upper() == "ERROR":
+                    continue
+                if _is_blocked_asdf_name(loc_str):
+                    continue
+                if not loc_str.lower().endswith(".parquet"):
+                    continue
+                abs_loc = os.path.abspath(loc_str)
+                try:
+                    if (not os.path.isfile(abs_loc)) or os.path.getsize(abs_loc) <= 0:
+                        continue
+                except OSError:
+                    continue
+                loc_base = os.path.basename(abs_loc)
+                matched_prod = pending_by_name.get(loc_base)
+                if matched_prod is not None:
+                    matched_prod["local_path"] = abs_loc
+                    downloaded_count = downloaded_count + 1
+
+    # Step 6: Return product dicts that have a verified local_path populated
+    resolved = []
+    for _, prod_item, _ in ordered_selected:
+        loc_val = prod_item.get("local_path")
+        if loc_val is not None and str(loc_val).strip() != "":
+            resolved.append(prod_item)
+
+    _log_telemetry(
+        "Roman safe Parquet download complete: cached="
+        + str(cached_count)
+        + " | downloaded="
+        + str(downloaded_count)
+        + " | ready="
+        + str(len(resolved))
+        + " | budget_bytes="
+        + str(cumulative_bytes)
+    )
+    return resolved
+
+
 # ---------------------------------------------------------------------
 # NAME: Roman Parquet Projected / Streaming Light-Curve Reader
 # FORMULA: F = 10^(-0.4*(mag - mag_ref)) when loading magnitude columns
@@ -5669,11 +5874,48 @@ def _extract_catalog_row_photometry(row_obj):
     return flux_v, err_v
 
 
+def _is_catalog_row_flagged(row_obj):
+    if "psf_flags" not in row_obj:
+        return False
+    raw_flag = row_obj.get("psf_flags")
+    if raw_flag is None:
+        return True
+    try:
+        flag_num = float(raw_flag)
+    except Exception:
+        return True
+    if not math.isfinite(flag_num):
+        return True
+    return flag_num != 0.0
+
+
+def _is_catalog_row_extended(row_obj):
+    if "is_extended" not in row_obj:
+        return False
+    raw_ext = row_obj.get("is_extended")
+    if raw_ext is None:
+        return True
+    if isinstance(raw_ext, (bool, np.bool_)):
+        return bool(raw_ext)
+    if isinstance(raw_ext, (int, float)):
+        ext_num = float(raw_ext)
+        if not math.isfinite(ext_num):
+            return True
+        return ext_num != 0.0
+    clean_ext = str(raw_ext).strip().lower()
+    if clean_ext in ("true", "1", "t", "yes", "y"):
+        return True
+    if clean_ext in ("false", "0", "f", "no", "n", ""):
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------
 # NAME: Multi-Visit Roman Level 4 Star Matcher & Light-Curve Builder
 # FORMULA: sep_arcsec(anchor, visit) <= match_radius_arcsec (dec-band prefilter)
+#          s_k = median_i(F_{i,k} / F_{i,ref}) across >= 5 common stars; F' = F / s_k
 # WHAT IT DOES: Matches stars across separate _cat.parquet visits one visit at a time
-# HOW IT HELPS: Builds XWorlds (t, flux, err, meta) curves under the 3.50 GiB RAM cap
+# HOW IT HELPS: Builds calibrated XWorlds (t, flux, err, meta) curves under 3.50 GiB RAM
 # QUANTITIES:
 #   visit_entries             : List of dicts with path, time_mjd, optional fileSetName/optical_element
 #   match_radius_arcsec       : Maximum angular match radius in arcseconds (default 0.15)
@@ -5685,7 +5927,10 @@ def _extract_catalog_row_photometry(row_obj):
 #   radius_arcsec             : Optional cone radius in arcseconds (float or None)
 #   visit_point_sources_only  : Filter subsequent visits to point sources when True (default False)
 #   visit_max_rows            : Maximum rows read per subsequent visit catalog (default 50000)
-#   lightcurves               : List of (t, flux, err, meta) tuples sorted chronologically
+#   ensemble_calibrate         : Apply per-visit median zero-point scaling when True (default True)
+#   drop_flagged_visit_points  : Drop matched epochs with non-zero psf_flags when True (default True)
+#   drop_extended_visit_points : Drop matched epochs with truthy is_extended (defaults to point_sources_only)
+#   lightcurves                : List of (t, flux, err, meta) tuples sorted chronologically
 # ---------------------------------------------------------------------
 def build_roman_multivisit_lightcurves(
     visit_entries,
@@ -5697,7 +5942,10 @@ def build_roman_multivisit_lightcurves(
     dec_deg=None,
     radius_arcsec=None,
     visit_point_sources_only=False,
-    visit_max_rows=50000
+    visit_max_rows=50000,
+    ensemble_calibrate=True,
+    drop_flagged_visit_points=True,
+    drop_extended_visit_points=None
 ):
     # Step 1: Validate parameters and sort visit entries chronologically by time_mjd
     safe_radius = float(match_radius_arcsec)
@@ -5714,6 +5962,12 @@ def build_roman_multivisit_lightcurves(
         raise ValueError("visit_max_rows must be at least 1.")
     anchor_pso = bool(point_sources_only)
     visit_pso = bool(visit_point_sources_only)
+    do_ensemble = bool(ensemble_calibrate)
+    drop_flagged = bool(drop_flagged_visit_points)
+    if drop_extended_visit_points is None:
+        drop_extended = anchor_pso
+    else:
+        drop_extended = bool(drop_extended_visit_points)
 
     if visit_entries is None:
         return []
@@ -5790,13 +6044,21 @@ def build_roman_multivisit_lightcurves(
         e_series = []
         fs_series = []
         oe_series = []
-        f_v, e_v = _extract_catalog_row_photometry(a_row)
-        if f_v is not None and e_v is not None:
-            t_series.append(anchor_visit["time_mjd"])
-            f_series.append(f_v)
-            e_series.append(e_v)
-            fs_series.append(anchor_visit["fileSetName"])
-            oe_series.append(anchor_visit["optical_element"])
+        v_pos_series = []
+        skip_anchor_phot = False
+        if drop_flagged and _is_catalog_row_flagged(a_row):
+            skip_anchor_phot = True
+        if drop_extended and _is_catalog_row_extended(a_row):
+            skip_anchor_phot = True
+        if not skip_anchor_phot:
+            f_v, e_v = _extract_catalog_row_photometry(a_row)
+            if f_v is not None and e_v is not None:
+                t_series.append(anchor_visit["time_mjd"])
+                f_series.append(f_v)
+                e_series.append(e_v)
+                fs_series.append(anchor_visit["fileSetName"])
+                oe_series.append(anchor_visit["optical_element"])
+                v_pos_series.append(0)
         anchors.append(
             {
                 "label": lbl_val,
@@ -5809,6 +6071,7 @@ def build_roman_multivisit_lightcurves(
                 "err": e_series,
                 "fileSetName": fs_series,
                 "optical_element": oe_series,
+                "v_pos": v_pos_series,
             }
         )
         anchor_ra_list.append(a_ra)
@@ -5842,6 +6105,10 @@ def build_roman_multivisit_lightcurves(
 
         best_for_anchor = {}
         for v_row in visit_rows:
+            if drop_flagged and _is_catalog_row_flagged(v_row):
+                continue
+            if drop_extended and _is_catalog_row_extended(v_row):
+                continue
             v_ra, v_dec = _extract_catalog_row_coords(v_row)
             if v_ra is None or v_dec is None:
                 continue
@@ -5877,11 +6144,89 @@ def build_roman_multivisit_lightcurves(
             target_anchor["err"].append(match_tuple[2])
             target_anchor["fileSetName"].append(cur_visit["fileSetName"])
             target_anchor["optical_element"].append(cur_visit["optical_element"])
+            target_anchor["v_pos"].append(v_idx)
 
         del visit_rows
         del best_for_anchor
         config.check_ram_limit()
         v_idx = v_idx + 1
+
+    # Step 3b: Compute optional per-visit ensemble zero-point scales against richest/median-matched visit
+    n_visits = len(norm_visits)
+    visit_scales = []
+    for _ in range(n_visits):
+        visit_scales.append(1.0)
+    ensemble_calibrated = False
+    if do_ensemble and n_visits >= 2:
+        visit_flux_maps = []
+        for _ in range(n_visits):
+            visit_flux_maps.append({})
+        for anc_idx, anc in enumerate(anchors):
+            obs_i = 0
+            n_anc_obs = len(anc["v_pos"])
+            while obs_i < n_anc_obs:
+                v_pos_i = anc["v_pos"][obs_i]
+                f_obs = float(anc["flux"][obs_i])
+                if math.isfinite(f_obs) and f_obs > 0.0:
+                    visit_flux_maps[v_pos_i][anc_idx] = f_obs
+                obs_i = obs_i + 1
+
+        max_matched = 0
+        for v_pos_i in range(n_visits):
+            c_len = len(visit_flux_maps[v_pos_i])
+            if c_len > max_matched:
+                max_matched = c_len
+
+        if max_matched >= 5:
+            richest_visits = []
+            richest_meds = []
+            for v_pos_i in range(n_visits):
+                if len(visit_flux_maps[v_pos_i]) == max_matched:
+                    f_vals = np.asarray(list(visit_flux_maps[v_pos_i].values()), dtype=np.float64)
+                    med_v = float(np.median(f_vals))
+                    if math.isfinite(med_v) and med_v > 0.0:
+                        richest_visits.append(v_pos_i)
+                        richest_meds.append(med_v)
+            ref_visit_idx = 0
+            if len(richest_visits) > 0:
+                target_med = float(np.median(np.asarray(richest_meds, dtype=np.float64)))
+                ref_visit_idx = richest_visits[0]
+                best_diff = abs(richest_meds[0] - target_med)
+                best_med = richest_meds[0]
+                tie_tol = 1e-9 * max(abs(target_med), 1.0)
+                r_idx = 1
+                while r_idx < len(richest_visits):
+                    cur_med = richest_meds[r_idx]
+                    cur_diff = abs(cur_med - target_med)
+                    if (cur_diff + tie_tol) < best_diff:
+                        best_diff = cur_diff
+                        best_med = cur_med
+                        ref_visit_idx = richest_visits[r_idx]
+                    elif abs(cur_diff - best_diff) <= tie_tol and cur_med > best_med:
+                        best_diff = cur_diff
+                        best_med = cur_med
+                        ref_visit_idx = richest_visits[r_idx]
+                    r_idx = r_idx + 1
+
+            ref_map = visit_flux_maps[ref_visit_idx]
+            for v_pos_i in range(n_visits):
+                if v_pos_i == ref_visit_idx:
+                    visit_scales[v_pos_i] = 1.0
+                    continue
+                ratios = []
+                for anc_idx, f_k in visit_flux_maps[v_pos_i].items():
+                    if anc_idx in ref_map:
+                        f_ref = ref_map[anc_idx]
+                        if math.isfinite(f_k) and f_k > 0.0 and math.isfinite(f_ref) and f_ref > 0.0:
+                            ratios.append(f_k / f_ref)
+                if len(ratios) >= 5:
+                    s_k = float(np.median(np.asarray(ratios, dtype=np.float64)))
+                    if math.isfinite(s_k) and s_k > 0.0:
+                        visit_scales[v_pos_i] = s_k
+                        ensemble_calibrated = True
+
+    visit_scale_min = float(min(visit_scales))
+    visit_scale_max = float(max(visit_scales))
 
     # Step 4: Assemble chronologically sorted XWorlds (t, flux, err, meta) light curves
     lightcurves = []
@@ -5890,8 +6235,16 @@ def build_roman_multivisit_lightcurves(
         if n_obs < safe_min_visits:
             continue
         t_arr = np.asarray(anc["t"], dtype=np.float64)
-        f_arr = np.asarray(anc["flux"], dtype=np.float64)
-        e_arr = np.asarray(anc["err"], dtype=np.float64)
+        scaled_f = []
+        scaled_e = []
+        obs_i = 0
+        while obs_i < n_obs:
+            s_val = visit_scales[anc["v_pos"][obs_i]]
+            scaled_f.append(float(anc["flux"][obs_i]) / s_val)
+            scaled_e.append(float(anc["err"][obs_i]) / s_val)
+            obs_i = obs_i + 1
+        f_arr = np.asarray(scaled_f, dtype=np.float64)
+        e_arr = np.asarray(scaled_e, dtype=np.float64)
         order = np.argsort(t_arr)
         t_sorted = t_arr[order]
         f_sorted = f_arr[order]
@@ -5913,6 +6266,11 @@ def build_roman_multivisit_lightcurves(
             "match_radius_arcsec": safe_radius,
             "anchor_point_sources_only": anchor_pso,
             "visit_point_sources_only": visit_pso,
+            "drop_flagged_visit_points": drop_flagged,
+            "drop_extended_visit_points": drop_extended,
+            "ensemble_calibrated": bool(ensemble_calibrated),
+            "visit_scale_min": visit_scale_min,
+            "visit_scale_max": visit_scale_max,
             "fileSetName": fs_sorted,
             "optical_element": oe_sorted,
         }

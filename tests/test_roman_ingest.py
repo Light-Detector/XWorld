@@ -593,8 +593,16 @@ def test_build_roman_multivisit_lightcurves_recovers_flagged_visit_source(tmp_pa
         {"path": str(v1_path), "time_mjd": 61211.0, "fileSetName": "fs_b", "optical_element": "F146"},
     ]
 
-    # Default call: point_sources_only=True, visit_point_sources_only=False, match_radius_arcsec=0.15
-    lcs_default = data_fetch.build_roman_multivisit_lightcurves(visits, min_visits=2)
+    # Default call: drop_flagged_visit_points=True drops the flagged visit-1 match
+    lcs_drop = data_fetch.build_roman_multivisit_lightcurves(visits, min_visits=2)
+    assert lcs_drop == []
+
+    # Opt-in drop_flagged_visit_points=False retains stars whose psf_flags flip non-zero in visit 1
+    lcs_default = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        min_visits=2,
+        drop_flagged_visit_points=False,
+    )
     assert len(lcs_default) == 1
     t_arr, f_arr, e_arr, meta = lcs_default[0]
     assert meta["label"] == "S_FLAG_FLIP"
@@ -604,24 +612,174 @@ def test_build_roman_multivisit_lightcurves_recovers_flagged_visit_source(tmp_pa
     assert meta["match_radius_arcsec"] == pytest.approx(0.15)
     assert meta["anchor_point_sources_only"] is True
     assert meta["visit_point_sources_only"] is False
+    assert meta["drop_flagged_visit_points"] is False
 
-    # Passing visit_point_sources_only=True drops the flagged visit-1 match
+    # Passing visit_point_sources_only=True drops the flagged visit-1 match even when drop_flagged_visit_points=False
     lcs_strict = data_fetch.build_roman_multivisit_lightcurves(
         visits,
         point_sources_only=True,
         visit_point_sources_only=True,
+        drop_flagged_visit_points=False,
         min_visits=2,
     )
     assert lcs_strict == []
 
-    # Passing match_radius_arcsec=0.50 also recovers S_WIDE_MATCH
+    # Passing match_radius_arcsec=0.50 with drop_flagged_visit_points=False also recovers S_WIDE_MATCH
     lcs_wide = data_fetch.build_roman_multivisit_lightcurves(
         visits,
         match_radius_arcsec=0.50,
+        drop_flagged_visit_points=False,
         min_visits=2,
     )
     assert [m["label"] for _, _, _, m in lcs_wide] == ["S_FLAG_FLIP", "S_WIDE_MATCH"]
     assert lcs_wide[1][3]["match_radius_arcsec"] == pytest.approx(0.50)
+
+
+def test_build_roman_multivisit_ensemble_calibration_and_flagged_drop(tmp_path):
+    """Verify ensemble zero-point calibration removes 0.5x step and flagged 0.1x epochs are dropped."""
+    ra0, dec0 = 268.9100, -28.1100
+    base_fluxes = [50000.0, 65000.0, 80000.0, 100000.0, 120000.0, 140000.0]
+    visit_scales = [0.5, 0.5, 1.0, 1.0, 1.0]
+    visits = []
+
+    for vi, sc_v in enumerate(visit_scales):
+        rows = []
+        for si, bf in enumerate(base_fluxes):
+            ra_s = ra0 + (0.002 * si)
+            dec_s = dec0
+            flx = bf * sc_v
+            err = (0.01 * bf) * sc_v
+            flag = 0
+            # Star 0 gets a corrupted 0.1x flagged drop in visit 2
+            if vi == 2 and si == 0:
+                flx = 0.1 * bf * sc_v
+                flag = 8
+            # Star 5 gets a real brightening in visit 3 (must not bias median scale)
+            if vi == 3 and si == 5:
+                flx = 4.0 * bf * sc_v
+            rows.append(
+                {
+                    "label": "ENS_S" + str(si),
+                    "ra": ra_s,
+                    "dec": dec_s,
+                    "ra_psf": ra_s,
+                    "dec_psf": dec_s,
+                    "psf_flux": flx,
+                    "psf_flux_err": err,
+                    "psf_flags": flag,
+                    "det_significance": 50.0 + si,
+                }
+            )
+        vp = _write_visit_catalog_parquet(tmp_path / ("ens_v" + str(vi) + ".parquet"), rows)
+        visits.append(
+            {
+                "path": str(vp),
+                "time_mjd": 61230.0 + float(vi),
+                "fileSetName": "ens_fs_" + str(vi),
+                "optical_element": "F146",
+            }
+        )
+
+    lcs_cal = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        min_visits=2,
+        ensemble_calibrate=True,
+        drop_flagged_visit_points=True,
+    )
+    by_lbl = {m["label"]: (t, f, e, m) for t, f, e, m in lcs_cal}
+    assert len(by_lbl) == 6
+
+    # Star 0 drops the corrupted flagged 0.1x epoch in visit 2 and keeps the 4 clean epochs at 1.0x
+    t0, f0, e0, m0 = by_lbl["ENS_S0"]
+    np.testing.assert_allclose(t0, [61230.0, 61231.0, 61233.0, 61234.0])
+    np.testing.assert_allclose(f0, [base_fluxes[0]] * 4, rtol=1e-6)
+    np.testing.assert_allclose(e0, [0.01 * base_fluxes[0]] * 4, rtol=1e-6)
+    assert m0["ensemble_calibrated"] is True
+    assert m0["visit_scale_min"] == pytest.approx(0.5, rel=1e-6)
+    assert m0["visit_scale_max"] == pytest.approx(1.0, rel=1e-6)
+    assert m0["drop_flagged_visit_points"] is True
+
+    # Flat comparison star has all 5 epochs aligned after removing the 0.5x step
+    t1, f1, _, m1 = by_lbl["ENS_S1"]
+    np.testing.assert_allclose(t1, [61230.0, 61231.0, 61232.0, 61233.0, 61234.0])
+    np.testing.assert_allclose(f1, [base_fluxes[1]] * 5, rtol=1e-6)
+    assert m1["ensemble_calibrated"] is True
+
+    # Disabling calibration and flagged-point dropping preserves raw 0.5x step and 0.1x drop
+    lcs_raw = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        min_visits=2,
+        ensemble_calibrate=False,
+        drop_flagged_visit_points=False,
+    )
+    raw_by_lbl = {m["label"]: (t, f, e, m) for t, f, e, m in lcs_raw}
+    _, f0_raw, _, m0_raw = raw_by_lbl["ENS_S0"]
+    assert len(f0_raw) == 5
+    assert f0_raw[0] == pytest.approx(0.5 * base_fluxes[0])
+    assert f0_raw[2] == pytest.approx(0.1 * base_fluxes[0])
+    assert m0_raw["ensemble_calibrated"] is False
+    assert m0_raw["visit_scale_min"] == pytest.approx(1.0)
+    assert m0_raw["visit_scale_max"] == pytest.approx(1.0)
+
+
+def test_build_roman_multivisit_drops_extended_visit_points(tmp_path):
+    """Verify is_extended=True drop epochs (psf_flags=0) are dropped by default when point_sources_only=True."""
+    ra0, dec0 = 268.9100, -28.1100
+    v0_path = _write_visit_catalog_parquet(
+        tmp_path / "ext_v0.parquet",
+        [
+            {"label": "EXT_S0", "ra": ra0, "dec": dec0, "ra_psf": ra0, "dec_psf": dec0, "psf_flux": 1000.0, "psf_flux_err": 10.0, "psf_flags": 0, "is_extended": False},
+            {"label": "EXT_S1", "ra": ra0 + 0.002, "dec": dec0, "ra_psf": ra0 + 0.002, "dec_psf": dec0, "psf_flux": 1200.0, "psf_flux_err": 12.0, "psf_flags": 0, "is_extended": False},
+        ],
+    )
+    v1_path = _write_visit_catalog_parquet(
+        tmp_path / "ext_v1.parquet",
+        [
+            # ROMAN_175-like deblend split: all flags 0, is_extended=True, corrupted 0.1x flux drop
+            {"label": "V1_EXT_S0", "ra": ra0, "dec": dec0, "ra_psf": ra0, "dec_psf": dec0, "psf_flux": 100.0, "psf_flux_err": 10.0, "psf_flags": 0, "is_extended": True},
+            {"label": "V1_EXT_S1", "ra": ra0 + 0.002, "dec": dec0, "ra_psf": ra0 + 0.002, "dec_psf": dec0, "psf_flux": 1205.0, "psf_flux_err": 12.0, "psf_flags": 0, "is_extended": False},
+        ],
+    )
+    v2_path = _write_visit_catalog_parquet(
+        tmp_path / "ext_v2.parquet",
+        [
+            {"label": "V2_EXT_S0", "ra": ra0, "dec": dec0, "ra_psf": ra0, "dec_psf": dec0, "psf_flux": 1010.0, "psf_flux_err": 10.0, "psf_flags": 0, "is_extended": False},
+            {"label": "V2_EXT_S1", "ra": ra0 + 0.002, "dec": dec0, "ra_psf": ra0 + 0.002, "dec_psf": dec0, "psf_flux": 1195.0, "psf_flux_err": 12.0, "psf_flags": 0, "is_extended": False},
+        ],
+    )
+    visits = [
+        {"path": str(v0_path), "time_mjd": 61240.0, "fileSetName": "ext_fs_0", "optical_element": "F146"},
+        {"path": str(v1_path), "time_mjd": 61241.0, "fileSetName": "ext_fs_1", "optical_element": "F146"},
+        {"path": str(v2_path), "time_mjd": 61242.0, "fileSetName": "ext_fs_2", "optical_element": "F146"},
+    ]
+
+    # Default with point_sources_only=True drops the extended 0.1x epoch on v1 while keeping clean visits
+    lcs_def = data_fetch.build_roman_multivisit_lightcurves(visits, point_sources_only=True, min_visits=2)
+    by_lbl = {m["label"]: (t, f, e, m) for t, f, e, m in lcs_def}
+    t0, f0, _, m0 = by_lbl["EXT_S0"]
+    np.testing.assert_allclose(t0, [61240.0, 61242.0])
+    np.testing.assert_allclose(f0, [1000.0, 1010.0])
+    assert m0["drop_extended_visit_points"] is True
+    assert len(by_lbl["EXT_S1"][0]) == 3
+
+    # Opt-in drop_extended_visit_points=False preserves recovery of the extended visit row
+    lcs_keep = data_fetch.build_roman_multivisit_lightcurves(
+        visits,
+        point_sources_only=True,
+        drop_extended_visit_points=False,
+        min_visits=2,
+    )
+    keep_by_lbl = {m["label"]: (t, f, e, m) for t, f, e, m in lcs_keep}
+    t0_k, f0_k, _, m0_k = keep_by_lbl["EXT_S0"]
+    np.testing.assert_allclose(t0_k, [61240.0, 61241.0, 61242.0])
+    np.testing.assert_allclose(f0_k, [1000.0, 100.0, 1010.0])
+    assert m0_k["drop_extended_visit_points"] is False
+
+    # point_sources_only=False defaults drop_extended_visit_points to False
+    lcs_nops = data_fetch.build_roman_multivisit_lightcurves(visits, point_sources_only=False, min_visits=2)
+    nops_by_lbl = {m["label"]: (t, f, e, m) for t, f, e, m in lcs_nops}
+    assert nops_by_lbl["EXT_S0"][3]["drop_extended_visit_points"] is False
+    assert len(nops_by_lbl["EXT_S0"][0]) == 3
 
 
 def test_build_roman_multivisit_lightcurves_visit_not_capped_by_max_stars(tmp_path):
@@ -701,6 +859,137 @@ def test_build_roman_multivisit_lightcurves_visit_not_capped_by_max_stars(tmp_pa
 
     with pytest.raises(ValueError, match="visit_max_rows"):
         data_fetch.build_roman_multivisit_lightcurves(visits, visit_max_rows=0)
+
+
+def test_download_safe_roman_products_blocks_asdf_and_caps(tmp_path):
+    """Verify .asdf blocking, .parquet-only filtering, max_files, and max_total_bytes caps."""
+    dl_dir = tmp_path / "roman_dl"
+    unsafe_only = [
+        {"productFilename": "img_01.asdf", "size": 1_000},
+        {"productFilename": "img_02.ASDF", "size": 1_000},
+        {"productFilename": "sneaky.parquet", "dataURL": "https://mast.stsci.edu/a/b.asdf?sig=1", "size": 1_000},
+        {"productFilename": "notes.csv", "size": 1_000},
+        {"productFilename": "huge.parquet", "size": 120_000_000},
+    ]
+
+    mock_client = MagicMock()
+    with patch("astroquery.mast.MastMissions", return_value=mock_client):
+        res_empty = data_fetch.download_safe_roman_products(
+            unsafe_only,
+            dl_dir,
+            max_files=5,
+            max_bytes_per_file=100_000_000,
+            max_total_bytes=150_000_000,
+        )
+    assert res_empty == []
+    mock_client.download_products.assert_not_called()
+
+    def _make_fake_download(target_base):
+        def _fake_download(items, *, download_dir=None, flat=False, cache=True, verbose=False):
+            assert flat is True
+            assert cache is True
+            rows = []
+            for item in items:
+                out_p = target_base / item["filename"]
+                out_p.write_bytes(b"parquet-bytes")
+                rows.append((str(out_p), "COMPLETE", "", "https://mast.example/" + item["filename"]))
+            return Table(rows=rows, names=("Local Path", "Status", "Message", "URL"))
+        return _fake_download
+
+    mixed_products = unsafe_only + [
+        {"productFilename": "v01_cat.parquet", "size": 30_000_000, "fileSetName": "fs1"},
+        {"productFilename": "v02_cat.parquet", "size": 30_000_000, "fileSetName": "fs2"},
+        {"productFilename": "v03_cat.parquet", "size": 30_000_000, "fileSetName": "fs3"},
+        {"productFilename": "v04_cat.parquet", "size": 30_000_000, "fileSetName": "fs4"},
+    ]
+
+    # Cap by max_files=2
+    dir_files = tmp_path / "cap_files"
+    client_files = MagicMock()
+    client_files.download_products.side_effect = _make_fake_download(dir_files)
+    with patch("astroquery.mast.MastMissions", return_value=client_files):
+        got_files = data_fetch.download_safe_roman_products(
+            mixed_products,
+            dir_files,
+            max_files=2,
+            max_bytes_per_file=100_000_000,
+            max_total_bytes=150_000_000,
+        )
+    sent_files = client_files.download_products.call_args.args[0]
+    assert [r["filename"] for r in sent_files] == ["v01_cat.parquet", "v02_cat.parquet"]
+    assert [r["productFilename"] for r in got_files] == ["v01_cat.parquet", "v02_cat.parquet"]
+    assert got_files[0]["local_path"] == str((dir_files / "v01_cat.parquet").resolve())
+
+    # Cap by cumulative max_total_bytes=70 MB (fits 2 x 30 MB = 60 MB, stops before 3rd)
+    dir_bytes = tmp_path / "cap_bytes"
+    client_bytes = MagicMock()
+    client_bytes.download_products.side_effect = _make_fake_download(dir_bytes)
+    with patch("astroquery.mast.MastMissions", return_value=client_bytes):
+        got_bytes = data_fetch.download_safe_roman_products(
+            mixed_products,
+            dir_bytes,
+            max_files=10,
+            max_bytes_per_file=100_000_000,
+            max_total_bytes=70_000_000,
+        )
+    sent_bytes = client_bytes.download_products.call_args.args[0]
+    assert [r["filename"] for r in sent_bytes] == ["v01_cat.parquet", "v02_cat.parquet"]
+    assert len(got_bytes) == 2
+
+    # Validation and None handling
+    assert data_fetch.download_safe_roman_products(None, dl_dir) == []
+    with pytest.raises(ValueError, match="max_files"):
+        data_fetch.download_safe_roman_products(mixed_products, dl_dir, max_files=0)
+    with pytest.raises(ValueError, match="max_bytes_per_file"):
+        data_fetch.download_safe_roman_products(mixed_products, dl_dir, max_bytes_per_file=0)
+    with pytest.raises(ValueError, match="max_total_bytes"):
+        data_fetch.download_safe_roman_products(mixed_products, dl_dir, max_total_bytes=0)
+
+
+def test_download_safe_roman_products_reuses_cache(tmp_path):
+    """Verify existing local .parquet files (flat and nested) are reused without re-downloading."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    v1_cached = cache_dir / "v01_cat.parquet"
+    v1_cached.write_bytes(b"cached-v1")
+    nested_dir = cache_dir / "mastDownload" / "roman_wfi" / "fs2"
+    nested_dir.mkdir(parents=True)
+    v2_cached = nested_dir / "v02_cat.parquet"
+    v2_cached.write_bytes(b"cached-v2")
+
+    products = [
+        {"productFilename": "v01_cat.parquet", "size": 10_000_000, "fileSetName": "fs1"},
+        {"productFilename": "v02_cat.parquet", "size": 10_000_000, "fileSetName": "fs2"},
+        {"productFilename": "v03_cat.parquet", "size": 10_000_000, "fileSetName": "fs3"},
+    ]
+
+    def _dl_only_v3(items, *, download_dir=None, flat=False, cache=True, verbose=False):
+        assert [it["filename"] for it in items] == ["v03_cat.parquet"]
+        out_p = cache_dir / "v03_cat.parquet"
+        out_p.write_bytes(b"downloaded-v3")
+        return Table(
+            rows=[(str(out_p), "COMPLETE", "", "https://mast.example/v03_cat.parquet")],
+            names=("Local Path", "Status", "Message", "URL"),
+        )
+
+    client_first = MagicMock()
+    client_first.download_products.side_effect = _dl_only_v3
+    with patch("astroquery.mast.MastMissions", return_value=client_first):
+        first_res = data_fetch.download_safe_roman_products(products, cache_dir)
+    client_first.download_products.assert_called_once()
+    assert [r["local_path"] for r in first_res] == [
+        str(v1_cached.resolve()),
+        str(v2_cached.resolve()),
+        str((cache_dir / "v03_cat.parquet").resolve()),
+    ]
+
+    # Repeat call must not call download_products at all.
+    client_repeat = MagicMock()
+    with patch("astroquery.mast.MastMissions", return_value=client_repeat):
+        repeat_res = data_fetch.download_safe_roman_products(products, cache_dir)
+    client_repeat.download_products.assert_not_called()
+    assert [r["local_path"] for r in repeat_res] == [r["local_path"] for r in first_res]
+
 
 
 

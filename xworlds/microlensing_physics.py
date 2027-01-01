@@ -16,8 +16,16 @@ EARTH_MASSES_PER_MSUN = 332946.0487
 LOW_AMAX_BLEND_THRESH = 3.0
 BINARY_SOURCE_DCHI2_MIN = 25.0
 SHORT_FFP_TE_MAX_DAYS = 2.0
+SHORT_FFP_TE_WALL_DAYS = 0.06
+SHORT_FFP_WALL_RCHI2_MAX = 3.0
+SHORT_FFP_NEG_DROP_Z_MIN = -5.0
+SHORT_FFP_MODEL_OBS_RATIO_MAX = 3.0
+SHORT_FFP_MODEL_EXTRAP_MIN = 3.0
 SHORT_FFP_DCHI2_MIN = 36.0
 SHORT_FFP_AMAX_MIN = 1.05
+SHORT_FFP_PEAK_SIGMA_MIN = 5.0
+SHORT_FFP_POS_EPOCH_Z_MIN = 3.0
+SHORT_FFP_POS_EPOCHS_MIN = 2
 SHORT_FFP_FINITE_RHO_MIN = 0.05
 
 
@@ -412,7 +420,20 @@ def evaluate_fspl_ffp(t, t0, u0, tE, rho, u1=0.0):
 #   a_max    : Peak magnification (float)
 #   report   : Dictionary with decision label and boolean gate diagnostics
 # ---------------------------------------------------------------------
-def classify_short_ffp_candidate(t_E_days, rho, dchi2, a_max):
+def classify_short_ffp_candidate(
+    t_E_days,
+    rho,
+    dchi2,
+    a_max,
+    peak_sig=None,
+    t_E_err=None,
+    reduced_chi2=None,
+    z_min=None,
+    a_max_model=None,
+    has_two_sided_bracket=None,
+    n_pos_3sig=None,
+    fspl_peak_mag=None
+):
     te_val = float(t_E_days)
     rho_val = float(rho)
     dchi2_val = float(dchi2)
@@ -427,8 +448,94 @@ def classify_short_ffp_candidate(t_E_days, rho, dchi2, a_max):
     if not is_finite_inputs:
         raise ValueError("t_E_days, rho, dchi2, and a_max must be finite numbers.")
 
+    is_peak_strong = True
+    if peak_sig is not None:
+        try:
+            peak_sig_val = float(peak_sig)
+            is_peak_strong = math.isfinite(peak_sig_val) and (peak_sig_val >= SHORT_FFP_PEAK_SIGMA_MIN)
+        except Exception:
+            is_peak_strong = False
+
+    is_te_constrained = True
+    if t_E_err is not None:
+        try:
+            te_err_val = float(t_E_err)
+            is_te_constrained = math.isfinite(te_err_val) and (te_err_val >= 0.0) and (te_err_val < te_val)
+        except Exception:
+            is_te_constrained = False
+
+    is_prior_wall_bad = False
+    if reduced_chi2 is not None:
+        try:
+            rchi2_val = float(reduced_chi2)
+            if not math.isfinite(rchi2_val):
+                is_prior_wall_bad = True
+            elif (te_val <= SHORT_FFP_TE_WALL_DAYS) and (rchi2_val > SHORT_FFP_WALL_RCHI2_MAX):
+                is_prior_wall_bad = True
+        except Exception:
+            is_prior_wall_bad = True
+    if (te_val <= SHORT_FFP_TE_WALL_DAYS) and (has_two_sided_bracket is not None) and (not bool(has_two_sided_bracket)):
+        is_prior_wall_bad = True
+
+    has_min_pos_epochs = True
+    if n_pos_3sig is not None:
+        if isinstance(n_pos_3sig, bool):
+            has_min_pos_epochs = False
+        else:
+            try:
+                n_pos_val = float(n_pos_3sig)
+                has_min_pos_epochs = math.isfinite(n_pos_val) and (n_pos_val >= float(SHORT_FFP_POS_EPOCHS_MIN))
+            except Exception:
+                has_min_pos_epochs = False
+
+    has_deep_neg_drop = False
+    if z_min is not None:
+        try:
+            zmin_val = float(z_min)
+            if (not math.isfinite(zmin_val)) or (zmin_val <= SHORT_FFP_NEG_DROP_Z_MIN):
+                has_deep_neg_drop = True
+        except Exception:
+            has_deep_neg_drop = True
+
+    is_gap_extrapolated = False
+    peak_mod_check = None
+    if a_max_model is not None:
+        try:
+            amax_mod_val = float(a_max_model)
+            if not math.isfinite(amax_mod_val):
+                is_gap_extrapolated = True
+            else:
+                peak_mod_check = amax_mod_val
+        except Exception:
+            is_gap_extrapolated = True
+    if fspl_peak_mag is not None:
+        try:
+            fspl_pk_val = float(fspl_peak_mag)
+            if not math.isfinite(fspl_pk_val):
+                is_gap_extrapolated = True
+            elif peak_mod_check is None or fspl_pk_val > peak_mod_check:
+                peak_mod_check = fspl_pk_val
+        except Exception:
+            is_gap_extrapolated = True
+    if (not is_gap_extrapolated) and (peak_mod_check is not None):
+        is_huge_extrap = (
+            (peak_mod_check > (SHORT_FFP_MODEL_OBS_RATIO_MAX * max(amax_val, 1e-6)))
+            and (peak_mod_check > SHORT_FFP_MODEL_EXTRAP_MIN)
+        )
+        if is_huge_extrap and (has_two_sided_bracket is None or (not bool(has_two_sided_bracket))):
+            is_gap_extrapolated = True
+
     is_short = (te_val > 0.0) and (te_val < SHORT_FFP_TE_MAX_DAYS)
-    is_significant = (dchi2_val >= SHORT_FFP_DCHI2_MIN) and (amax_val >= SHORT_FFP_AMAX_MIN)
+    is_significant = (
+        (dchi2_val >= SHORT_FFP_DCHI2_MIN)
+        and (amax_val >= SHORT_FFP_AMAX_MIN)
+        and is_peak_strong
+        and has_min_pos_epochs
+        and is_te_constrained
+        and (not is_prior_wall_bad)
+        and (not has_deep_neg_drop)
+        and (not is_gap_extrapolated)
+    )
     is_finite_source = rho_val >= SHORT_FFP_FINITE_RHO_MIN
     is_ffp = is_short and is_significant
 
@@ -445,6 +552,10 @@ def classify_short_ffp_candidate(t_E_days, rho, dchi2, a_max):
         "is_short_timescale": is_short,
         "is_finite_source": is_finite_source,
         "is_significant": is_significant,
+        "is_prior_wall_bad": is_prior_wall_bad,
+        "has_min_pos_epochs": has_min_pos_epochs,
+        "has_deep_neg_drop": has_deep_neg_drop,
+        "is_gap_extrapolated": is_gap_extrapolated,
         "t_E_days": te_val,
         "rho": rho_val,
         "dchi2": dchi2_val,

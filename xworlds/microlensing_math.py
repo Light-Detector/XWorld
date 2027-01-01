@@ -86,8 +86,19 @@ CLUSTER_MIN_CHI2 = 50.0
 CORE_PEAK_SIGMA_MIN = 5.0
 WING_PEAK_SIGMA_MIN = 4.5
 FFP_TE_MAX_DAYS = 3.0
+FFP_TE_WALL_DAYS = 0.06
+FFP_WALL_RCHI2_MAX = 3.0
+NEG_DROP_Z_MIN = -5.0
+FFP_MODEL_OBS_RATIO_MAX = 3.0
+FFP_MODEL_EXTRAP_MIN = 3.0
+FFP_BRACKET_TE_MULT = 3.0
+FFP_BRACKET_MIN_DAYS = 0.25
 FFP_DCHI2_MIN = 36.0
 FFP_MAX_MAG_MIN = 1.05
+FFP_PEAK_SIGMA_MIN = 5.0
+FFP_POS_EPOCH_Z_MIN = 3.0
+FFP_POS_EPOCHS_MIN = 2
+WING_MIN_FLUX_SIGMA = 3.0
 
 MATH_SPEC = {
     "title": "Microlensing Math Mathematical Specification",
@@ -1072,7 +1083,11 @@ def _prepare_pspl_fit_context(
         lu_val = float(theta[0])
         lt_val = float(theta[1])
         t0_val = float(theta[2])
+        if (not math.isfinite(lu_val)) or (not math.isfinite(lt_val)) or (not math.isfinite(t0_val)):
+            return -np.inf
         a_try = np.asarray(vbm.PSPLLightCurve([lu_val, lt_val, t0_val], t_list)[0], dtype=np.float64)
+        if len(a_try) != len(flux_norm) or (not bool(np.all(np.isfinite(a_try)))):
+            return -np.inf
         fs_try, fb_try, ok_try = solve_linear_blending(flux_norm, err_norm, a_try)
         if not ok_try:
             return -np.inf
@@ -1357,6 +1372,11 @@ def _finalize_pspl_fit_result(
     chi2_flat = float(np.sum(z_flat * z_flat))
     delta_chi2_vs_flat = max(0.0, chi2_flat - chi2_pspl)
     max_mag = float(np.max(flux_norm))
+    a_max_model = float(np.max(pspl_model))
+    a_peak_u0 = float(vb_pspl_magnification(np.array([t0_best], dtype=np.float64), t0_best, u0_best, tE_best)[0])
+    peak_model_t0 = (fs_best * a_peak_u0) + fb_best
+    if math.isfinite(peak_model_t0) and peak_model_t0 > a_max_model:
+        a_max_model = peak_model_t0
 
     logz_out = None
     if logz is not None and math.isfinite(float(logz)):
@@ -1397,6 +1417,7 @@ def _finalize_pspl_fit_result(
         "chi2_flat": round(chi2_flat, 2),
         "delta_chi2_vs_flat": round(delta_chi2_vs_flat, 2),
         "max_mag": round(max_mag, 4),
+        "a_max_model": round(float(a_max_model), 4),
         "sampler_used": str(sampler_used),
         "acceptance_fraction": acc_out,
         "converged": bool(converged),
@@ -1495,32 +1516,88 @@ def fit_pspl_emcee(
     log_like = ctx["log_likelihood"]
 
     def log_prob(theta):
+        if theta is None or len(theta) != 3:
+            return -np.inf
         lu_val = float(theta[0])
         lt_val = float(theta[1])
         t0_val = float(theta[2])
+        if (not math.isfinite(lu_val)) or (not math.isfinite(lt_val)) or (not math.isfinite(t0_val)):
+            return -np.inf
         if lu_val < lu_lo or lu_val > lu_hi:
             return -np.inf
         if lt_val < lt_lo or lt_val > lt_hi:
             return -np.inf
         if t0_val < t0_lo or t0_val > t0_hi:
             return -np.inf
-        return log_like(theta)
+        val = float(log_like(theta))
+        if not math.isfinite(val):
+            return -np.inf
+        return val
 
     u0_guess = ctx["u0_guess"]
     tE_guess = ctx["tE_guess"]
     t0_guess = ctx["t0_guess"]
 
+    pad_lu = min(0.005, 0.05 * max(lu_hi - lu_lo, 0.0))
+    pad_lt = min(0.005, 0.05 * max(lt_hi - lt_lo, 0.0))
+    pad_t0 = min(0.005, 0.05 * max(t0_hi - t0_lo, 0.0))
+
+    def _clip_p0_row(row_vec):
+        return np.array([
+            float(np.clip(row_vec[0], lu_lo + pad_lu, lu_hi - pad_lu)),
+            float(np.clip(row_vec[1], lt_lo + pad_lt, lt_hi - pad_lt)),
+            float(np.clip(row_vec[2], t0_lo + pad_t0, t0_hi - pad_t0))
+        ], dtype=np.float64)
+
+    center = _clip_p0_row([math.log(max(u0_guess, 1e-12)), math.log(max(tE_guess, 1e-12)), t0_guess])
+    center_lp = float(log_prob(center))
+    if not math.isfinite(center_lp):
+        best_fb_lp = -np.inf
+        best_fb_center = None
+        for lu_c in np.linspace(lu_lo + pad_lu, lu_hi - pad_lu, 5):
+            for lt_c in np.linspace(lt_lo + pad_lt, lt_hi - pad_lt, 5):
+                for t0_c in (float(center[2]), 0.5 * (t0_lo + t0_hi)):
+                    cand_c = _clip_p0_row([lu_c, lt_c, t0_c])
+                    cand_lp = float(log_prob(cand_c))
+                    if math.isfinite(cand_lp) and cand_lp > best_fb_lp:
+                        best_fb_lp = cand_lp
+                        best_fb_center = cand_c
+        if best_fb_center is not None:
+            center = best_fb_center
+            center_lp = best_fb_lp
+
+    if not math.isfinite(center_lp):
+        return _finalize_pspl_fit_result(
+            ctx,
+            None,
+            "emcee",
+            logz=None,
+            logz_err=None,
+            chain_best_theta=None,
+            chain_best_logl=None,
+            acceptance_fraction=0.0,
+            converged=False,
+            fit_profile=prof_cfg["fit_profile"]
+        )
+
     rng = np.random.RandomState(int(seed))
-    center = np.array([math.log(u0_guess), math.log(tE_guess), t0_guess], dtype=np.float64)
-    jitter = np.column_stack([
-        rng.normal(0.0, 0.04, safe_walkers),
-        rng.normal(0.0, 0.06, safe_walkers),
-        rng.normal(0.0, max(0.03 * tE_guess, 0.03), safe_walkers)
-    ])
-    p0 = center + jitter
-    p0[:, 0] = np.clip(p0[:, 0], lu_lo + 0.005, lu_hi - 0.005)
-    p0[:, 1] = np.clip(p0[:, 1], lt_lo + 0.005, lt_hi - 0.005)
-    p0[:, 2] = np.clip(p0[:, 2], t0_lo + 0.005, t0_hi - 0.005)
+    jitter_scales = np.array([0.04, 0.06, max(0.03 * tE_guess, 0.03)], dtype=np.float64)
+    p0 = np.empty((safe_walkers, 3), dtype=np.float64)
+    w_i = 0
+    while w_i < safe_walkers:
+        chosen = center
+        shrink = 1.0
+        attempt_i = 0
+        while attempt_i < 12:
+            raw_step = rng.normal(0.0, 1.0, 3) * jitter_scales * shrink
+            cand_w = _clip_p0_row(center + raw_step)
+            if math.isfinite(float(log_prob(cand_w))):
+                chosen = cand_w
+                break
+            shrink = shrink * 0.5
+            attempt_i = attempt_i + 1
+        p0[w_i, :] = chosen
+        w_i = w_i + 1
 
     sampler = emcee.EnsembleSampler(safe_walkers, 3, log_prob)
     burn_done = 0
@@ -2028,12 +2105,25 @@ def fit_pspl_parallax(
             best_branch_sign = u0_sign
 
     def par_log_like(theta5):
+        if theta5 is None or len(theta5) != 5:
+            return -np.inf
+        for k_t in range(5):
+            if not math.isfinite(float(theta5[k_t])):
+                return -np.inf
         c2, _, _, _, ok_c = _eval_par_chi2(theta5, best_branch_sign)
         if not ok_c:
             return -np.inf
-        return -0.5 * c2
+        val = -0.5 * float(c2)
+        if not math.isfinite(val):
+            return -np.inf
+        return val
 
     def par_log_prob(theta5):
+        if theta5 is None or len(theta5) != 5:
+            return -np.inf
+        for k_t in range(5):
+            if not math.isfinite(float(theta5[k_t])):
+                return -np.inf
         if theta5[0] < lu_lo or theta5[0] > lu_hi:
             return -np.inf
         if theta5[1] < lt_lo or theta5[1] > lt_hi:
@@ -2114,18 +2204,34 @@ def fit_pspl_parallax(
         t_dead = time.time() + lim_par
         t_bdead = time.time() + (0.45 * lim_par)
         rng_p = np.random.RandomState(int(seed) + 13)
-        p0_par = best_map_theta5 + np.column_stack([
-            rng_p.normal(0.0, 0.03, w_par),
-            rng_p.normal(0.0, 0.04, w_par),
-            rng_p.normal(0.0, max(0.02 * tE_st, 0.03), w_par),
-            rng_p.normal(0.0, 0.05, w_par),
-            rng_p.normal(0.0, 0.05, w_par)
-        ])
-        p0_par[:, 0] = np.clip(p0_par[:, 0], lu_lo + 0.005, lu_hi - 0.005)
-        p0_par[:, 1] = np.clip(p0_par[:, 1], lt_lo + 0.005, lt_hi - 0.005)
-        p0_par[:, 2] = np.clip(p0_par[:, 2], t0_lo + 0.005, t0_hi - 0.005)
-        p0_par[:, 3] = np.clip(p0_par[:, 3], pie_lo + 0.005, pie_hi - 0.005)
-        p0_par[:, 4] = np.clip(p0_par[:, 4], pie_lo + 0.005, pie_hi - 0.005)
+        par_center = np.array([
+            float(np.clip(best_map_theta5[0], lu_lo + 0.005, lu_hi - 0.005)),
+            float(np.clip(best_map_theta5[1], lt_lo + 0.005, lt_hi - 0.005)),
+            float(np.clip(best_map_theta5[2], t0_lo + 0.005, t0_hi - 0.005)),
+            float(np.clip(best_map_theta5[3], pie_lo + 0.005, pie_hi - 0.005)),
+            float(np.clip(best_map_theta5[4], pie_lo + 0.005, pie_hi - 0.005))
+        ], dtype=np.float64)
+        par_scales = np.array([0.03, 0.04, max(0.02 * tE_st, 0.03), 0.05, 0.05], dtype=np.float64)
+        p0_par = np.empty((w_par, 5), dtype=np.float64)
+        wp_i = 0
+        while wp_i < w_par:
+            chosen_p = par_center
+            shrink_p = 1.0
+            att_p = 0
+            while att_p < 12:
+                cand_p = par_center + (rng_p.normal(0.0, 1.0, 5) * par_scales * shrink_p)
+                cand_p[0] = float(np.clip(cand_p[0], lu_lo + 0.005, lu_hi - 0.005))
+                cand_p[1] = float(np.clip(cand_p[1], lt_lo + 0.005, lt_hi - 0.005))
+                cand_p[2] = float(np.clip(cand_p[2], t0_lo + 0.005, t0_hi - 0.005))
+                cand_p[3] = float(np.clip(cand_p[3], pie_lo + 0.005, pie_hi - 0.005))
+                cand_p[4] = float(np.clip(cand_p[4], pie_lo + 0.005, pie_hi - 0.005))
+                if math.isfinite(float(par_log_prob(cand_p))):
+                    chosen_p = cand_p
+                    break
+                shrink_p = shrink_p * 0.5
+                att_p = att_p + 1
+            p0_par[wp_i, :] = chosen_p
+            wp_i = wp_i + 1
 
         sampler5 = emcee.EnsembleSampler(w_par, 5, par_log_prob)
         st5 = p0_par
@@ -2474,7 +2580,18 @@ def save_posterior_corner_plot(
     return out_path
 
 
-def _scan_consecutive_threshold_clusters(t_sub, sig_sub, sigma_thresh, min_len, max_gap_days, min_chi2, min_peak):
+def _scan_consecutive_threshold_clusters(
+    t_sub,
+    sig_sub,
+    sigma_thresh,
+    min_len,
+    max_gap_days,
+    min_chi2,
+    min_peak,
+    flux_sub=None,
+    err_sub=None,
+    require_above_unity=False
+):
     best_qual = False
     best_len = 0
     best_chi2 = 0.0
@@ -2483,21 +2600,40 @@ def _scan_consecutive_threshold_clusters(t_sub, sig_sub, sigma_thresh, min_len, 
     cur_len = 0
     cur_chi2 = 0.0
     cur_peak = 0.0
+    cur_peak_flux_sig = 0.0
     prev_t = 0.0
+
+    def _cur_cluster_ok():
+        if cur_len < int(min_len) or cur_chi2 < float(min_chi2) or cur_peak < float(min_peak):
+            return False
+        if require_above_unity and err_sub is not None and cur_peak_flux_sig < WING_MIN_FLUX_SIGMA:
+            return False
+        return True
 
     n_sub = len(t_sub)
     idx = 0
     while idx < n_sub:
         t_val = float(t_sub[idx])
         abs_s = abs(float(sig_sub[idx]))
-        if abs_s >= float(sigma_thresh):
+        flux_ok = True
+        flux_sig_i = 0.0
+        if require_above_unity and flux_sub is not None:
+            f_val = float(flux_sub[idx])
+            if (not math.isfinite(f_val)) or f_val <= 1.0:
+                flux_ok = False
+            elif err_sub is not None:
+                e_val = max(float(err_sub[idx]), 1e-6)
+                flux_sig_i = (f_val - 1.0) / e_val
+        if flux_ok and abs_s >= float(sigma_thresh):
             if cur_len == 0 or (t_val - prev_t) <= float(max_gap_days):
                 cur_len = (cur_len + 1)
                 cur_chi2 = (cur_chi2 + (abs_s * abs_s))
                 if abs_s > cur_peak:
                     cur_peak = abs_s
+                if flux_sig_i > cur_peak_flux_sig:
+                    cur_peak_flux_sig = flux_sig_i
             else:
-                if cur_len >= int(min_len) and cur_chi2 >= float(min_chi2) and cur_peak >= float(min_peak):
+                if _cur_cluster_ok():
                     if (not best_qual) or cur_chi2 > best_chi2:
                         best_qual = True
                         best_len = cur_len
@@ -2506,9 +2642,10 @@ def _scan_consecutive_threshold_clusters(t_sub, sig_sub, sigma_thresh, min_len, 
                 cur_len = 1
                 cur_chi2 = (abs_s * abs_s)
                 cur_peak = abs_s
+                cur_peak_flux_sig = flux_sig_i
             prev_t = t_val
         else:
-            if cur_len >= int(min_len) and cur_chi2 >= float(min_chi2) and cur_peak >= float(min_peak):
+            if _cur_cluster_ok():
                 if (not best_qual) or cur_chi2 > best_chi2:
                     best_qual = True
                     best_len = cur_len
@@ -2517,9 +2654,10 @@ def _scan_consecutive_threshold_clusters(t_sub, sig_sub, sigma_thresh, min_len, 
             cur_len = 0
             cur_chi2 = 0.0
             cur_peak = 0.0
+            cur_peak_flux_sig = 0.0
         idx = (idx + 1)
 
-    if cur_len >= int(min_len) and cur_chi2 >= float(min_chi2) and cur_peak >= float(min_peak):
+    if _cur_cluster_ok():
         if (not best_qual) or cur_chi2 > best_chi2:
             best_qual = True
             best_len = cur_len
@@ -2529,7 +2667,14 @@ def _scan_consecutive_threshold_clusters(t_sub, sig_sub, sigma_thresh, min_len, 
     return best_qual, best_len, best_chi2, best_peak
 
 
-def _find_qualified_anomaly_cluster(t_sub, sig_sub, min_peak_sigma):
+def _find_qualified_anomaly_cluster(
+    t_sub,
+    sig_sub,
+    min_peak_sigma,
+    flux_sub=None,
+    err_sub=None,
+    require_above_unity=False
+):
     q3, len3, chi3, pk3 = _scan_consecutive_threshold_clusters(
         t_sub,
         sig_sub,
@@ -2537,7 +2682,10 @@ def _find_qualified_anomaly_cluster(t_sub, sig_sub, min_peak_sigma):
         CLUSTER_3SIG_MIN_LEN,
         CLUSTER_3SIG_MAX_GAP_DAYS,
         CLUSTER_MIN_CHI2,
-        min_peak_sigma
+        min_peak_sigma,
+        flux_sub=flux_sub,
+        err_sub=err_sub,
+        require_above_unity=require_above_unity
     )
     q2, len2, chi2, pk2 = _scan_consecutive_threshold_clusters(
         t_sub,
@@ -2546,7 +2694,10 @@ def _find_qualified_anomaly_cluster(t_sub, sig_sub, min_peak_sigma):
         CLUSTER_45SIG_MIN_LEN,
         CLUSTER_45SIG_MAX_GAP_DAYS,
         CLUSTER_MIN_CHI2,
-        min_peak_sigma
+        min_peak_sigma,
+        flux_sub=flux_sub,
+        err_sub=err_sub,
+        require_above_unity=require_above_unity
     )
     if q3 and q2:
         if chi3 >= chi2:
@@ -2695,8 +2846,15 @@ def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_mo
     wing_qual, wing_len, wing_chi2, _ = _find_qualified_anomaly_cluster(
         t_s[wing_mask],
         rescaled_sigma[wing_mask],
-        WING_PEAK_SIGMA_MIN
+        WING_PEAK_SIGMA_MIN,
+        flux_sub=f_n[wing_mask],
+        err_sub=e_n[wing_mask] * k_scale,
+        require_above_unity=True
     )
+    if wing_qual and max_mag < FFP_MAX_MAG_MIN:
+        wing_qual = False
+        wing_len = 0
+        wing_chi2 = 0.0
 
     is_var_baseline = False
     if n_base >= 30:
@@ -2738,8 +2896,135 @@ def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_mo
     has_auto_anom = (auto_z >= AUTOCORR_Z_MIN) and (rchi2_eval >= AUTOCORR_RCHI2_MIN) and (abs(see_r) <= SEEING_CORR_MAX)
     is_parallax_anom = bool(has_pie_gain or has_auto_anom)
 
+    if int(np.sum(good_frame)) > 0:
+        t_good = t_s[good_frame]
+        f_good = f_n[good_frame]
+        e_good = e_n[good_frame]
+        m_good = m_arr[good_frame]
+        flat_med = float(np.median(f_good))
+        z_vs_unity = (f_good - 1.0) / (e_good * k_scale)
+        n_pos_3sig = int(np.sum(np.isfinite(z_vs_unity) & (z_vs_unity >= FFP_POS_EPOCH_Z_MIN)))
+        pos_peak_sig_flat = float(np.max((f_good - flat_med) / (e_good * k_scale)))
+        if not math.isfinite(pos_peak_sig_flat):
+            pos_peak_sig_flat = 0.0
+        z_min_unity = float(np.min(z_vs_unity))
+        if not math.isfinite(z_min_unity):
+            z_min_unity = 0.0
+        neg_u_mask = z_vs_unity < 0.0
+        pos_u_mask = z_vs_unity > 0.0
+        neg_chi2_unity = float(np.sum(z_vs_unity[neg_u_mask] * z_vs_unity[neg_u_mask]))
+        pos_chi2_unity = float(np.sum(z_vs_unity[pos_u_mask] * z_vs_unity[pos_u_mask]))
+        bracket_half = max(FFP_BRACKET_TE_MULT * tE_val, FFP_BRACKET_MIN_DAYS)
+        has_left_br = bool(np.any((t_good < t0_val) & ((t0_val - t_good) <= bracket_half)))
+        has_right_br = bool(np.any((t_good > t0_val) & ((t_good - t0_val) <= bracket_half)))
+        has_two_sided_bracket = has_left_br and has_right_br
+        a_max_model = float(np.max(m_good))
+    else:
+        n_pos_3sig = 0
+        pos_peak_sig_flat = 0.0
+        z_min_unity = 0.0
+        neg_chi2_unity = 0.0
+        pos_chi2_unity = 0.0
+        has_two_sided_bracket = False
+        if len(m_arr) > 0:
+            a_max_model = float(np.max(m_arr))
+        else:
+            a_max_model = 0.0
+
+    a_unblended_peak = 0.0
+    if isinstance(pspl_params, dict):
+        raw_amod = pspl_params.get("a_max_model")
+        if raw_amod is not None:
+            try:
+                amod_f = float(raw_amod)
+                if math.isfinite(amod_f) and amod_f > a_max_model:
+                    a_max_model = amod_f
+            except Exception:
+                pass
+        raw_fspl_peak = pspl_params.get("fspl_peak_mag")
+        if raw_fspl_peak is not None:
+            try:
+                fspl_f = float(raw_fspl_peak)
+                if math.isfinite(fspl_f) and fspl_f > a_unblended_peak:
+                    a_unblended_peak = fspl_f
+            except Exception:
+                pass
+        raw_u0 = pspl_params.get("u0")
+        if raw_u0 is not None:
+            try:
+                u0_p = abs(float(raw_u0))
+                if math.isfinite(u0_p) and u0_p > 0.0:
+                    fs_p = float(pspl_params.get("fs", 1.0))
+                    fb_p = float(pspl_params.get("fb", 0.0))
+                    u0_sq = u0_p * u0_p
+                    a_u0 = (u0_sq + 2.0) / (u0_p * math.sqrt(u0_sq + 4.0))
+                    if math.isfinite(a_u0) and a_u0 > a_unblended_peak:
+                        a_unblended_peak = a_u0
+                    if math.isfinite(fs_p) and math.isfinite(fb_p):
+                        peak_analytic = (fs_p * a_u0) + fb_p
+                        if math.isfinite(peak_analytic) and peak_analytic > a_max_model:
+                            a_max_model = peak_analytic
+            except Exception:
+                pass
+
+    has_deep_neg_drop = (z_min_unity <= NEG_DROP_Z_MIN)
+    if has_deep_neg_drop and has_two_sided_bracket and isinstance(pspl_params, dict):
+        raw_fs = pspl_params.get("fs")
+        raw_fb = pspl_params.get("fb")
+        if raw_fs is not None and raw_fb is not None and int(np.sum(good_frame)) > 0:
+            try:
+                f_asym = float(raw_fs) + float(raw_fb)
+                if math.isfinite(f_asym) and f_asym >= 0.75:
+                    neg_u_idx = z_vs_unity <= NEG_DROP_Z_MIN
+                    min_f_dip = float(np.min(f_good[neg_u_idx]))
+                    min_resid_dip = float(np.min(rescaled_sigma[good_frame][neg_u_idx]))
+                    if (min_f_dip >= f_asym) and (min_resid_dip > -3.0) and (rchi2_param <= 2.0):
+                        has_deep_neg_drop = False
+            except Exception:
+                pass
+
+    is_neg_drop_core_fp = (
+        has_deep_neg_drop
+        and ((pos_peak_sig_flat < FFP_PEAK_SIGMA_MIN) or (neg_chi2_unity > (2.0 * pos_chi2_unity)))
+    )
+    if is_neg_drop_core_fp:
+        core_qual = False
+        core_len = 0
+        core_chi2 = 0.0
+        has_auto_anom = False
+        is_parallax_anom = bool(has_pie_gain)
+
+    is_ffp_prior_wall_bad = (tE_val <= FFP_TE_WALL_DAYS) and (
+        (rchi2_param > FFP_WALL_RCHI2_MAX) or (not has_two_sided_bracket)
+    )
+    a_peak_check = max(a_max_model, a_unblended_peak)
+    is_gap_extrapolated = (
+        (a_peak_check > (FFP_MODEL_OBS_RATIO_MAX * max(max_mag, 1e-6)))
+        and (a_peak_check > FFP_MODEL_EXTRAP_MIN)
+        and (not has_two_sided_bracket)
+    )
+
+    te_err_ok = True
+    if isinstance(pspl_params, dict) and ("tE_err" in pspl_params) and (pspl_params.get("tE_err") is not None):
+        try:
+            te_err_val = float(pspl_params.get("tE_err"))
+            te_err_ok = math.isfinite(te_err_val) and (te_err_val >= 0.0) and (te_err_val < tE_val)
+        except Exception:
+            te_err_ok = False
+
     scaled_dchi2_flat = (delta_chi2_flat / (k_scale * k_scale))
-    is_ffp = (tE_val < FFP_TE_MAX_DAYS) and (scaled_dchi2_flat >= FFP_DCHI2_MIN) and (max_mag >= FFP_MAX_MAG_MIN)
+    is_ffp = (
+        (tE_val > 0.0)
+        and (tE_val < FFP_TE_MAX_DAYS)
+        and (scaled_dchi2_flat >= FFP_DCHI2_MIN)
+        and (max_mag >= FFP_MAX_MAG_MIN)
+        and (pos_peak_sig_flat >= FFP_PEAK_SIGMA_MIN)
+        and (n_pos_3sig >= FFP_POS_EPOCHS_MIN)
+        and te_err_ok
+        and (not is_ffp_prior_wall_bad)
+        and (not has_deep_neg_drop)
+        and (not is_gap_extrapolated)
+    )
 
     # Step 4: Assign exact vetted verdict preserving Roman benchmarks, FFP alerts, and parallax events
     if is_var_baseline or is_seeing_corr:
@@ -2787,6 +3072,13 @@ def classify_microlensing_event(t_arr, flux_norm, err_norm, pspl_params, pspl_mo
 
     return {
         "decision": decision,
+        "peak_sig_flat": round(float(pos_peak_sig_flat), 3),
+        "n_pos_3sig": int(n_pos_3sig),
+        "z_min_unity": round(float(z_min_unity), 3),
+        "has_deep_neg_drop": bool(has_deep_neg_drop),
+        "a_max_model": round(float(a_max_model), 4),
+        "a_unblended_peak": round(float(a_unblended_peak), 4),
+        "has_two_sided_bracket": bool(has_two_sided_bracket),
         "run_points": int(core_len),
         "wing_run_points": int(wing_len),
         "delta_chi2": round(float(best_cluster_chi2), 2),
