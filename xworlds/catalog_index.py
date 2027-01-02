@@ -30,6 +30,10 @@ NASA_TAP_TOI_CSV_URL = (
 )
 ROMAN_BENCH_URL = "local://MulensModel/VBBL_Roman"
 ROMAN_MAST_URL = "mast://roman_wfi?ra=266.4168&dec=-29.0078&radius_arcmin=30.0&filters=F146"
+ROMAN_TRANSIT_URL = "mast://roman_wfi?mode=roman_transit&ra=266.4168&dec=-29.0078&radius_arcmin=30.0&filters=F146"
+ROMAN_TRANSIT_MIN_EPOCHS = 100
+ROMAN_TRANSIT_DEFAULT_CADENCE_MIN = 15
+ROMAN_TRANSIT_DEFAULT_SEASON_DAYS = 72
 ROMAN_MAST_DEFAULT_RA = 266.4168
 ROMAN_MAST_DEFAULT_DEC = -29.0078
 ROMAN_MAST_DEFAULT_RADIUS_ARCMIN = 30.0
@@ -37,8 +41,8 @@ ROMAN_MAST_DEFAULT_FILTERS = "F146"
 ROMAN_MAST_DEFAULT_MAX_MB = 130.0
 ROMAN_MAST_DEFAULT_CACHE_DIR = "/tmp/roman_live_15/roman_cache"
 ROMAN_MAST_DEFAULT_TARGETS = 50
-SYNC_MODES = ("sector", "faint", "sibling", "ogle", "microlensing", "candidates", "roman_mast", "all")
-LOCAL_ONLY_MODES = ("microlensing", "candidates", "roman_mast")
+SYNC_MODES = ("sector", "faint", "sibling", "ogle", "microlensing", "candidates", "roman_mast", "roman_transit", "all")
+LOCAL_ONLY_MODES = ("microlensing", "candidates", "roman_mast", "roman_transit")
 
 DOH_FALLBACK_URLS = [
     "",
@@ -1007,6 +1011,31 @@ def _build_roman_mast_entries():
     ]
 
 
+def _build_roman_transit_entries():
+    return [
+        {
+            "id": "roman_transit_f146_gc",
+            "label": "Roman WFI Transits — GBTDS/MAST (F146, N>=100)",
+            "sector": 0,
+            "source": "ROMAN_TRANSIT",
+            "url": ROMAN_TRANSIT_URL,
+            "min_epochs": ROMAN_TRANSIT_MIN_EPOCHS,
+            "cadence_minutes": ROMAN_TRANSIT_DEFAULT_CADENCE_MIN,
+            "season_days": ROMAN_TRANSIT_DEFAULT_SEASON_DAYS,
+            "defaults": {
+                "ra": ROMAN_MAST_DEFAULT_RA,
+                "dec": ROMAN_MAST_DEFAULT_DEC,
+                "radius_arcmin": ROMAN_MAST_DEFAULT_RADIUS_ARCMIN,
+                "filters": ROMAN_MAST_DEFAULT_FILTERS,
+                "download_roman": True,
+                "roman_max_mb": ROMAN_MAST_DEFAULT_MAX_MB,
+                "roman_cache_dir": ROMAN_MAST_DEFAULT_CACHE_DIR,
+                "targets": 15
+            }
+        }
+    ]
+
+
 def _build_candidates_entries():
     return [
         {
@@ -1353,6 +1382,29 @@ def _enrich_catalog_counts(
         roman_out.append(ent)
     out_cat["roman_mast"] = roman_out
 
+    roman_tr_out = []
+    roman_tr_src = catalog_obj.get("roman_transit", [])
+    if not isinstance(roman_tr_src, list) or len(roman_tr_src) == 0:
+        roman_tr_src = _build_roman_transit_entries()
+    for item in roman_tr_src:
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        if "defaults" not in ent or not isinstance(ent.get("defaults"), dict):
+            ent["defaults"] = _build_roman_transit_entries()[0]["defaults"]
+        ent["min_epochs"] = ROMAN_TRANSIT_MIN_EPOCHS
+        ent["cadence_minutes"] = ROMAN_TRANSIT_DEFAULT_CADENCE_MIN
+        ent["season_days"] = ROMAN_TRANSIT_DEFAULT_SEASON_DAYS
+        ent["available_count"] = roman_avail
+        ent["count_label"] = roman_lbl + " (N_epochs >= 100 gate; offline: 3-case 72d GBTDS)"
+        ent["cached_visits"] = r_visits
+        ent["cached_parquets"] = r_parquets
+        ent["safe_products_count"] = r_safe
+        ent["datasets_count"] = r_ds
+        ent["safe_targets_hint"] = "Suggested safe Targets: 3-50 (N_epochs >= 100 gate, RAM < 3.50 GiB)"
+        roman_tr_out.append(ent)
+    out_cat["roman_transit"] = roman_tr_out
+
     cand_out = []
     cand_src = catalog_obj.get("candidates", [])
     if not isinstance(cand_src, list) or len(cand_src) == 0:
@@ -1467,6 +1519,9 @@ def resolve_dataset_id(mode, sector=0, dataset_url="", dataset_source="", datase
 
     if clean_mode == "roman_mast":
         return "roman_mast_f146_gc"
+
+    if clean_mode == "roman_transit":
+        return "roman_transit_f146_gc"
 
     if clean_mode == "candidates":
         return "saved_candidates"
@@ -1783,6 +1838,8 @@ def _ensure_local_modes_in_catalog(cat_obj):
     out_cat = dict(cat_obj)
     if "roman_mast" not in out_cat or not isinstance(out_cat.get("roman_mast"), list) or len(out_cat.get("roman_mast")) == 0:
         out_cat["roman_mast"] = _build_roman_mast_entries()
+    if "roman_transit" not in out_cat or not isinstance(out_cat.get("roman_transit"), list) or len(out_cat.get("roman_transit")) == 0:
+        out_cat["roman_transit"] = _build_roman_transit_entries()
     if "candidates" not in out_cat or not isinstance(out_cat.get("candidates"), list) or len(out_cat.get("candidates")) == 0:
         out_cat["candidates"] = _build_candidates_entries()
     return out_cat
@@ -1835,6 +1892,7 @@ def _discover_catalog_internal(
                 "ogle": _build_seed_ogle_entries(),
                 "microlensing": _build_microlensing_entries(),
                 "roman_mast": _build_roman_mast_entries(),
+                "roman_transit": _build_roman_transit_entries(),
                 "candidates": _build_candidates_entries(),
                 "sync_status": "local_only",
                 "updated_at_ist": get_ist_sync_timestamp()
@@ -1925,6 +1983,7 @@ def _discover_catalog_internal(
         sibling_entries = prev_cache["sibling"]
     micro_entries = _build_microlensing_entries()
     roman_entries = _build_roman_mast_entries()
+    roman_transit_entries = _build_roman_transit_entries()
     cand_entries = _build_candidates_entries()
 
     # Step 5: Fetch and parse live OGLE-IV EWS seasons (only when requested)
@@ -1959,6 +2018,7 @@ def _discover_catalog_internal(
         "ogle": ogle_entries,
         "microlensing": micro_entries,
         "roman_mast": roman_entries,
+        "roman_transit": roman_transit_entries,
         "candidates": cand_entries,
         "sync_status": sync_status,
         "updated_at_ist": get_ist_sync_timestamp()
@@ -2569,6 +2629,18 @@ def sync_catalog_and_progress(
         "next_offset": 0,
         "message": roman_lbl + " (local cache check, no remote HTML sync)."
     }
+    mode_summaries["roman_transit"] = {
+        "changed": False,
+        "synced": (eff_mode in ("all", "roman_transit")),
+        "default_dataset_id": "roman_transit_f146_gc",
+        "latest_release_id": "F146",
+        "previous_release_id": "F146",
+        "total_count": roman_summary_cnt,
+        "new_items_detected": 0,
+        "offset_reset": False,
+        "next_offset": 0,
+        "message": roman_lbl + " (N_epochs >= 100 gate; offline: 72d synthetic GBTDS)."
+    }
     mode_summaries["candidates"] = {
         "changed": False,
         "synced": (eff_mode in ("all", "candidates")),
@@ -2599,6 +2671,7 @@ def sync_catalog_and_progress(
         "ogle": ogle_def_id,
         "microlensing": micro_def_id,
         "roman_mast": "roman_mast_f146_gc",
+        "roman_transit": "roman_transit_f146_gc",
         "candidates": "saved_candidates"
     }
 

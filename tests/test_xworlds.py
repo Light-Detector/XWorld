@@ -4514,7 +4514,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "if (String(elems['scan-offset'].value) !== '40') throw new Error('offset not updated');\n"
                 "if (store['xworlds_form_scan-offset'] !== '40') throw new Error('offset not saved: ' + store['xworlds_form_scan-offset']);\n"
             )
-            node_res = subprocess.run([node_bin, "-e", node_driver], capture_output=True, text=True)
+            node_res = subprocess.run([node_bin, "-"], input=node_driver, capture_output=True, text=True)
             self.assertEqual(node_res.returncode, 0, node_res.stderr)
 
         # 2. Verify set_toi_cache_path toggles path and _TELEMETRY_LOG_PATH=None skips config.LOG_FILE
@@ -5198,7 +5198,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "  if (!offResp || offResp.status !== 503) throw new Error('sw offline uncached route must return 503 Response, not undefined');\n"
             "})().catch(err => { console.error(err); process.exit(1); });\n"
         )
-        res = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
+        res = subprocess.run([node_bin, "-"], input=node_script, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
 
     def test_curl_rc26_prevention_and_stderr_logging(self):
@@ -6663,7 +6663,7 @@ class TestXWorldsPipeline(unittest.TestCase):
             "  if (elems['copy-log-btn'].textContent !== 'Copy Log') throw new Error('expected Copy Log restored after failure');\n"
             "})().catch(err => { console.error(err); process.exit(1); });\n"
         )
-        res = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
+        res = subprocess.run([node_bin, "-"], input=node_script, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
 
     def test_candidates_only_exports_and_ui_none_hiding(self):
@@ -7566,7 +7566,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  if (fakeImg.src !== '/exports/permanent/OGLE-2026-BLG-0920.png' || fakeBtn.attrs['data-view'] !== 'lightcurve') throw new Error('lightcurve toggle back failed');\n"
                 "})().catch(e => { console.error(e); process.exit(1); });\n"
             )
-            res = subprocess.run([node_bin, "-e", node_test], capture_output=True, text=True)
+            res = subprocess.run([node_bin, "-"], input=node_test, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
 
 
@@ -7804,7 +7804,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  if (!tessSimHtml.includes('R_comp (Rjup)') || !tessSimHtml.includes('O/E Ratio') || !tessSimHtml.includes('SIMULATED') || tessSimHtml.includes('Lightcurve | Corner')) throw new Error('bad simulated tess card layout');\n"
                 "})().catch(e => { console.error(e); process.exit(1); });\n"
             )
-            res_js = subprocess.run([node_bin, "-e", node_chk], capture_output=True, text=True)
+            res_js = subprocess.run([node_bin, "-"], input=node_chk, capture_output=True, text=True)
             self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
 
         # 7. Verify scripts/sync_math_docs.py --check returns exit code 0 and plain Markdown formatting
@@ -8240,7 +8240,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  ctx.resetFitsZoom();\n"
                 "})().catch(e => { console.error(e); process.exit(1); });\n"
             )
-            res_fits_js = subprocess.run([node_bin, "-e", node_fits_chk], capture_output=True, text=True)
+            res_fits_js = subprocess.run([node_bin, "-"], input=node_fits_chk, capture_output=True, text=True)
             self.assertEqual(res_fits_js.returncode, 0, res_fits_js.stderr + "\n" + res_fits_js.stdout)
 
     def test_roman_mast_ui_per_mode_sync_and_dataset_counts(self):
@@ -8607,7 +8607,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  if (!forcedSimRomanHtml.includes('SIMULATED') || forcedSimRomanHtml.includes('ROMAN MAST')) throw new Error('explicit is_simulated=true roman_mast card must show SIMULATED');\n"
                 "})().catch(e => { console.error(e); process.exit(1); });\n"
             )
-            res_js = subprocess.run([node_bin, "-e", node_chk], capture_output=True, text=True)
+            res_js = subprocess.run([node_bin, "-"], input=node_chk, capture_output=True, text=True)
             self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
 
         # 7. Verify scan_roman_mast_targets updates current_target and active_url/active_source_url (no stale OGLE URL)
@@ -8672,6 +8672,574 @@ class TestXWorldsPipeline(unittest.TestCase):
                 off_st = json.load(fsto)
             self.assertEqual(off_st.get("active_source_url"), "local://ROMAN_SIM")
             self.assertEqual(off_st.get("active_url"), "local://ROMAN_SIM")
+
+    def test_roman_transit_mode_pipeline_and_ui(self):
+        """Verify roman_transit synthetic GBTDS suite, N>=100 gate, Stage D/E gating, catalog, and UI badges."""
+        import json
+        import tempfile
+        import shutil
+        import subprocess
+        import astropy.io.fits as fits
+        from unittest.mock import patch
+
+        # 1. Synthetic Roman GBTDS generator determinism, caps, and blend dilution physics
+        t1, f1, e1, m1 = data_fetch.generate_roman_gbtds_transit_lightcurve(
+            case="planet", seed=77, season_days=72.0, cadence_minutes=15.0
+        )
+        t1b, f1b, e1b, m1b = data_fetch.generate_roman_gbtds_transit_lightcurve(
+            case="planet", seed=77, season_days=72.0, cadence_minutes=15.0
+        )
+        self.assertEqual(len(t1), 6912)
+        self.assertAlmostEqual(float(np.median(np.diff(t1))), 15.0 / 1440.0, places=9)
+        self.assertTrue(np.array_equal(t1, t1b))
+        self.assertTrue(np.array_equal(f1, f1b))
+        self.assertTrue(np.array_equal(e1, e1b))
+        self.assertTrue(m1["is_simulated"])
+        self.assertEqual(m1["blend_ratio"], 0.0)
+        self.assertEqual(m1b["case"], "planet")
+
+        # Season and max_points caps keep RAM strictly bounded
+        t_cap_s, _, _, m_cap_s = data_fetch.generate_roman_gbtds_transit_lightcurve(
+            case="planet", season_days=200.0, cadence_minutes=15.0
+        )
+        self.assertLessEqual(float(m_cap_s["season_days"]), 72.0)
+        self.assertEqual(len(t_cap_s), 6912)
+        t_cap_n, _, _, _ = data_fetch.generate_roman_gbtds_transit_lightcurve(
+            case="planet", season_days=72.0, cadence_minutes=15.0, max_points=500
+        )
+        self.assertEqual(len(t_cap_n), 500)
+
+        # Blend ratio g = F_blend / F_star dilutes depth by exact 1 / (1 + g)
+        _, _, _, m_bl0 = data_fetch.generate_roman_gbtds_transit_lightcurve(
+            case="blended_bulge", blend_ratio=0.0
+        )
+        _, _, _, m_bl3 = data_fetch.generate_roman_gbtds_transit_lightcurve(
+            case="blended_bulge", blend_ratio=3.0
+        )
+        self.assertAlmostEqual(m_bl3["depth_observed"], m_bl0["depth_true"] / 4.0, places=9)
+        self.assertEqual(m_bl3["blend_ratio"], 3.0)
+        self.assertIsNotNone(m_bl3["mom_centr1"])
+        self.assertIsNotNone(m_bl3["mom_centr2"])
+
+        with self.assertRaises(ValueError):
+            data_fetch.generate_roman_gbtds_transit_lightcurve(case="unknown_case")
+        with self.assertRaises(ValueError):
+            data_fetch.generate_roman_gbtds_transit_lightcurve(case="blended_bulge", blend_ratio=-1.0)
+        with self.assertRaises(ValueError):
+            data_fetch.generate_roman_gbtds_transit_lightcurve(case="planet", cadence_minutes=0.2)
+
+        # 2. Minimum epoch gate helper (N_epochs >= 100)
+        ok_99, n_99 = transit_math.check_min_epoch_gate(np.linspace(0.0, 10.0, 99))
+        ok_100, n_100 = transit_math.check_min_epoch_gate(np.linspace(0.0, 10.0, 100))
+        arr_nan = np.linspace(0.0, 10.0, 102)
+        arr_nan[:5] = np.nan
+        ok_nan, n_nan = transit_math.check_min_epoch_gate(arr_nan)
+        self.assertFalse(ok_99)
+        self.assertEqual(n_99, 99)
+        self.assertTrue(ok_100)
+        self.assertEqual(n_100, 100)
+        self.assertFalse(ok_nan)
+        self.assertEqual(n_nan, 97)
+
+        # 3. Worker low-epoch gate, offline 3-case suite, live local parquet, and Stage D vs E1/E2 gating
+        with tempfile.TemporaryDirectory() as tmp_rt:
+            out_rt = exo_worker.build_output_paths(tmp_rt)
+
+            # 3a. Direct evaluate_transit_signal low-epoch gate skips BLS cleanly
+            t_short = np.linspace(0.0, 10.0, 60)
+            f_short = np.ones(60)
+            e_short = np.full(60, 0.001)
+            with patch.object(transit_math, "box_least_squares_spectrum", side_effect=AssertionError("BLS must be skipped")):
+                dec_short = exo_worker.evaluate_transit_signal(
+                    "ROMAN_SPARSE_60",
+                    {"ra": 266.4, "dec": -29.0, "is_simulated": False, "hlsp_source": "ROMAN"},
+                    t_short, f_short, e_short, out_rt,
+                    scan_mode="roman_transit", offline=False, hlsp_source="ROMAN"
+                )
+            self.assertEqual(dec_short, "insufficient_epochs")
+            with open(out_rt["log_file"], "r", encoding="utf-8") as flog:
+                log_txt = flog.read()
+            self.assertIn("insufficient_epochs", log_txt)
+            self.assertIn("N_epochs=60 < 100", log_txt)
+
+            # 3b. Post-trim low-epoch gate also skips BLS cleanly when >=100 raw drops <100 trimmed
+            t_edge = np.concatenate([
+                np.linspace(0.0, 0.14, 15),
+                np.linspace(0.40, 11.0, 85),
+                np.linspace(11.30, 11.40, 10),
+            ])
+            with patch.object(transit_math, "box_least_squares_spectrum", side_effect=AssertionError("BLS must be skipped post-trim")):
+                dec_trim = exo_worker.evaluate_transit_signal(
+                    "ROMAN_TRIM_LOW",
+                    {"ra": 266.4, "dec": -29.0, "is_simulated": False, "hlsp_source": "ROMAN"},
+                    t_edge, np.ones_like(t_edge), np.full_like(t_edge, 0.001), out_rt,
+                    scan_mode="roman_transit", offline=False, hlsp_source="ROMAN"
+                )
+            self.assertEqual(dec_trim, "insufficient_epochs")
+
+            # 3c. Offline deterministic 3-case GBTDS suite produces expected outcomes, PNG, FITS, CSV, ECSV
+            found_off = exo_worker.scan_roman_transit_targets(3, "", True, out_rt)
+            self.assertEqual(found_off, 1)
+            with open(out_rt["state_json"], "r", encoding="utf-8") as fst_off:
+                st_off = json.load(fst_off)
+            self.assertEqual(st_off["active_source_url"], "local://ROMAN_GBDTS_TRANSIT_SIM")
+            self.assertEqual(st_off["active_url"], "local://ROMAN_GBDTS_TRANSIT_SIM")
+            self.assertEqual(st_off["roman_transit_status"], "offline_synthetic")
+
+            rows_by_id = {}
+            with open(out_rt["candidates_csv"], "r", encoding="utf-8", newline="") as fcsv:
+                import csv as _csv
+                rdr = _csv.DictReader(fcsv)
+                for row in rdr:
+                    rows_by_id[row["target"]] = row
+            self.assertEqual(rows_by_id["ROMAN_SIM_TRANSIT_001"]["decision"], "planet_candidate")
+            self.assertEqual(rows_by_id["ROMAN_SIM_TRANSIT_002"]["decision"], "rejected_eclipsing_binary")
+            self.assertEqual(rows_by_id["ROMAN_SIM_TRANSIT_003"]["decision"], "rejected_background_eb")
+            for tid in ("ROMAN_SIM_TRANSIT_001", "ROMAN_SIM_TRANSIT_002", "ROMAN_SIM_TRANSIT_003"):
+                self.assertEqual(rows_by_id[tid]["scan_mode"], "roman_transit")
+                self.assertEqual(rows_by_id[tid]["hlsp_source"], "ROMAN_SIM")
+                img_abs = os.path.join(out_rt["exports_dir"], rows_by_id[tid]["image_path"])
+                self.assertTrue(os.path.isfile(img_abs), img_abs)
+            self.assertTrue(rows_by_id["ROMAN_SIM_TRANSIT_001"]["image_path"].startswith("permanent/simulated/"))
+            sim_fits_abs = os.path.join(out_rt["exports_dir"], rows_by_id["ROMAN_SIM_TRANSIT_001"]["fits_path"])
+            self.assertTrue(os.path.isfile(sim_fits_abs))
+            with fits.open(sim_fits_abs) as h_sim:
+                self.assertEqual(h_sim[0].header["TELESCOP"], "ROMAN")
+                self.assertEqual(h_sim[1].header["SCANMODE"], "roman_transit")
+                self.assertTrue(bool(h_sim[1].header["SIMULAT"]))
+            self.assertTrue(os.path.isfile(out_rt["candidates_ecsv"]))
+
+            # 3d. Online roman_transit keeps Stage D SIMBAD/VSX and skips TESS-only Stage E1/E2
+            t_live, f_live, e_live, m_live = data_fetch.generate_roman_gbtds_transit_lightcurve(
+                case="planet", seed=42, season_days=72.0, cadence_minutes=15.0
+            )
+            m_live["is_simulated"] = False
+            m_live["hlsp_source"] = "ROMAN"
+            m_live["ticid"] = 123456
+            m_live["sector"] = 55
+            with patch.object(data_fetch, "query_simbad_otype", return_value="clear_novel") as m_simbad, \
+                 patch.object(data_fetch, "query_vsx_type", return_value="clear_novel") as m_vsx, \
+                 patch.object(data_fetch, "query_exofop_tess", side_effect=AssertionError("E1 must be skipped")) as m_e1, \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", side_effect=AssertionError("E2 must be skipped")) as m_e2:
+                dec_live = exo_worker.evaluate_transit_signal(
+                    "ROMAN_LIVE_9001", m_live, t_live, f_live, e_live, out_rt,
+                    scan_mode="roman_transit", offline=False, hlsp_source="ROMAN"
+                )
+            self.assertEqual(dec_live, "planet_candidate")
+            self.assertEqual(m_simbad.call_count, 1)
+            self.assertEqual(m_vsx.call_count, 1)
+            self.assertEqual(m_e1.call_count, 0)
+            self.assertEqual(m_e2.call_count, 0)
+            live_fits_abs = os.path.join(out_rt["exports_dir"], "permanent", "roman", "hlsp_exo_roman_live_9001.fits")
+            self.assertTrue(os.path.isfile(live_fits_abs))
+            with fits.open(live_fits_abs) as h_live:
+                self.assertEqual(h_live[0].header["TELESCOP"], "ROMAN")
+                self.assertEqual(h_live[1].header["SCANMODE"], "roman_transit")
+                self.assertNotIn("SIMULAT", h_live[1].header)
+            cls_live = exo_worker.classify_saved_target("ROMAN_LIVE_9001", live_fits_abs, {"scan_mode": "roman_transit"})
+            self.assertEqual(cls_live["category"], "roman")
+            self.assertEqual(cls_live["data_kind"], "transit")
+            self.assertFalse(cls_live["is_simulated"])
+            cls_sim = exo_worker.classify_saved_target("ROMAN_SIM_TRANSIT_001", sim_fits_abs, {"scan_mode": "roman_transit"})
+            self.assertEqual(cls_sim["category"], "simulated")
+            self.assertEqual(cls_sim["data_kind"], "transit")
+            self.assertTrue(cls_sim["is_simulated"])
+
+            # 3e. Live MAST multi-visit with <100 epochs skips BLS and logs low_epoch_skipped telemetry
+            pq_stub = os.path.join(tmp_rt, "roman_sc1_cat.parquet")
+            with open(pq_stub, "wb") as fpq:
+                fpq.write(b"PAR1")
+            mv_t_short = np.linspace(61300.0, 61320.0, 24)
+            fake_ds = [{"fileSetName": "roman_sc1", "time_mjd": 61300.0, "skycell_name": "266p29x1y2", "dataset_category": "skycell"}]
+            fake_prods = [
+                {"fileSetName": "roman_sc1", "productFilename": "roman_sc1_cat.parquet", "local_path": pq_stub, "time_mjd": 61300.0, "skycell_name": "266p29x1y2", "dataset_category": "skycell"},
+                {"fileSetName": "roman_sc1", "productFilename": "roman_sc2_cat.parquet", "local_path": pq_stub, "time_mjd": 61305.0, "skycell_name": "266p29x1y2", "dataset_category": "skycell"},
+            ]
+            with patch.object(data_fetch, "query_roman_mast", return_value=fake_ds), \
+                 patch.object(data_fetch, "list_roman_products", return_value=fake_prods), \
+                 patch.object(data_fetch, "build_roman_multivisit_lightcurves", return_value=[(mv_t_short, np.ones(24), np.full(24, 0.01), {"label": "7701", "ra_psf": 266.42, "dec_psf": -29.01})]), \
+                 patch.object(transit_math, "box_least_squares_spectrum", side_effect=AssertionError("BLS must be skipped on <100 live epochs")):
+                found_live_low = exo_worker.scan_roman_transit_targets(
+                    5, "", False, out_rt, ra_val=266.4168, dec_val=-29.0078, radius_arcmin=30.0, filters="F146", download_roman=False
+                )
+            self.assertEqual(found_live_low, 0)
+            with open(out_rt["state_json"], "r", encoding="utf-8") as fstl:
+                st_low = json.load(fstl)
+            self.assertEqual(st_low["roman_transit_status"], "low_epoch_skipped")
+            self.assertEqual(st_low["roman_transit_low_epoch_skipped"], 1)
+            self.assertIn("mode=roman_transit", st_low["active_source_url"])
+            self.assertEqual(st_low["active_url"], st_low["active_source_url"])
+
+            # 3f. Direct local Parquet light curve path loads through load_roman_parquet_lightcurve
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+            pq_lc = os.path.join(tmp_rt, "roman_dense_lc.parquet")
+            pq.write_table(pa.table({"time": t_live, "flux": f_live, "flux_err": e_live}), pq_lc)
+            with patch.object(data_fetch, "query_simbad_otype", return_value="clear_novel"), \
+                 patch.object(data_fetch, "query_vsx_type", return_value="clear_novel"), \
+                 patch.object(data_fetch, "query_exofop_tess", side_effect=AssertionError("E1 must be skipped")), \
+                 patch.object(data_fetch, "fetch_other_tess_sector_urls", side_effect=AssertionError("E2 must be skipped")):
+                found_pq = exo_worker.scan_roman_transit_targets(
+                    1, pq_lc, False, out_rt, ra_val=266.4168, dec_val=-29.0078, radius_arcmin=30.0, filters="F146"
+                )
+            self.assertEqual(found_pq, 1)
+            with open(out_rt["state_json"], "r", encoding="utf-8") as fstp:
+                st_pq = json.load(fstp)
+            self.assertEqual(st_pq["roman_transit_status"], "local_parquet_ok")
+            self.assertEqual(st_pq["active_source_url"], "file://" + os.path.abspath(pq_lc))
+
+            # 4. Catalog metadata and fast local sync for roman_transit
+            cat_path = os.path.join(tmp_rt, "catalog_index.json")
+            prog_path = os.path.join(tmp_rt, "scan_progress.json")
+            toi_path = os.path.join(tmp_rt, "toi_cache.csv")
+            with patch.object(catalog_index, "fetch_text_with_doh", side_effect=AssertionError("no remote sync")):
+                sync_rt = catalog_index.sync_catalog_and_progress(
+                    cache_path=cat_path,
+                    progress_path=prog_path,
+                    toi_cache_path=toi_path,
+                    force_refresh=True,
+                    sync_mode="roman_transit",
+                    roman_cache_dir=os.path.join(tmp_rt, "empty_cache"),
+                    exports_dir=out_rt["exports_dir"]
+                )
+            self.assertIn("roman_transit", sync_rt)
+            rt_entry = sync_rt["roman_transit"][0]
+            self.assertEqual(rt_entry["id"], "roman_transit_f146_gc")
+            self.assertEqual(rt_entry["min_epochs"], 100)
+            self.assertEqual(rt_entry["cadence_minutes"], 15)
+            self.assertEqual(rt_entry["season_days"], 72)
+            self.assertIn("N_epochs >= 100", rt_entry["safe_targets_hint"])
+            self.assertEqual(sync_rt["default_datasets"]["roman_transit"], "roman_transit_f146_gc")
+
+        # 5. Daemon validator accepts roman_transit and forwards Roman bounds
+        handler_stub = object.__new__(exo_daemon.ExoHandler)
+        res_ok, err_ok = handler_stub._validate_and_resolve_scan({"mode": ["roman_transit"], "targets": ["3"], "offline": ["1"]})
+        self.assertIsNotNone(res_ok, err_ok)
+        self.assertEqual(res_ok["mode"], "roman_transit")
+        self.assertEqual(res_ok["dataset_id"], "roman_transit_f146_gc")
+        res_bad, _ = handler_stub._validate_and_resolve_scan({"mode": ["roman_transit"], "roman_max_mb": ["-10"]})
+        self.assertIsNone(res_bad)
+
+        # 6. Web UI markup & Node VM badge/kind/payload verification
+        html_path = os.path.join(BASE_DIR, "web", "index.html")
+        app_path = os.path.join(BASE_DIR, "web", "app.js")
+        with open(html_path, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(app_path, "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        opt_pos = html_src.find('<option value="roman_transit">Live Roman WFI Transits (MAST)</option>')
+        grp_pos = html_src.find('<optgroup label="Live Telescope Surveys (Online)">')
+        off_grp_pos = html_src.find('<optgroup label="Offline / Local &amp; Saved">')
+        self.assertGreater(grp_pos, -1)
+        self.assertGreater(opt_pos, grp_pos)
+        self.assertLess(opt_pos, off_grp_pos)
+
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            inline_js = html_src.split("<script>", 1)[1].split("</script>", 1)[0]
+            node_chk = (
+                "const vm = require('vm');\n"
+                "(async () => {\n"
+                "  const store = {};\n"
+                "  function makeEl(extra) {\n"
+                "    const ls = {};\n"
+                "    return Object.assign({\n"
+                "      value: '', checked: false, disabled: false, textContent: '', innerHTML: '',\n"
+                "      style: { display: '' }, options: [], attrs: {},\n"
+                "      addEventListener: (ev, fn) => { (ls[ev] = ls[ev] || []).push(fn); },\n"
+                "      trigger: (ev) => { (ls[ev] || []).forEach(fn => fn()); },\n"
+                "      appendChild: () => {}, setAttribute: function(k, v) { this.attrs[k] = v; }, getAttribute: function(k) { return this.attrs[k]; }\n"
+                "    }, extra || {});\n"
+                "  }\n"
+                "  const elems = {\n"
+                "    'scan-mode': makeEl({ value: 'sibling', options: [{ value: 'sibling' }, { value: 'roman_mast' }, { value: 'roman_transit' }, { value: 'ogle' }, { value: 'microlensing' }, { value: 'candidates' }] }),\n"
+                "    'candidate-type': makeEl({ value: 'ogle', options: [{ value: 'ogle' }, { value: 'tess' }, { value: 'simulated' }] }),\n"
+                "    'candidate-type-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'ml-sampler': makeEl({ value: 'emcee', disabled: true, options: [{ value: 'emcee' }, { value: 'nested' }] }),\n"
+                "    'ml-sampler-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'roman-mast-fields': makeEl({ style: { display: 'none' } }),\n"
+                "    'roman-mast-summary': makeEl({ textContent: '' }),\n"
+                "    'roman-ra': makeEl({ value: '266.4168' }),\n"
+                "    'roman-dec': makeEl({ value: '-29.0078' }),\n"
+                "    'roman-radius-arcmin': makeEl({ value: '30.0' }),\n"
+                "    'roman-filters': makeEl({ value: 'F146' }),\n"
+                "    'roman-max-mb': makeEl({ value: '130.0' }),\n"
+                "    'roman-cache-dir': makeEl({ value: '/tmp/roman_live_15/roman_cache' }),\n"
+                "    'roman-download': makeEl({ checked: true }),\n"
+                "    'target-filter': makeEl({ value: '' }), 'target-filter-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'custom-url-field': makeEl({ style: { display: '' } }),\n"
+                "    'scan-offline-row': makeEl({ style: { display: '' } }),\n"
+                "    'active-mast-url': makeEl({ textContent: 'Last Active Run URL: Ready' }),\n"
+                "    'datasetSelect': makeEl({ value: '', options: [] }),\n"
+                "    'dataset-count': makeEl({ textContent: '' }),\n"
+                "    'targets-hint': makeEl({ textContent: '' }),\n"
+                "    'sync-status': makeEl({ textContent: '' }),\n"
+                "    'sync-releases-btn': makeEl({ textContent: 'Sync Releases' }),\n"
+                "    'sync-all-btn': makeEl({ textContent: 'Sync All' }),\n"
+                "    'attached-url': makeEl({ value: '' }),\n"
+                "    'scan-offset': makeEl({ value: '0' }), 'scan-targets': makeEl({ value: '15' }),\n"
+                "    'scan-order': makeEl({ value: 'reverse' }), 'scan-offline': makeEl({ checked: false }),\n"
+                "    'scan-skip-scanned': makeEl({ checked: true }), 'custom-url': makeEl({ value: '' }),\n"
+                "    'run-scan-btn': makeEl({}), 'worker-log': makeEl({ textContent: '' }),\n"
+                "    'cand-count': makeEl({}), 'cards-container': makeEl({})\n"
+                "  };\n"
+                "  const sampleCat = {\n"
+                "    roman_transit: [{ id: 'roman_transit_f146_gc', label: 'Roman Transits', url: 'mast://roman_wfi?mode=roman_transit', sector: 0, count_label: '0 cached visits (N_epochs >= 100 gate)', safe_targets_hint: 'Suggested safe Targets: 3-50 (N_epochs >= 100 gate, RAM < 3.50 GiB)' }],\n"
+                "    scan_progress: {}, new_releases_summary: { has_updates: false, synced_mode: 'roman_transit', modes: { roman_transit: { message: 'ok' } } }\n"
+                "  };\n"
+                "  let scanBody = null;\n"
+                "  const flush = () => new Promise(r => setTimeout(r, 20));\n"
+                "  const ctx = {\n"
+                "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
+                "    document: { body: makeEl({}), documentElement: makeEl({}), getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible', createElement: () => makeEl({ appendChild: function(c) { this.innerHTML += String((c && c.text) || ''); } }), createTextNode: (t) => ({ text: String(t || '') }), querySelector: () => null, querySelectorAll: () => [] },\n"
+                "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+                "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout, clearTimeout,\n"
+                "    fetch: (url, opts) => {\n"
+                "      if (url === '/api/catalog' || url === '/api/sync-catalog') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(sampleCat) });\n"
+                "      if (url === '/api/scan') { scanBody = JSON.parse(opts.body); return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('OK') }); }\n"
+                "      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) });\n"
+                "    },\n"
+                "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error, Object\n"
+                "  };\n"
+                "  ctx.window = ctx; vm.createContext(ctx);\n"
+                "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "  await flush();\n"
+                "  elems['scan-mode'].value = 'roman_transit'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['roman-mast-fields'].style.display !== '') throw new Error('roman-mast-fields must show in roman_transit');\n"
+                "  if (elems['ml-sampler'].disabled !== true) throw new Error('ml-sampler must stay disabled in roman_transit');\n"
+                "  if (elems['scan-offline-row'].style.display !== '') throw new Error('scan-offline-row must stay visible in roman_transit');\n"
+                "  if (!elems['targets-hint'].textContent.includes('N_epochs >= 100')) throw new Error('missing roman_transit hint');\n"
+                "  ctx.launchScan(); await flush();\n"
+                "  if (!scanBody || scanBody.mode !== 'roman_transit' || scanBody.filters !== 'F146' || scanBody.roman_max_mb !== 130) throw new Error('bad roman_transit payload: ' + JSON.stringify(scanBody));\n"
+                "  const liveCard = ctx.buildCandidateCardHtml({ target: 'ROMAN_LIVE_9001', ra: '266.4', dec: '-29.0', t0_days: '1.85', period_days: '4.25', depth: '0.009', duration_days: '0.16', sde: '28.5', scan_mode: 'roman_transit', decision: 'planet_candidate', image_path: 'permanent/roman/ROMAN_LIVE_9001.png', fits_path: 'permanent/roman/hlsp_exo_roman_live_9001.fits', hlsp_source: 'ROMAN' }, 'positive');\n"
+                "  if (!liveCard.includes('ROMAN MAST') || liveCard.includes('SIMULATED') || !liveCard.includes('Period (d)') || liveCard.includes('Timescale tE')) throw new Error('bad live roman_transit card: ' + liveCard);\n"
+                "  const simCard = ctx.buildCandidateCardHtml({ target: 'ROMAN_SIM_TRANSIT_001', ra: '266.4', dec: '-29.0', t0_days: '1.85', period_days: '4.25', depth: '0.009', duration_days: '0.16', sde: '28.5', scan_mode: 'roman_transit', decision: 'planet_candidate', image_path: 'permanent/simulated/ROMAN_SIM_TRANSIT_001.png', fits_path: 'permanent/simulated/hlsp_exo_roman_sim_transit_001.fits', hlsp_source: 'ROMAN_SIM' }, 'positive');\n"
+                "  if (!simCard.includes('SIMULATED') || simCard.includes('ROMAN MAST') || !simCard.includes('Period (d)') || simCard.includes('Timescale tE')) throw new Error('bad sim roman_transit card: ' + simCard);\n"
+                "  const customSimCard = ctx.buildCandidateCardHtml({ target: 'ROMAN_CUSTOM_OFF', ra: '266.4', dec: '-29.0', t0_days: '1.85', period_days: '4.25', depth: '0.009', duration_days: '0.16', sde: '12.0', scan_mode: 'roman_transit', is_simulated: true, decision: 'planet_candidate', image_path: 'temp/ROMAN_CUSTOM_OFF.png', fits_path: 'none.fits', hlsp_source: 'ROMAN' }, 'positive');\n"
+                "  if (!customSimCard.includes('SIMULATED') || customSimCard.includes('ROMAN MAST')) throw new Error('bad forced-sim roman_transit card: ' + customSimCard);\n"
+                "  ctx.buildCandidateCardHtml = null;\n"
+                "  ctx.renderCandidateCards([{ target: 'ROMAN_LIVE_9001', ra: '266.4', dec: '-29.0', t0_days: '1.85', period_days: '4.25', depth: '0.009', duration_days: '0.16', sde: '28.5', scan_mode: 'roman_transit', decision: 'planet_candidate', image_path: 'permanent/roman/ROMAN_LIVE_9001.png', fits_path: 'none.fits', hlsp_source: 'ROMAN' }]);\n"
+                "  if (!elems['cards-container'].innerHTML.includes('ROMAN MAST') || elems['cards-container'].innerHTML.includes('SIMULATED') || !elems['cards-container'].innerHTML.includes('Period (d)')) throw new Error('bad fallback live roman_transit card');\n"
+                "  ctx.renderCandidateCards([{ target: 'ROMAN_SIM_TRANSIT_001', ra: '266.4', dec: '-29.0', t0_days: '1.85', period_days: '4.25', depth: '0.009', duration_days: '0.16', sde: '28.5', scan_mode: 'roman_transit', decision: 'planet_candidate', image_path: 'permanent/simulated/ROMAN_SIM_TRANSIT_001.png', fits_path: 'none.fits', hlsp_source: 'ROMAN_SIM' }]);\n"
+                "  if (!elems['cards-container'].innerHTML.includes('SIMULATED') || elems['cards-container'].innerHTML.includes('ROMAN MAST') || !elems['cards-container'].innerHTML.includes('Period (d)')) throw new Error('bad fallback sim roman_transit card');\n"
+                "})().catch(e => { console.error(e); process.exit(1); });\n"
+            )
+            res_js = subprocess.run([node_bin, "-"], input=node_chk, capture_output=True, text=True)
+            self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
+
+    def test_custom_scan_mode_bottom_sheet_picker(self):
+        """Verify custom dark bottom-sheet mode picker preserves #scan-mode options, CSP, and sync."""
+        import json
+        import shutil
+        import subprocess
+        import re
+
+        html_path = os.path.join(BASE_DIR, "web", "index.html")
+        app_path = os.path.join(BASE_DIR, "web", "app.js")
+        sw_path = os.path.join(BASE_DIR, "web", "sw.js")
+        with open(html_path, "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(app_path, "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        with open(sw_path, "r", encoding="utf-8") as fs:
+            sw_src = fs.read()
+
+        # 1. Native <select id="scan-mode"> keeps both optgroups and all 8 option values intact
+        self.assertIn('<select id="scan-mode">', html_src)
+        self.assertIn('<optgroup label="Live Telescope Surveys (Online)">', html_src)
+        self.assertIn('<optgroup label="Offline / Local &amp; Saved">', html_src)
+        expected_modes = [
+            "roman_mast",
+            "roman_transit",
+            "ogle",
+            "sibling",
+            "sector",
+            "faint",
+            "microlensing",
+            "candidates",
+        ]
+        sel_block = html_src.split('<select id="scan-mode">', 1)[1].split("</select>", 1)[0]
+        found_opts = re.findall(r'<option value="([^"]+)">', sel_block)
+        self.assertEqual(found_opts, expected_modes)
+
+        # 2. Custom trigger button, inline dropdown directly below trigger, and no fixed overlay/scroll-lock
+        for req_id in (
+            'id="status-badge"',
+            'id="status-detail"',
+            'id="scan-mode-field"',
+            'id="scan-mode-trigger"',
+            'id="scan-mode-trigger-title"',
+            'id="scan-mode-trigger-sub"',
+            'id="scan-mode-trigger-pill"',
+            'id="scan-mode-sheet"',
+            'id="scan-mode-backdrop"',
+            'id="scan-mode-close"',
+            'id="scan-mode-list"',
+        ):
+            self.assertIn(req_id, html_src)
+        field_block = html_src.split('id="scan-mode-field"', 1)[1].split('id="roman-mast-fields"', 1)[0]
+        self.assertIn('id="scan-mode-trigger"', field_block)
+        self.assertIn('id="scan-mode-sheet"', field_block)
+        self.assertLess(field_block.index('id="scan-mode-trigger"'), field_block.index('id="scan-mode-sheet"'))
+        css_block = html_src.split("<style>", 1)[1].split("</style>", 1)[0]
+        mode_sheet_css = css_block.split(".mode-sheet {", 1)[1].split(".mode-option {", 1)[0]
+        self.assertNotIn("position: fixed", mode_sheet_css)
+        self.assertNotIn("position: sticky", mode_sheet_css)
+        self.assertNotIn("vh", mode_sheet_css)
+        self.assertNotIn("overflow: hidden", mode_sheet_css)
+        self.assertNotIn("body.sheet-open", css_block)
+        panel_css = mode_sheet_css.split(".mode-sheet-panel {", 1)[1].split("}", 1)[0]
+        self.assertIn("display: block;", panel_css)
+        self.assertIn("height: auto;", panel_css)
+        self.assertIn("max-height: none;", panel_css)
+        self.assertIn("overflow: visible;", panel_css)
+        self.assertNotIn("vh", panel_css)
+        self.assertNotIn("overflow: hidden", panel_css)
+        self.assertIn("display: none;", mode_sheet_css.split(".mode-sheet-backdrop {", 1)[1].split("}", 1)[0])
+        sheet_block = field_block.split('id="scan-mode-sheet"', 1)[1]
+        self.assertIn("Live Telescope Surveys (Online)", sheet_block)
+        self.assertIn("Offline / Local &amp; Saved", sheet_block)
+        found_sheet_vals = re.findall(r'data-mode-value="([^"]+)"', sheet_block)
+        self.assertEqual(found_sheet_vals, expected_modes)
+
+        # 3. Pure local HTML/CSS/JS (no external font/icon/CDN links) and sw.js shell intact
+        self.assertNotIn("fonts.googleapis.com", html_src)
+        self.assertNotIn("cdn.jsdelivr.net", html_src)
+        self.assertNotIn("cdnjs.cloudflare.com", html_src)
+        self.assertIn('"/index.html"', sw_src)
+        self.assertIn('"/app.js"', sw_src)
+
+        # 4. Node VM behavioral check: open/select/close/Escape/backdrop/programmatic sync
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            inline_js = html_src.split("<script>", 1)[1].split("</script>", 1)[0]
+            mode_arr_js = json.dumps(expected_modes)
+            node_chk = (
+                "const vm = require('vm');\n"
+                "(async () => {\n"
+                "  const store = {};\n"
+                "  const modes = " + mode_arr_js + ";\n"
+                "  function makeEl(extra) {\n"
+                "    const ls = {};\n"
+                "    const el = Object.assign({\n"
+                "      value: '', checked: false, disabled: false, hidden: false, tabIndex: 0,\n"
+                "      className: '', textContent: '', innerHTML: '', focused: 0,\n"
+                "      style: { display: '' }, options: [], attrs: {},\n"
+                "      addEventListener: (ev, fn) => { (ls[ev] = ls[ev] || []).push(fn); },\n"
+                "      dispatchEvent: (ev) => { const t = ev && ev.type ? ev.type : String(ev); (ls[t] || []).forEach(fn => fn(ev)); return true; },\n"
+                "      trigger: (evName, evObj) => { (ls[evName] || []).forEach(fn => fn(evObj || { type: evName, preventDefault: () => {} })); },\n"
+                "      setAttribute: function(k, v) { this.attrs[k] = String(v); if (k === 'hidden') this.hidden = true; },\n"
+                "      removeAttribute: function(k) { delete this.attrs[k]; if (k === 'hidden') this.hidden = false; },\n"
+                "      getAttribute: function(k) { return (k in this.attrs) ? this.attrs[k] : null; },\n"
+                "      appendChild: () => {},\n"
+                "      focus: function() { this.focused += 1; }\n"
+                "    }, extra || {});\n"
+                "    return el;\n"
+                "  }\n"
+                "  const optEls = modes.map((mv, idx) => makeEl({\n"
+                "    attrs: { 'data-mode-value': mv, 'aria-selected': idx === 0 ? 'true' : 'false' },\n"
+                "    className: idx === 0 ? 'mode-option is-active' : 'mode-option'\n"
+                "  }));\n"
+                "  const docLs = {};\n"
+                "  const fieldEl = makeEl({ contains: (t) => t === elems['scan-mode-trigger'] || t === elems['scan-mode-sheet'] || optEls.indexOf(t) >= 0 });\n"
+                "  const outsideEl = makeEl({});\n"
+                "  const elems = {\n"
+                "    'scan-mode-field': fieldEl,\n"
+                "    'scan-mode': makeEl({ value: 'roman_mast', options: modes.map(v => ({ value: v })) }),\n"
+                "    'scan-mode-label': makeEl({}),\n"
+                "    'scan-mode-trigger': makeEl({ attrs: { 'aria-expanded': 'false' } }),\n"
+                "    'scan-mode-trigger-title': makeEl({ textContent: '' }),\n"
+                "    'scan-mode-trigger-sub': makeEl({ textContent: '' }),\n"
+                "    'scan-mode-trigger-pill': makeEl({ textContent: '', className: '' }),\n"
+                "    'scan-mode-sheet': makeEl({ hidden: true, className: 'mode-sheet', style: { display: 'none' }, querySelectorAll: () => optEls }),\n"
+                "    'scan-mode-backdrop': makeEl({}),\n"
+                "    'scan-mode-close': makeEl({}),\n"
+                "    'candidate-type': makeEl({ value: 'ogle', options: [{ value: 'ogle' }, { value: 'tess' }, { value: 'simulated' }] }),\n"
+                "    'candidate-type-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'ml-sampler': makeEl({ value: 'emcee', disabled: false }),\n"
+                "    'ml-sampler-field': makeEl({ style: { display: '' } }),\n"
+                "    'roman-mast-fields': makeEl({ style: { display: 'none' } }),\n"
+                "    'roman-mast-summary': makeEl({ textContent: '' }),\n"
+                "    'roman-ra': makeEl({ value: '266.4168' }), 'roman-dec': makeEl({ value: '-29.0078' }),\n"
+                "    'roman-radius-arcmin': makeEl({ value: '30.0' }), 'roman-filters': makeEl({ value: 'F146' }),\n"
+                "    'roman-max-mb': makeEl({ value: '130.0' }), 'roman-cache-dir': makeEl({ value: '/tmp/roman_live_15/roman_cache' }),\n"
+                "    'roman-download': makeEl({ checked: true }),\n"
+                "    'target-filter': makeEl({ value: '' }), 'target-filter-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'custom-url-field': makeEl({ style: { display: '' } }), 'scan-offline-row': makeEl({ style: { display: '' } }),\n"
+                "    'active-mast-url': makeEl({ textContent: '' }), 'datasetSelect': makeEl({ value: '', options: [] }),\n"
+                "    'dataset-count': makeEl({ textContent: '' }), 'targets-hint': makeEl({ textContent: '' }),\n"
+                "    'sync-status': makeEl({ textContent: '' }), 'attached-url': makeEl({ value: '' }),\n"
+                "    'scan-offset': makeEl({ value: '0' }), 'scan-targets': makeEl({ value: '15' }),\n"
+                "    'scan-order': makeEl({ value: 'reverse' }), 'scan-offline': makeEl({ checked: false }),\n"
+                "    'scan-skip-scanned': makeEl({ checked: true }), 'custom-url': makeEl({ value: '' }),\n"
+                "    'run-scan-btn': makeEl({}), 'worker-log': makeEl({ textContent: '' }),\n"
+                "    'cand-count': makeEl({}), 'cards-container': makeEl({})\n"
+                "  };\n"
+                "  let changeCount = 0;\n"
+                "  elems['scan-mode'].addEventListener('change', () => { changeCount += 1; });\n"
+                "  const bodyEl = makeEl({});\n"
+                "  const ctx = {\n"
+                "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
+                "    Event: function(t) { this.type = t; },\n"
+                "    document: {\n"
+                "      body: bodyEl, documentElement: makeEl({}), visibilityState: 'visible',\n"
+                "      getElementById: (id) => elems[id] || null,\n"
+                "      addEventListener: (ev, fn) => { (docLs[ev] = docLs[ev] || []).push(fn); },\n"
+                "      createElement: () => makeEl({}), createTextNode: (t) => ({ text: String(t || '') }),\n"
+                "      querySelector: () => null, querySelectorAll: () => optEls\n"
+                "    },\n"
+                "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+                "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout, clearTimeout,\n"
+                "    fetch: () => Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) }),\n"
+                "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error, Object\n"
+                "  };\n"
+                "  ctx.window = ctx; vm.createContext(ctx);\n"
+                "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "  if (!elems['scan-mode'].className.includes('sr-only-select')) throw new Error('native select must be hidden with sr-only-select');\n"
+                "  if (elems['scan-mode'].tabIndex !== -1 || elems['scan-mode'].getAttribute('aria-hidden') !== 'true') throw new Error('native select must be removed from tab order and AT');\n"
+                "  if (elems['scan-mode-trigger-title'].textContent !== 'Roman WFI Microlensing') throw new Error('bad initial title');\n"
+                "  if (elems['scan-mode-trigger-pill'].textContent !== 'LIVE') throw new Error('bad initial pill');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  if (elems['scan-mode-sheet'].hidden !== false || !elems['scan-mode-sheet'].className.includes('is-open')) throw new Error('sheet did not open');\n"
+                "  if (elems['scan-mode-trigger'].getAttribute('aria-expanded') !== 'true') throw new Error('aria-expanded must be true when open');\n"
+                "  if (bodyEl.className.includes('sheet-open')) throw new Error('body scroll must NOT lock for inline dropdown');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  if (elems['scan-mode-sheet'].hidden !== true || elems['scan-mode-trigger'].getAttribute('aria-expanded') !== 'false') throw new Error('second trigger click must toggle closed');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  if (elems['scan-mode-sheet'].hidden !== false) throw new Error('third trigger click must re-open');\n"
+                "  const trIdx = modes.indexOf('roman_transit');\n"
+                "  optEls[trIdx].trigger('click');\n"
+                "  if (elems['scan-mode'].value !== 'roman_transit') throw new Error('clicking row must update #scan-mode.value');\n"
+                "  if (changeCount < 1) throw new Error('clicking row must dispatch change event');\n"
+                "  if (elems['scan-mode-trigger-title'].textContent !== 'Roman WFI Transits') throw new Error('trigger title did not sync');\n"
+                "  if (elems['scan-mode-trigger-pill'].textContent !== 'LIVE') throw new Error('trigger pill must be LIVE');\n"
+                "  if (optEls[trIdx].getAttribute('aria-selected') !== 'true' || !optEls[trIdx].className.includes('is-active')) throw new Error('selected row not highlighted');\n"
+                "  if (optEls[0].getAttribute('aria-selected') !== 'false') throw new Error('old row stayed selected');\n"
+                "  if (elems['scan-mode-sheet'].hidden !== true || elems['scan-mode-trigger'].getAttribute('aria-expanded') !== 'false') throw new Error('sheet must close after selection');\n"
+                "  if (elems['scan-mode-trigger'].focused < 1) throw new Error('focus must return to trigger');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  optEls[modes.indexOf('microlensing')].trigger('click');\n"
+                "  if (elems['scan-mode-trigger-pill'].textContent !== 'OFFLINE' || !elems['scan-mode-trigger-pill'].className.includes('mode-pill-offline')) throw new Error('offline pill missing');\n"
+                "  elems['scan-mode'].value = 'ogle';\n"
+                "  if (elems['scan-mode-trigger-title'].textContent !== 'OGLE Bulge Microlensing' || elems['scan-mode-trigger-pill'].textContent !== 'LIVE') throw new Error('direct programmatic .value assignment must sync trigger');\n"
+                "  if (optEls[modes.indexOf('ogle')].getAttribute('aria-selected') !== 'true') throw new Error('direct programmatic .value assignment must highlight row');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  (docLs['click'] || []).forEach(fn => fn({ target: elems['scan-mode-sheet'] }));\n"
+                "  if (elems['scan-mode-sheet'].hidden !== false) throw new Error('inside click must keep dropdown open');\n"
+                "  (docLs['click'] || []).forEach(fn => fn({ target: outsideEl }));\n"
+                "  if (elems['scan-mode-sheet'].hidden !== true) throw new Error('outside click must close dropdown');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  (docLs['keydown'] || []).forEach(fn => fn({ key: 'Escape', preventDefault: () => {} }));\n"
+                "  if (elems['scan-mode-sheet'].hidden !== true) throw new Error('Escape key must close dropdown');\n"
+                "  elems['scan-mode-trigger'].trigger('click');\n"
+                "  elems['scan-mode-close'].trigger('click');\n"
+                "  if (elems['scan-mode-sheet'].hidden !== true) throw new Error('close button must close dropdown');\n"
+                "})().catch(e => { console.error(e); process.exit(1); });\n"
+            )
+            res_js = subprocess.run([node_bin, "-"], input=node_chk, capture_output=True, text=True)
+            self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
 
 
 if __name__ == "__main__":

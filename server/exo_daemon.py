@@ -1620,7 +1620,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
 
     def _validate_and_resolve_scan(self, params):
         raw_mode = str(params.get("mode", ["sibling"])[0]).strip()
-        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle", "candidates", "roman_mast"):
+        if raw_mode not in ("sibling", "sector", "faint", "microlensing", "ogle", "candidates", "roman_mast", "roman_transit"):
             return None, ("Error: Unsupported discovery mode: " + raw_mode + "\n")
 
         raw_sampler = str(params.get("ml_sampler", ["emcee"])[0]).strip().lower()
@@ -1670,7 +1670,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
             scan_targets = 15
 
         scan_sector = 108
-        if (not use_offline) and (len(custom_url) == 0) and (raw_mode not in ("candidates", "roman_mast")):
+        if (not use_offline) and (len(custom_url) == 0) and (raw_mode not in ("candidates", "roman_mast", "roman_transit")):
             catalog_data = catalog_index.discover_live_catalog_options(
                 CATALOG_CACHE_FILE,
                 force_refresh=False,
@@ -1756,7 +1756,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
         raw_roman_cache_dir = str(params.get("roman_cache_dir", [""])[0]).strip()
         download_roman = False
 
-        if raw_mode == "roman_mast":
+        if raw_mode in ("roman_mast", "roman_transit"):
             if len(raw_ra) == 0:
                 raw_ra = str(catalog_index.ROMAN_MAST_DEFAULT_RA)
             if len(raw_dec) == 0:
@@ -1920,7 +1920,7 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "dataset_label": resolved["dataset_label"],
             "status": "running"
         }
-        if resolved["mode"] == "roman_mast":
+        if resolved["mode"] in ("roman_mast", "roman_transit"):
             state_payload["roman_ra"] = float(resolved["ra"])
             state_payload["roman_dec"] = float(resolved["dec"])
             state_payload["roman_radius_arcmin"] = float(resolved["radius_arcmin"])

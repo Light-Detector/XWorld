@@ -1194,14 +1194,17 @@ def save_transit_fits_table(
 
     # Step 2: Populate Primary HDU metadata
     primary_hdu = fits.PrimaryHDU()
-    primary_hdu.header["TELESCOP"] = "TESS"
-    primary_hdu.header["CREATOR"] = "ExoHunter Scientific Pipeline"
-
-    # Step 3: Populate required TESS scientific header cards
     if header_cards is not None:
         cards = header_cards
     else:
         cards = {}
+    tel_raw = cards.get("TELESCOP", "TESS")
+    if tel_raw is None or str(tel_raw).strip() == "":
+        tel_raw = "TESS"
+    primary_hdu.header["TELESCOP"] = safe_fits_card(tel_raw)
+    primary_hdu.header["CREATOR"] = "ExoHunter Scientific Pipeline"
+
+    # Step 3: Populate required TESS scientific header cards
     tess_keys = [
         "TICID",
         "SECTOR",
@@ -1250,7 +1253,7 @@ def save_transit_fits_table(
         if key in ("RA_OBJ", "DEC_OBJ", "TEFF", "RAD", "TICID", "SECTOR", "HLSPSRC"):
             primary_hdu.header[key] = safe_val
 
-    for opt_key in ("SCANMODE", "MISSION", "SIMULAT"):
+    for opt_key in ("SCANMODE", "MISSION", "SIMULAT", "BLENDRAT"):
         if opt_key in cards and cards[opt_key] is not None and str(cards[opt_key]).strip() != "":
             opt_val = cards[opt_key]
             if not isinstance(opt_val, bool):

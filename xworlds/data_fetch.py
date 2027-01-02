@@ -6279,4 +6279,219 @@ def build_roman_multivisit_lightcurves(
     return lightcurves
 
 
+# Roman GBTDS synthetic transit benchmark defaults (15-min cadence, 72-day season)
+ROMAN_GBDTS_DEFAULT_CADENCE_MIN = 15.0
+ROMAN_GBDTS_DEFAULT_SEASON_DAYS = 72.0
+ROMAN_GBDTS_MAX_SEASON_DAYS = 72.0
+ROMAN_GBDTS_MAX_POINTS = 10000
+ROMAN_GBDTS_CASES = ("planet", "odd_even_eb", "blended_bulge")
+
+
+def _inject_trapezoid_transit(t_arr, flux_arr, period_d, t0_d, dur_d, depth_even, depth_odd=None):
+    """Subtract periodic trapezoidal transits with optional alternating odd/even depths."""
+    if period_d <= config.TOLERANCE_ZERO or dur_d <= config.TOLERANCE_ZERO:
+        return
+    if depth_odd is None:
+        d_odd = float(depth_even)
+    else:
+        d_odd = float(depth_odd)
+    d_even = float(depth_even)
+
+    transit_num = np.round((t_arr - t0_d) / period_d)
+    phase_offset = np.abs(t_arr - (t0_d + (transit_num * period_d)))
+    half_dur = 0.5 * dur_d
+    core_half = 0.25 * dur_d
+    wing_span = half_dur - core_half
+
+    is_even = (np.mod(transit_num, 2.0) == 0.0)
+    depth_vec = np.where(is_even, d_even, d_odd)
+
+    core_mask = (phase_offset <= core_half)
+    wing_mask = (phase_offset > core_half) & (phase_offset <= half_dur)
+    flux_arr[core_mask] = flux_arr[core_mask] - depth_vec[core_mask]
+    if wing_span > config.TOLERANCE_ZERO:
+        wing_frac = (half_dur - phase_offset[wing_mask]) / wing_span
+        flux_arr[wing_mask] = flux_arr[wing_mask] - (depth_vec[wing_mask] * wing_frac)
+
+
+# ---------------------------------------------------------------------
+# NAME: Deterministic Low-RAM Roman GBTDS Synthetic Transit Generator
+# FORMULA: F_obs(t) = (F_star(t) + g) / (1 + g),  g = F_blend / F_star
+# WHAT IT DOES: Synthesizes 15-min, up to 72-day Roman WFI transit light curves
+# HOW IT HELPS: Tests planet, odd-even EB, and crowded bulge blend vetting offline
+# QUANTITIES:
+#   case            : "planet", "odd_even_eb", or "blended_bulge" (string)
+#   seed            : Deterministic NumPy RNG seed (int)
+#   season_days     : Season length capped at 72.0 days (float, d)
+#   cadence_minutes : Sampling cadence >= 1.0 minute (float, min)
+#   blend_ratio     : Optional flux blend ratio g = F_blend / F_star (float >= 0)
+#   max_points      : Hard epoch cap protecting mobile PRoot RAM (int)
+# ---------------------------------------------------------------------
+def generate_roman_gbtds_transit_lightcurve(
+    case="planet",
+    seed=42,
+    season_days=ROMAN_GBDTS_DEFAULT_SEASON_DAYS,
+    cadence_minutes=ROMAN_GBDTS_DEFAULT_CADENCE_MIN,
+    blend_ratio=None,
+    max_points=ROMAN_GBDTS_MAX_POINTS
+):
+    case_key = str(case or "planet").strip().lower()
+    if case_key in ("eb", "eclipsing_binary", "odd_even"):
+        case_key = "odd_even_eb"
+    elif case_key in ("blend", "blended", "bulge_blend", "crowded"):
+        case_key = "blended_bulge"
+    elif case_key not in ROMAN_GBDTS_CASES:
+        raise ValueError("Unsupported Roman GBTDS synthetic case: " + str(case))
+
+    safe_season = float(season_days)
+    if (not math.isfinite(safe_season)) or safe_season <= 0.0:
+        raise ValueError("season_days must be finite and positive.")
+    if safe_season > ROMAN_GBDTS_MAX_SEASON_DAYS:
+        safe_season = ROMAN_GBDTS_MAX_SEASON_DAYS
+
+    safe_cadence = float(cadence_minutes)
+    if (not math.isfinite(safe_cadence)) or safe_cadence < 1.0:
+        raise ValueError("cadence_minutes must be finite and >= 1.0.")
+
+    safe_cap = max(100, min(ROMAN_GBDTS_MAX_POINTS, int(max_points)))
+    dt_days = safe_cadence / 1440.0
+    n_points = int(round(safe_season / dt_days))
+    if n_points < 100:
+        n_points = 100
+    if n_points > safe_cap:
+        n_points = safe_cap
+        safe_season = float(n_points) * dt_days
+
+    rng = np.random.default_rng(int(seed))
+    t_arr = np.linspace(0.0, safe_season, n_points, endpoint=False, dtype=np.float64)
+    f_star = np.ones(n_points, dtype=np.float64)
+    noise_rms = 0.0010
+
+    # Gentle low-frequency baseline drift mimicking Roman thermal/stellar variation
+    drift_amp = 0.0006
+    drift_period = 23.0
+    drift = drift_amp * np.sin((2.0 * math.pi * t_arr) / drift_period)
+    f_star = f_star + drift
+
+    mom_c1 = None
+    mom_c2 = None
+    if case_key == "planet":
+        p_inj = 4.25
+        t0_inj = 1.85
+        dur_inj = 0.16
+        depth_true = 0.0090
+        depth_odd_true = 0.0090
+        default_g = 0.0
+        ra_deg = 266.4168
+        dec_deg = -29.0078
+        teff_k = 5600.0
+        rstar_rsun = 1.0
+        _inject_trapezoid_transit(t_arr, f_star, p_inj, t0_inj, dur_inj, depth_true, depth_odd_true)
+    elif case_key == "odd_even_eb":
+        # Ratio 0.0115 / 0.0220 = 0.523 sits cleanly between sqrt(2)-1 (0.414) and 0.65,
+        # so BLS locks onto P=3.10 d while odd-even rejects it as an eclipsing binary.
+        p_inj = 3.10
+        t0_inj = 1.40
+        dur_inj = 0.18
+        depth_true = 0.0220
+        depth_odd_true = 0.0115
+        default_g = 0.0
+        ra_deg = 266.4521
+        dec_deg = -29.0245
+        teff_k = 5950.0
+        rstar_rsun = 1.0
+        _inject_trapezoid_transit(t_arr, f_star, p_inj, t0_inj, dur_inj, depth_true, depth_odd_true)
+    else:
+        p_inj = 3.85
+        t0_inj = 2.10
+        dur_inj = 0.17
+        depth_true = 0.0800
+        depth_odd_true = 0.0800
+        default_g = 3.0
+        ra_deg = 266.3894
+        dec_deg = -28.9912
+        teff_k = 5200.0
+        rstar_rsun = 1.0
+        _inject_trapezoid_transit(t_arr, f_star, p_inj, t0_inj, dur_inj, depth_true, depth_odd_true)
+
+    if blend_ratio is None:
+        g_val = float(default_g)
+    else:
+        g_val = float(blend_ratio)
+        if (not math.isfinite(g_val)) or g_val < 0.0:
+            raise ValueError("blend_ratio g = F_blend / F_star must be finite and >= 0.0.")
+
+    # Apply exact flux dilution F_obs = (F_star + g * F_star_0) / (1 + g)
+    f_obs = (f_star + g_val) / (1.0 + g_val)
+    noise = rng.normal(0.0, noise_rms, n_points)
+    f_obs = f_obs + noise
+    err_arr = np.full(n_points, noise_rms, dtype=np.float64)
+    depth_obs = depth_true / (1.0 + g_val)
+
+    # For crowded bulge blend, compute center-of-light centroid shift from a neighbor at 1.5 px
+    if case_key == "blended_bulge" and g_val > 0.0:
+        neighbor_dx = 1.5
+        neighbor_dy = 0.6
+        c_noise_px = 0.004
+        # Star flux without drift (relative to unit baseline) drives true center of light
+        f_star_rel = np.ones(n_points, dtype=np.float64)
+        _inject_trapezoid_transit(t_arr, f_star_rel, p_inj, t0_inj, dur_inj, depth_true, depth_odd_true)
+        total_rel = np.maximum(f_star_rel + g_val, 1e-6)
+        mom_c1 = 100.0 + ((g_val * neighbor_dx) / total_rel) + rng.normal(0.0, c_noise_px, n_points)
+        mom_c2 = 100.0 + ((g_val * neighbor_dy) / total_rel) + rng.normal(0.0, c_noise_px, n_points)
+
+    meta = {
+        "source": "roman_gbtds_synthetic",
+        "case": case_key,
+        "ra": ra_deg,
+        "dec": dec_deg,
+        "teff": teff_k,
+        "rstar": rstar_rsun,
+        "sector": 0,
+        "ticid": 0,
+        "telescop": "ROMAN",
+        "hlsp_source": "ROMAN_SIM",
+        "is_simulated": True,
+        "cadence_minutes": safe_cadence,
+        "season_days": safe_season,
+        "n_points": int(n_points),
+        "period_injected_d": p_inj,
+        "t0_injected_d": t0_inj,
+        "duration_injected_d": dur_inj,
+        "depth_true": depth_true,
+        "depth_odd_true": depth_odd_true,
+        "depth_observed": depth_obs,
+        "blend_ratio": g_val,
+        "mom_centr1": mom_c1,
+        "mom_centr2": mom_c2,
+    }
+    return t_arr, f_obs, err_arr, meta
+
+
+def generate_roman_gbtds_benchmark_suite(
+    count=3,
+    seed=42,
+    season_days=ROMAN_GBDTS_DEFAULT_SEASON_DAYS,
+    cadence_minutes=ROMAN_GBDTS_DEFAULT_CADENCE_MIN,
+    max_points=ROMAN_GBDTS_MAX_POINTS
+):
+    """Build deterministic Roman GBTDS synthetic transit test cases cycling planet, odd-even EB, and bulge blend."""
+    safe_count = max(1, min(50, int(count)))
+    suite = []
+    idx = 0
+    while idx < safe_count:
+        case_name = ROMAN_GBDTS_CASES[idx % len(ROMAN_GBDTS_CASES)]
+        event_id = "ROMAN_SIM_TRANSIT_" + str(idx + 1).zfill(3)
+        t_arr, f_arr, e_arr, meta = generate_roman_gbtds_transit_lightcurve(
+            case=case_name,
+            seed=(int(seed) + idx),
+            season_days=season_days,
+            cadence_minutes=cadence_minutes,
+            max_points=max_points
+        )
+        suite.append((event_id, t_arr, f_arr, e_arr, meta))
+        idx = idx + 1
+    return suite
+
+
 load_persisted_doh_url()

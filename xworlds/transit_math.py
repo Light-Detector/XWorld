@@ -40,6 +40,7 @@ FLATNESS_SNR_MIN = 1.5
 FLATNESS_ASYM_MIN = 1.8
 MONO_ERR_RATIO_MAX = 1.6
 MONO_BRIGHT_SIGMA_MAX = 4.0
+ROMAN_MIN_EPOCHS = 100
 CAUSTIC_DCHI2_MIN = 500.0
 CAUSTIC_RUN_POINTS_MIN = 5
 
@@ -2267,3 +2268,29 @@ def detect_caustic_anomaly(t, f, err, pspl_params):
         is_anomaly = False
 
     return delta_chi2, max_sigma, run_points, is_anomaly, residuals
+
+
+# ---------------------------------------------------------------------
+# NAME: Roman Transit Minimum Epoch Gate
+# FORMULA: passes = (N_finite_epochs >= min_epochs)
+# WHAT IT DOES: Counts finite timestamps and checks minimum epoch threshold
+# HOW IT HELPS: Prevents periodic BLS runs on sparse Roman WFI skycell curves
+# QUANTITIES:
+#   t_arr      : Observed timestamp array (NumPy 1D array or sequence, d)
+#   min_epochs : Required finite epoch count (integer, default=ROMAN_MIN_EPOCHS)
+#   passes     : True when finite epoch count meets or exceeds threshold (bool)
+#   n_epochs   : Count of finite timestamp entries (integer)
+# ---------------------------------------------------------------------
+def check_min_epoch_gate(t_arr, min_epochs=None):
+    if min_epochs is None:
+        req_epochs = int(ROMAN_MIN_EPOCHS)
+    else:
+        req_epochs = max(1, int(min_epochs))
+    if t_arr is None:
+        return False, 0
+    arr = np.asarray(t_arr, dtype=np.float64)
+    if arr.size == 0:
+        return False, 0
+    n_epochs = int(np.sum(np.isfinite(arr)))
+    passes = (n_epochs >= req_epochs)
+    return passes, n_epochs

@@ -15,7 +15,7 @@
       color: #c9d1d9;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       margin: 0;
-      padding: 12px;
+      padding: 10px 10px 18px;
       line-height: 1.4;
     }
     .container {
@@ -24,26 +24,322 @@
     }
     h1 {
       color: #58a6ff;
-      font-size: 20px;
-      margin: 0 0 4px 0;
+      font-size: 18px;
+      letter-spacing: -0.01em;
+      margin: 0 0 6px 0;
+      line-height: 1.25;
     }
     .subtitle {
       color: #8b949e;
-      font-size: 13px;
-      margin: 0 0 12px 0;
+      font-size: 12px;
+      margin: 0 0 10px 0;
+    }
+    .status-bar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      line-height: 1.3;
+    }
+    .status-bar #status-detail {
+      font-size: 11.5px;
+      color: #8b949e;
+      min-width: 0;
+      word-break: break-word;
     }
     .badge {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
       padding: 2px 8px;
-      border-radius: 10px;
+      border-radius: 999px;
       background: #238636;
       color: #ffffff;
-      font-size: 11px;
+      font-size: 10px;
       font-weight: 700;
-      margin-right: 6px;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+      flex-shrink: 0;
+      margin-right: 0;
     }
     .badge-running { background: #d29922; color: #0d1117; }
     .badge-stopped { background: #da3633; color: #ffffff; }
+    .sr-only-select {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+      pointer-events: none;
+    }
+    .mode-trigger {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      min-height: 52px;
+      padding: 9px 11px;
+      background: #0d1117;
+      color: #f0f6fc;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      cursor: pointer;
+      text-align: left;
+      font-family: inherit;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .mode-trigger:hover,
+    .mode-trigger:focus-visible,
+    .mode-trigger[aria-expanded="true"] {
+      border-color: #58a6ff;
+      background: #101722;
+      outline: none;
+    }
+    .mode-trigger:active {
+      background: #161f2c;
+    }
+    .mode-trigger-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .mode-trigger-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: #f0f6fc;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mode-trigger-sub {
+      font-size: 11px;
+      color: #8b949e;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mode-trigger-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .mode-chevron {
+      width: 16px;
+      height: 16px;
+      color: #8b949e;
+      flex-shrink: 0;
+      transition: transform 0.18s ease, color 0.15s ease;
+    }
+    .mode-trigger[aria-expanded="true"] .mode-chevron {
+      transform: rotate(180deg);
+      color: #58a6ff;
+    }
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2px 6px;
+      border-radius: 999px;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      line-height: 1.1;
+      white-space: nowrap;
+      text-transform: uppercase;
+      border: 1px solid transparent;
+    }
+    .mode-pill-live {
+      background: #2386362e;
+      color: #3fb950;
+      border-color: #238636;
+    }
+    .mode-pill-offline {
+      background: #d2992226;
+      color: #e3b341;
+      border-color: #9e6a03;
+    }
+    .mode-pill-lensing {
+      background: #0e74902e;
+      color: #56d4dd;
+      border-color: #0e7490;
+    }
+    .mode-pill-transit {
+      background: #1f6feb2e;
+      color: #79c0ff;
+      border-color: #1f6feb;
+    }
+    .mode-pill-saved {
+      background: #6e40c92e;
+      color: #d2a8ff;
+      border-color: #6e40c9;
+    }
+    .mode-sheet {
+      display: none;
+      margin-top: 8px;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+    }
+    .mode-sheet.is-open {
+      display: block;
+    }
+    .mode-sheet-backdrop {
+      display: none;
+    }
+    .mode-sheet-panel {
+      display: block;
+      width: 100%;
+      height: auto;
+      max-height: none;
+      overflow: visible;
+      background: #161b22;
+    }
+    .mode-sheet-header {
+      display: block;
+      background: #161b22;
+      border-bottom: 1px solid #21262d;
+      padding: 8px 11px;
+    }
+    .mode-sheet-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .mode-sheet-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 0;
+    }
+    .mode-sheet-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      cursor: pointer;
+      padding: 0;
+      flex-shrink: 0;
+    }
+    .mode-sheet-close:active,
+    .mode-sheet-close:focus-visible {
+      border-color: #58a6ff;
+      color: #f0f6fc;
+      outline: none;
+    }
+    .mode-sheet-body {
+      display: block;
+      padding: 8px 10px 10px;
+      overflow: visible;
+    }
+    .mode-group-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: #8b949e;
+      margin: 8px 2px 6px 2px;
+    }
+    .mode-group-label:first-child {
+      margin-top: 2px;
+    }
+    .mode-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 9px 11px;
+      margin: 0 0 6px 0;
+      background: #0d1117;
+      color: #f0f6fc;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      text-align: left;
+      cursor: pointer;
+      font-family: inherit;
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .mode-option:last-child {
+      margin-bottom: 4px;
+    }
+    .mode-option:hover,
+    .mode-option:focus-visible {
+      border-color: #58a6ff;
+      background: #111926;
+      outline: none;
+    }
+    .mode-option.is-active {
+      background: #122136;
+      border-color: #58a6ff;
+      box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.3);
+    }
+    .mode-option-main {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .mode-option-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #f0f6fc;
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mode-option-sub {
+      font-size: 11px;
+      color: #8b949e;
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mode-option-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .mode-option-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .mode-option-check {
+      width: 16px;
+      height: 16px;
+      color: #58a6ff;
+      opacity: 0;
+      flex-shrink: 0;
+    }
+    .mode-option.is-active .mode-option-check {
+      opacity: 1;
+    }
+    @media (max-width: 420px) {
+      .panel { padding: 10px; }
+      .mode-option { padding: 8px 10px; gap: 8px; }
+      .mode-option-badges { flex-direction: column; align-items: flex-end; gap: 3px; }
+      .mode-trigger { padding: 8px 10px; }
+    }
     .panel {
       background: #161b22;
       border: 1px solid #30363d;
@@ -509,18 +805,19 @@
 <body>
   <div class="container">
     <h1>XWorlds Discovery Center</h1>
-    <p class="subtitle">
+    <p class="subtitle status-bar">
       <span id="status-badge" class="badge">STATUS: IDLE</span>
       <span id="status-detail">Transit &amp; Microlensing Pipeline</span>
     </p>
 
     <div class="panel" id="control-panel">
       <h2 class="panel-title">Control Center</h2>
-      <div class="field">
-        <label for="scan-mode">Discovery Mode</label>
+      <div class="field" id="scan-mode-field">
+        <label for="scan-mode" id="scan-mode-label">Discovery Mode</label>
         <select id="scan-mode">
           <optgroup label="Live Telescope Surveys (Online)">
             <option value="roman_mast">Live Roman WFI Microlensing (MAST)</option>
+            <option value="roman_transit">Live Roman WFI Transits (MAST)</option>
             <option value="ogle">Live OGLE Bulge Microlensing (EWS)</option>
             <option value="sibling">TESS TOIs — Sibling Hunter (MAST)</option>
             <option value="sector">TESS Sectors — Manifest Slicer (MAST)</option>
@@ -531,6 +828,158 @@
             <option value="candidates">Saved Candidates (Local Re-Vet / Demo)</option>
           </optgroup>
         </select>
+        <button id="scan-mode-trigger" class="mode-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="scan-mode-sheet">
+          <span class="mode-trigger-main">
+            <span id="scan-mode-trigger-title" class="mode-trigger-title">Roman WFI Microlensing</span>
+            <span id="scan-mode-trigger-sub" class="mode-trigger-sub">Roman WFI &bull; MAST Microlensing</span>
+          </span>
+          <span class="mode-trigger-meta">
+            <span id="scan-mode-trigger-pill" class="mode-pill mode-pill-live">LIVE</span>
+            <svg class="mode-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+          </span>
+        </button>
+        <div id="scan-mode-sheet" class="mode-sheet" role="region" aria-labelledby="scan-mode-sheet-title" hidden>
+          <div id="scan-mode-backdrop" class="mode-sheet-backdrop" style="display:none"></div>
+          <div class="mode-sheet-panel">
+            <div class="mode-sheet-header">
+              <div class="mode-sheet-title-row">
+                <h3 id="scan-mode-sheet-title" class="mode-sheet-title">Select Discovery Mode</h3>
+                <button id="scan-mode-close" class="mode-sheet-close" type="button" aria-label="Close mode picker">
+                  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div id="scan-mode-list" class="mode-sheet-body" role="listbox" aria-labelledby="scan-mode-sheet-title">
+              <div class="mode-group-label" data-group="live">Live Telescope Surveys (Online)</div>
+              <button type="button" class="mode-option is-active" role="option" aria-selected="true" data-mode-value="roman_mast">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">Roman WFI Microlensing</span>
+                  <span class="mode-option-sub">Roman WFI &bull; MAST Microlensing</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-live">LIVE</span>
+                    <span class="mode-pill mode-pill-lensing">LENSING</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="roman_transit">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">Roman WFI Transits</span>
+                  <span class="mode-option-sub">Roman WFI &bull; MAST Transits</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-live">LIVE</span>
+                    <span class="mode-pill mode-pill-transit">TRANSIT</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="ogle">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">OGLE Bulge Microlensing</span>
+                  <span class="mode-option-sub">OGLE EWS &bull; Bulge Microlensing</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-live">LIVE</span>
+                    <span class="mode-pill mode-pill-lensing">LENSING</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="sibling">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">TESS TOI Sibling Hunter</span>
+                  <span class="mode-option-sub">TESS TOIs &bull; Sibling Hunter</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-live">LIVE</span>
+                    <span class="mode-pill mode-pill-transit">TRANSIT</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="sector">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">TESS Sector Manifest</span>
+                  <span class="mode-option-sub">TESS Sectors &bull; Manifest Slicer</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-live">LIVE</span>
+                    <span class="mode-pill mode-pill-transit">TRANSIT</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="faint">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">TESS Faint HLSP</span>
+                  <span class="mode-option-sub">QLP / TGLC &bull; 1D Light Curves</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-live">LIVE</span>
+                    <span class="mode-pill mode-pill-transit">TRANSIT</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+
+              <div class="mode-group-label" data-group="offline">Offline / Local &amp; Saved</div>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="microlensing">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">Roman VBBL Benchmark</span>
+                  <span class="mode-option-sub">Local Synthetic &bull; VBBL Lensing</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-offline">OFFLINE</span>
+                    <span class="mode-pill mode-pill-lensing">LENSING</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+              <button type="button" class="mode-option" role="option" aria-selected="false" data-mode-value="candidates">
+                <span class="mode-option-main">
+                  <span class="mode-option-title">Saved Candidates Archive</span>
+                  <span class="mode-option-sub">Local Re-Vet &bull; Permanent Exports</span>
+                </span>
+                <span class="mode-option-right">
+                  <span class="mode-option-badges">
+                    <span class="mode-pill mode-pill-offline">OFFLINE</span>
+                    <span class="mode-pill mode-pill-saved">SAVED</span>
+                  </span>
+                  <svg class="mode-option-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <path d="M3.2 8.4l3 3 6.6-6.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <details class="roman-box control-drawer" id="roman-mast-fields" style="display:none">
@@ -779,6 +1228,7 @@
       if (mVal === "sibling") { return "exofop_all_tois"; }
       if (mVal === "microlensing") { return "roman_vbbl_bench"; }
       if (mVal === "roman_mast") { return "roman_mast_f146_gc"; }
+      if (mVal === "roman_transit") { return "roman_transit_f146_gc"; }
       if (mVal === "ogle") { return "ogle_live_2026"; }
       if (mVal === "candidates") { return "saved_candidates"; }
       if (mVal === "faint") { return "qlp_104"; }
@@ -836,6 +1286,7 @@
 
     function getFallbackTargetsHint(curMode) {
       if (curMode === "roman_mast") { return "Suggested safe Targets: 15-50 (bounded 130 MB cache, RAM < 3.50 GiB)"; }
+      if (curMode === "roman_transit") { return "Suggested safe Targets: 3-50 (N_epochs >= 100 gate, RAM < 3.50 GiB)"; }
       if (curMode === "microlensing") { return "Suggested safe Targets: 5-15 (synthetic, RAM < 3.50 GiB)"; }
       if (curMode === "ogle") { return "Suggested safe Targets: 10-25 (emcee) or 5-10 (dynesty), RAM < 3.50 GiB"; }
       if (curMode === "candidates") { return "Suggested safe Targets: 5-20 (dynesty) or 15-50 (emcee), RAM < 3.50 GiB"; }
@@ -858,6 +1309,8 @@
           countText = "Synthetic (generated on demand)";
         } else if (curMode === "roman_mast") {
           countText = "Live MAST query on launch (click Sync Releases to check cache)";
+        } else if (curMode === "roman_transit") {
+          countText = "Live MAST query (N_epochs >= 100 gate; offline: 3-case 72d GBTDS)";
         } else if (curMode === "candidates") {
           countText = "Local saved FITS archive";
         } else {
@@ -952,7 +1405,7 @@
       }
       var romanField = document.getElementById("roman-mast-fields");
       if (romanField && romanField.style) {
-        romanField.style.display = (curMode === "roman_mast") ? "" : "none";
+        romanField.style.display = (curMode === "roman_mast" || curMode === "roman_transit") ? "" : "none";
       }
       var filterField = document.getElementById("target-filter-field");
       if (filterField && filterField.style) {
@@ -1003,6 +1456,16 @@
           defaults: ROMAN_MAST_DEFAULTS,
           count_label: "Live MAST query on launch",
           safe_targets_hint: getFallbackTargetsHint("roman_mast")
+        }];
+      } else if (modeEl.value === "roman_transit" && opts.length === 0) {
+        opts = [{
+          id: "roman_transit_f146_gc",
+          label: "Roman WFI Transits — GBTDS/MAST (F146, N>=100)",
+          url: "mast://roman_wfi?mode=roman_transit&ra=266.4168&dec=-29.0078&radius_arcmin=30.0&filters=F146",
+          sector: 0,
+          defaults: ROMAN_MAST_DEFAULTS,
+          count_label: "Live MAST query (N_epochs >= 100 gate; offline: 3-case 72d GBTDS)",
+          safe_targets_hint: getFallbackTargetsHint("roman_transit")
         }];
       }
       var prevVal = dsEl.value;
@@ -1124,6 +1587,9 @@
         renderDatasetCountAndHint();
         formSyncedOnce = true;
       }
+      if (typeof window.syncScanModePickerUI === "function") {
+        window.syncScanModePickerUI();
+      }
     }
 
     function setSyncButtonsBusy(isBusy, syncAllMode) {
@@ -1157,12 +1623,12 @@
       if (forceRefresh) {
         setSyncButtonsBusy(true, Boolean(syncAllMode));
         var startMs = Date.now();
-        var isLocalInstant = (reqMode === "microlensing" || reqMode === "candidates" || reqMode === "roman_mast");
+        var isLocalInstant = (reqMode === "microlensing" || reqMode === "candidates" || reqMode === "roman_mast" || reqMode === "roman_transit");
         if (syncEl) {
           syncEl.className = "sync-meta syncing";
           if (reqMode === "microlensing" || reqMode === "candidates") {
             syncEl.textContent = "Checking local " + reqMode + " mode (no remote network calls)...";
-          } else if (reqMode === "roman_mast") {
+          } else if (reqMode === "roman_mast" || reqMode === "roman_transit") {
             syncEl.textContent = "Checking local Roman Parquet cache...";
           } else {
             syncEl.textContent = "Syncing " + reqMode + " releases (5s/req timeout)... 0s";
@@ -1183,7 +1649,7 @@
       if (forceRefresh) {
         var syncPayload = { mode: reqMode, all: Boolean(syncAllMode) };
         var rCacheEl = document.getElementById("roman-cache-dir");
-        if (reqMode === "roman_mast" && rCacheEl && String(rCacheEl.value || "").trim() !== "") {
+        if ((reqMode === "roman_mast" || reqMode === "roman_transit") && rCacheEl && String(rCacheEl.value || "").trim() !== "") {
           syncPayload.roman_cache_dir = String(rCacheEl.value).trim();
         }
         var fetchOpts = {
@@ -1339,6 +1805,9 @@
           syncModeDependentFields();
           renderSyncStatusBanner(catalogOptions);
           renderDatasetCountAndHint();
+          if (typeof window.syncScanModePickerUI === "function") {
+            window.syncScanModePickerUI();
+          }
         });
       }
       var tgtInput = document.getElementById("scan-targets");
@@ -1453,7 +1922,7 @@
         candidate_type: ctypeEl ? (ctypeEl.value || "ogle") : "ogle",
         target_filter: filterEl ? String(filterEl.value || "").trim() : ""
       };
-      if (mode === "roman_mast") {
+      if (mode === "roman_mast" || mode === "roman_transit") {
         var rRaEl = document.getElementById("roman-ra");
         var rDecEl = document.getElementById("roman-dec");
         var rRadEl = document.getElementById("roman-radius-arcmin");
@@ -1778,7 +2247,8 @@
           tagClass += " tag-rejected";
         }
 
-        var isMicro = (dec.indexOf("microlensing") >= 0 || scanMode === "microlensing" || scanMode === "ogle" || scanMode === "roman_mast" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanMode !== "sibling" && scanMode !== "sector" && scanMode !== "faint"));
+        var scanModeLow = String(scanMode || "").trim().toLowerCase();
+        var isMicro = (scanModeLow !== "roman_transit") && (dec.indexOf("microlensing") >= 0 || scanModeLow === "microlensing" || scanModeLow === "ogle" || scanModeLow === "roman_mast" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanModeLow !== "sibling" && scanModeLow !== "sector" && scanModeLow !== "faint"));
         var ampFloat = parseFloat(item.depth);
         var durFloat = parseFloat(item.duration_days);
         var depthDisplay = "";
@@ -1812,13 +2282,15 @@
         }
 
         var benchTag = isBenchmarkTarget(item.target) ? "<span class='tag tag-benchmark'>Benchmark</span>" : "";
-        var scanModeLow = String(scanMode || "").trim().toLowerCase();
-        var romanLiveTag = (scanModeLow === "roman_mast" && !isBenchmarkTarget(item.target) && item.is_simulated !== true) ? "<span class='tag tag-roman'>ROMAN MAST</span>" : "";
+        var itemHlspUp = String(item.hlsp_source || "").trim().toUpperCase();
+        var itemIsSimFallback = (item.is_simulated === true || isBenchmarkTarget(item.target) || scanModeLow === "offline" || itemHlspUp === "ROMAN_SIM");
+        var simFallbackTag = itemIsSimFallback ? "<span class='tag tag-simulated'>SIMULATED</span>" : "";
+        var romanLiveTag = ((scanModeLow === "roman_mast" || scanModeLow === "roman_transit") && !itemIsSimFallback) ? "<span class='tag tag-roman'>ROMAN MAST</span>" : "";
 
         htmlOut += "<div class='" + cardClass + "' data-bucket='" + bucket + "'>";
         htmlOut += "  <div class='card-header'>";
         htmlOut += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
-        htmlOut += "    <div class='tag-group'>" + benchTag + romanLiveTag + "<span class='" + tagClass + "'>" + escapeHtml(dec) + "</span></div>";
+        htmlOut += "    <div class='tag-group'>" + benchTag + romanLiveTag + simFallbackTag + "<span class='" + tagClass + "'>" + escapeHtml(dec) + "</span></div>";
         htmlOut += "  </div>";
         htmlOut += "  <div class='metrics-grid'>";
         htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblPeriod + "</span><span class='metric-val'>" + escapeHtml(item.period_days) + "</span></div>";

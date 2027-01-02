@@ -552,6 +552,7 @@ def classify_saved_target(target_id, fits_path=None, row_meta=None):
             or ("ROMAN" in mission_vals)
             or ("ROMAN" in hlsp_vals)
             or ("ROMAN_MAST" in scanmode_vals)
+            or ("ROMAN_TRANSIT" in scanmode_vals)
             or upper_tid.startswith("ROMAN_")
         )
     )
@@ -583,7 +584,9 @@ def classify_saved_target(target_id, fits_path=None, row_meta=None):
         if ("PLANET" in d) or ("SIBLING" in d) or ("TRANSIT" in d):
             has_transit_disp = True
 
-    if has_micro_cols or (has_micro_hdr and not has_transit_hdr):
+    if "ROMAN_TRANSIT" in scanmode_vals:
+        data_kind = "transit"
+    elif has_micro_cols or (has_micro_hdr and not has_transit_hdr):
         data_kind = "microlensing"
     elif has_transit_cols or (has_transit_hdr and not has_micro_hdr):
         data_kind = "transit"
@@ -973,9 +976,25 @@ def evaluate_transit_signal(
     hlsp_source="SPOC",
     protect_permanent=False
 ):
-    # Step 1: Detrend and normalize each continuous TESS orbit segment independently
+    # Step 1: Detrend and normalize each continuous orbit segment independently
     t_start = time.time()
     log_path = output_paths["log_file"]
+    norm_scan_mode = str(scan_mode or "").strip().lower()
+    is_roman_transit = (norm_scan_mode == "roman_transit")
+    roman_min_epochs = max(transit_math.ROMAN_MIN_EPOCHS, int(config.MIN_POINTS_REQUIRED))
+    if is_roman_transit:
+        gate_ok_raw, n_ep_raw = transit_math.check_min_epoch_gate(t, min_epochs=roman_min_epochs)
+        if not gate_ok_raw:
+            log_worker_event(
+                log_path,
+                target_id
+                + " -> insufficient_epochs | N_epochs="
+                + str(n_ep_raw)
+                + " < "
+                + str(roman_min_epochs)
+                + " | skipping periodic BLS (roman_transit)"
+            )
+            return "insufficient_epochs"
 
     k_adapt = 101
     if len(t) > 10:
@@ -1090,6 +1109,26 @@ def evaluate_transit_signal(
         detrended_work = detrended_work[bls_mask]
 
     # Step 4b: Compute variability ratio on final per-orbit detrended residual flux
+    if is_roman_transit:
+        gate_ok_work, n_ep_work = transit_math.check_min_epoch_gate(t_work, min_epochs=roman_min_epochs)
+        if not gate_ok_work:
+            log_worker_event(
+                log_path,
+                target_id
+                + " -> insufficient_epochs | N_epochs="
+                + str(n_ep_work)
+                + " < "
+                + str(roman_min_epochs)
+                + " after detrend/trim | skipping periodic BLS (roman_transit)"
+            )
+            del t_work
+            del f_work
+            del e_work
+            del trend_work
+            del detrended_work
+            gc.collect()
+            return "insufficient_epochs"
+
     raw_var = transit_math.compute_raw_variability_ratio(detrended_work)
 
     # Step 5: Compute extended BLS spectrum from PERIOD_MIN (0.60 d) up to min(15.0, 0.55 * span)
@@ -1295,7 +1334,13 @@ def evaluate_transit_signal(
         )
 
     # Step 8c: Stage E1 selective ExoFOP-TESS FP/CTOI/TOI check on surviving candidates
-    if (not is_offline_run) and (tic_num > 0) and (decision in positive_decisions):
+    if is_roman_transit and (not is_offline_run) and (decision in positive_decisions):
+        log_worker_event(
+            log_path,
+            "Skipping TESS-only Stage E1 (ExoFOP-TESS) and Stage E2 (extra TESS sectors) for roman_transit: "
+            + target_id
+        )
+    if (not is_offline_run) and (not is_roman_transit) and (tic_num > 0) and (decision in positive_decisions):
         exofop_status = data_fetch.query_exofop_tess(tic_num, best_p)
         if exofop_status == "catalog_offline":
             log_worker_event(
@@ -1314,7 +1359,7 @@ def evaluate_transit_signal(
         "monotransit_candidate",
         "anomaly_candidate"
     )
-    if (not is_offline_run) and (tic_num > 0) and (decision in stage_e2_decisions):
+    if (not is_offline_run) and (not is_roman_transit) and (tic_num > 0) and (decision in stage_e2_decisions):
         if not config.check_ram_limit():
             gc.collect()
         extra_items = data_fetch.fetch_other_tess_sector_urls(tic_num, sector_num, max_sectors=3)
@@ -1382,11 +1427,18 @@ def evaluate_transit_signal(
             )
 
     # Step 8e: Resolve pipeline provenance label for logging and export tagging
+    if is_roman_transit:
+        if is_offline_run or bool(meta.get("is_simulated", False)):
+            default_src_lbl = "ROMAN_SIM"
+        else:
+            default_src_lbl = "ROMAN"
+    else:
+        default_src_lbl = "SPOC"
     src_hlsp = str(meta.get("hlsp_source", hlsp_source)).strip()
     if len(src_hlsp) == 0:
         src_hlsp = str(hlsp_source).strip()
     if len(src_hlsp) == 0:
-        src_hlsp = "SPOC"
+        src_hlsp = default_src_lbl
 
     elapsed_s = round(time.time() - t_start, 2)
     ram_mb = round(get_worker_ram_mb(), 2)
@@ -1451,20 +1503,30 @@ def evaluate_transit_signal(
     if len(src_hlsp_cls) == 0:
         src_hlsp_cls = str(hlsp_source).strip()
     if len(src_hlsp_cls) == 0:
-        src_hlsp_cls = "SPOC"
+        src_hlsp_cls = default_src_lbl
+    if is_roman_transit:
+        telescop_card = "ROMAN"
+    else:
+        telescop_card = str(meta.get("telescop", "TESS")).strip().upper()
+        if len(telescop_card) == 0:
+            telescop_card = "TESS"
+    cls_is_sim = bool(meta.get("is_simulated", False)) or (scan_mode == "offline") or (is_roman_transit and is_offline_run)
     cls_info = classify_saved_target(
         target_id,
         None,
         {
             "scan_mode": scan_mode,
             "hlsp_source": src_hlsp_cls,
-            "telescop": "TESS",
-            "is_simulated": bool(meta.get("is_simulated", False)) or (scan_mode == "offline"),
+            "telescop": telescop_card,
+            "is_simulated": cls_is_sim,
         }
     )
     sub_cat = cls_info["category"]
     if sub_cat not in config.PERMANENT_SUBDIRS:
-        sub_cat = "tess"
+        if is_roman_transit and (not cls_info["is_simulated"]):
+            sub_cat = "roman"
+        else:
+            sub_cat = "tess"
 
     if best_p > config.TOLERANCE_ZERO:
         folded = np.mod((t_work - best_t0) + (0.5 * best_p), best_p) - (0.5 * best_p)
@@ -1514,6 +1576,8 @@ def evaluate_transit_signal(
             if eff_scan_mode in ("offline", "candidates", ""):
                 eff_scan_mode = "sector"
             tess_cards = {
+                "TELESCOP": telescop_card,
+                "MISSION": telescop_card,
                 "TICID": tic_num,
                 "SECTOR": sector_num,
                 "RA_OBJ": round(ra_deg, 6),
@@ -1540,6 +1604,8 @@ def evaluate_transit_signal(
                 "SCANMODE": eff_scan_mode,
                 "DISPOS": decision
             }
+            if "blend_ratio" in meta and meta.get("blend_ratio") is not None:
+                tess_cards["BLENDRAT"] = round(float(meta.get("blend_ratio", 0.0)), 4)
             if cls_info["is_simulated"]:
                 tess_cards["SIMULAT"] = True
             export_tools.save_transit_fits_table(
@@ -4395,136 +4461,20 @@ def _parse_bool_flag(raw_val):
     return True
 
 
-def scan_roman_mast_targets(
-    targets_count,
-    custom_url,
-    offline,
+def _discover_and_group_roman_mast_products(
+    mode_name,
+    safe_targets,
     output_paths,
-    ra_val=268.9102,
-    dec_val=-28.1122,
-    radius_arcmin=12.0,
-    filters=None,
-    ml_sampler="emcee",
-    scan_meta=None,
-    download_roman=False,
-    roman_cache_dir="",
-    roman_max_mb=150.0
+    ra_val,
+    dec_val,
+    radius_arcmin,
+    filters,
+    download_roman,
+    roman_cache_dir,
+    roman_max_mb,
+    log_path
 ):
-    """Query live Roman MAST safe products and ingest local Parquet catalogs/curves, with offline sim fallback."""
-    log_path = output_paths["log_file"]
-    if offline:
-        log_worker_event(log_path, "roman_mast offline=True: running synthetic ROMAN_SIM benchmark fallback.")
-        update_pipeline_state(
-            "running",
-            "roman_mast_offline",
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "roman_mast",
-            extra_fields={
-                "active_url": "local://ROMAN_SIM",
-                "active_source_url": "local://ROMAN_SIM",
-                "roman_mast_status": "offline_fallback",
-                "roman_mast_downloaded_count": 0,
-                "roman_mast_last_query": "local://ROMAN_SIM",
-            }
-        )
-        return scan_microlensing_targets(targets_count, output_paths, offline=True)
-
-    safe_targets = max(1, min(200, int(targets_count)))
-    clean_custom = str(custom_url or "").strip()
-    if clean_custom.startswith("file://"):
-        clean_custom = clean_custom[len("file://"):]
-
-    def _ingest_local_parquet(pq_path, event_label):
-        low_p = str(pq_path).lower()
-        is_cat = ("_cat.parquet" in low_p) or ("catalog" in os.path.basename(low_p))
-        if is_cat:
-            cat_rows, cat_meta = data_fetch.load_roman_source_catalog(
-                pq_path,
-                ra_deg=ra_val,
-                dec_deg=dec_val,
-                radius_arcsec=float(radius_arcmin) * 60.0,
-                point_sources_only=True,
-                max_rows=safe_targets,
-                max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
-            )
-            log_worker_event(
-                log_path,
-                "Roman L4 catalog loaded: "
-                + os.path.basename(pq_path)
-                + " | matched="
-                + str(cat_meta["total_matched"])
-                + " | returned="
-                + str(cat_meta["returned_rows"])
-                + " | streamed="
-                + str(cat_meta["streamed"])
-            )
-            return 0, len(cat_rows)
-
-        t_arr, f_arr, e_arr, lc_meta = data_fetch.load_roman_parquet_lightcurve(
-            pq_path,
-            max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
-        )
-        if len(t_arr) < 12:
-            log_worker_event(log_path, "Roman Parquet light curve too short (<12 pts): " + os.path.basename(pq_path))
-            return 0, 0
-        dec_out = _evaluate_and_export_microlensing(
-            event_label,
-            t_arr,
-            f_arr,
-            e_arr,
-            output_paths,
-            ra_val=ra_val,
-            dec_val=dec_val,
-            fit_telescop="ROMAN",
-            scan_mode="roman_mast",
-            ml_sampler=ml_sampler,
-            is_simulated=False,
-            mag_ref=lc_meta.get("mag_ref")
-        )
-        if is_candidate_export_decision(dec_out):
-            return 1, 1
-        return 0, 1
-
-    # Direct local Parquet path bypasses MAST network calls
-    if len(clean_custom) > 0 and clean_custom.lower().endswith(".parquet") and os.path.isfile(clean_custom):
-        base_label = os.path.splitext(os.path.basename(clean_custom))[0].upper()
-        local_pq_url = "file://" + os.path.abspath(clean_custom)
-        update_pipeline_state(
-            "running",
-            base_label,
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "roman_mast",
-            extra_fields={
-                "active_url": local_pq_url,
-                "active_source_url": local_pq_url,
-                "roman_mast_last_query": clean_custom,
-            }
-        )
-        found_c, ingested_c = _ingest_local_parquet(clean_custom, base_label)
-        update_pipeline_state(
-            "running",
-            base_label,
-            output_paths["candidates_csv"],
-            output_paths["state_json"],
-            "roman_mast",
-            extra_fields={
-                "active_url": local_pq_url,
-                "active_source_url": local_pq_url,
-                "roman_mast_status": "local_parquet_ok",
-                "roman_mast_datasets_count": 1,
-                "roman_mast_safe_products_count": ingested_c,
-                "roman_mast_downloaded_count": 0,
-                "roman_mast_last_query": clean_custom,
-            }
-        )
-        if isinstance(scan_meta, dict):
-            scan_meta["total_count"] = 1
-            scan_meta["next_offset"] = 1
-        return found_c
-
-    # Live MAST metadata discovery + safe product filtering (no .asdf downloads)
+    """Query Roman MAST metadata, filter safe Parquet products, download bounded cache, and group skycell visits."""
     norm_filters = None
     if filters is not None and str(filters).strip() != "":
         norm_filters = str(filters).strip()
@@ -4537,29 +4487,40 @@ def scan_roman_mast_targets(
         + format(min(float(radius_arcmin), 30.0), ".1f")
         + "arcmin"
     )
-    mast_query_url = (
-        "mast://roman_wfi?ra="
-        + format(float(ra_val), ".4f")
-        + "&dec="
-        + format(float(dec_val), "+.4f")
-        + "&radius_arcmin="
-        + format(min(float(radius_arcmin), 30.0), ".1f")
-    )
+    if mode_name == "roman_transit":
+        mast_query_url = (
+            "mast://roman_wfi?mode=roman_transit&ra="
+            + format(float(ra_val), ".4f")
+            + "&dec="
+            + format(float(dec_val), "+.4f")
+            + "&radius_arcmin="
+            + format(min(float(radius_arcmin), 30.0), ".1f")
+        )
+    else:
+        mast_query_url = (
+            "mast://roman_wfi?ra="
+            + format(float(ra_val), ".4f")
+            + "&dec="
+            + format(float(dec_val), "+.4f")
+            + "&radius_arcmin="
+            + format(min(float(radius_arcmin), 30.0), ".1f")
+        )
     if norm_filters is not None:
         mast_query_url = mast_query_url + "&filters=" + norm_filters
+
     update_pipeline_state(
         "running",
-        "roman_mast_query",
+        mode_name + "_query",
         output_paths["candidates_csv"],
         output_paths["state_json"],
-        "roman_mast",
+        mode_name,
         extra_fields={
             "active_url": mast_query_url,
             "active_source_url": mast_query_url,
             "roman_mast_last_query": query_summary,
         }
     )
-    log_worker_event(log_path, "Querying live Roman MAST metadata: " + query_summary)
+    log_worker_event(log_path, "Querying live Roman MAST metadata (" + mode_name + "): " + query_summary)
     datasets = data_fetch.query_roman_mast(
         ra_val,
         dec_val,
@@ -4736,7 +4697,7 @@ def scan_roman_mast_targets(
         prioritized_products.extend(lc_skycell_items)
         prioritized_products.extend(other_items)
 
-        if _has_worker_ram_headroom(log_path, "roman_mast safe download"):
+        if _has_worker_ram_headroom(log_path, mode_name + " safe download"):
             log_worker_event(
                 log_path,
                 "Downloading bounded safe Roman Parquet products to "
@@ -4840,6 +4801,167 @@ def scan_roman_mast_targets(
                 "optical_element": str(oe_val or "").strip(),
             }
         )
+
+    return {
+        "datasets": datasets,
+        "safe_products": safe_products,
+        "downloaded_count": downloaded_count,
+        "local_parquet_items": local_parquet_items,
+        "visits_by_field": visits_by_field,
+        "query_summary": query_summary,
+        "mast_query_url": mast_query_url,
+    }
+
+
+def scan_roman_mast_targets(
+    targets_count,
+    custom_url,
+    offline,
+    output_paths,
+    ra_val=268.9102,
+    dec_val=-28.1122,
+    radius_arcmin=12.0,
+    filters=None,
+    ml_sampler="emcee",
+    scan_meta=None,
+    download_roman=False,
+    roman_cache_dir="",
+    roman_max_mb=150.0
+):
+    """Query live Roman MAST safe products and ingest local Parquet catalogs/curves, with offline sim fallback."""
+    log_path = output_paths["log_file"]
+    if offline:
+        log_worker_event(log_path, "roman_mast offline=True: running synthetic ROMAN_SIM benchmark fallback.")
+        update_pipeline_state(
+            "running",
+            "roman_mast_offline",
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "active_url": "local://ROMAN_SIM",
+                "active_source_url": "local://ROMAN_SIM",
+                "roman_mast_status": "offline_fallback",
+                "roman_mast_downloaded_count": 0,
+                "roman_mast_last_query": "local://ROMAN_SIM",
+            }
+        )
+        return scan_microlensing_targets(targets_count, output_paths, offline=True)
+
+    safe_targets = max(1, min(200, int(targets_count)))
+    clean_custom = str(custom_url or "").strip()
+    if clean_custom.startswith("file://"):
+        clean_custom = clean_custom[len("file://"):]
+
+    def _ingest_local_parquet(pq_path, event_label):
+        low_p = str(pq_path).lower()
+        is_cat = ("_cat.parquet" in low_p) or ("catalog" in os.path.basename(low_p))
+        if is_cat:
+            cat_rows, cat_meta = data_fetch.load_roman_source_catalog(
+                pq_path,
+                ra_deg=ra_val,
+                dec_deg=dec_val,
+                radius_arcsec=float(radius_arcmin) * 60.0,
+                point_sources_only=True,
+                max_rows=safe_targets,
+                max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+            )
+            log_worker_event(
+                log_path,
+                "Roman L4 catalog loaded: "
+                + os.path.basename(pq_path)
+                + " | matched="
+                + str(cat_meta["total_matched"])
+                + " | returned="
+                + str(cat_meta["returned_rows"])
+                + " | streamed="
+                + str(cat_meta["streamed"])
+            )
+            return 0, len(cat_rows)
+
+        t_arr, f_arr, e_arr, lc_meta = data_fetch.load_roman_parquet_lightcurve(
+            pq_path,
+            max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+        )
+        if len(t_arr) < 12:
+            log_worker_event(log_path, "Roman Parquet light curve too short (<12 pts): " + os.path.basename(pq_path))
+            return 0, 0
+        dec_out = _evaluate_and_export_microlensing(
+            event_label,
+            t_arr,
+            f_arr,
+            e_arr,
+            output_paths,
+            ra_val=ra_val,
+            dec_val=dec_val,
+            fit_telescop="ROMAN",
+            scan_mode="roman_mast",
+            ml_sampler=ml_sampler,
+            is_simulated=False,
+            mag_ref=lc_meta.get("mag_ref")
+        )
+        if is_candidate_export_decision(dec_out):
+            return 1, 1
+        return 0, 1
+
+    # Direct local Parquet path bypasses MAST network calls
+    if len(clean_custom) > 0 and clean_custom.lower().endswith(".parquet") and os.path.isfile(clean_custom):
+        base_label = os.path.splitext(os.path.basename(clean_custom))[0].upper()
+        local_pq_url = "file://" + os.path.abspath(clean_custom)
+        update_pipeline_state(
+            "running",
+            base_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "active_url": local_pq_url,
+                "active_source_url": local_pq_url,
+                "roman_mast_last_query": clean_custom,
+            }
+        )
+        found_c, ingested_c = _ingest_local_parquet(clean_custom, base_label)
+        update_pipeline_state(
+            "running",
+            base_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "active_url": local_pq_url,
+                "active_source_url": local_pq_url,
+                "roman_mast_status": "local_parquet_ok",
+                "roman_mast_datasets_count": 1,
+                "roman_mast_safe_products_count": ingested_c,
+                "roman_mast_downloaded_count": 0,
+                "roman_mast_last_query": clean_custom,
+            }
+        )
+        if isinstance(scan_meta, dict):
+            scan_meta["total_count"] = 1
+            scan_meta["next_offset"] = 1
+        return found_c
+
+    mast_ctx = _discover_and_group_roman_mast_products(
+        "roman_mast",
+        safe_targets,
+        output_paths,
+        ra_val,
+        dec_val,
+        radius_arcmin,
+        filters,
+        download_roman,
+        roman_cache_dir,
+        roman_max_mb,
+        log_path
+    )
+    datasets = mast_ctx["datasets"]
+    safe_products = mast_ctx["safe_products"]
+    downloaded_count = mast_ctx["downloaded_count"]
+    local_parquet_items = mast_ctx["local_parquet_items"]
+    visits_by_field = mast_ctx["visits_by_field"]
+    query_summary = mast_ctx["query_summary"]
+    mast_query_url = mast_ctx["mast_query_url"]
 
     found_count = 0
     consumed_cat_paths = set()
@@ -4956,11 +5078,416 @@ def scan_roman_mast_targets(
     return found_count
 
 
+# ---------------------------------------------------------------------
+# NAME: Roman WFI Transit Discovery Pipeline
+# FORMULA: N_epochs >= 100 -> detrend + BLS + odd-even/sharpness/blend vetting
+# WHAT IT DOES: Scans dense Roman Parquet curves or synthetic 72-day GBTDS suite
+# HOW IT HELPS: Reuses transit math engine for Roman while skipping TESS-only stages
+# QUANTITIES:
+#   targets_count   : Max targets or synthetic benchmark cases to scan (int)
+#   custom_url      : Optional local .parquet path or file:// URI (string)
+#   offline         : Run deterministic 72-day synthetic GBTDS benchmark (bool)
+#   output_paths    : Resolved output paths dictionary (dict)
+#   found_count     : Count of surviving transit candidates discovered (int)
+# ---------------------------------------------------------------------
+def scan_roman_transit_targets(
+    targets_count,
+    custom_url,
+    offline,
+    output_paths,
+    ra_val=266.4168,
+    dec_val=-29.0078,
+    radius_arcmin=30.0,
+    filters="F146",
+    scan_meta=None,
+    download_roman=False,
+    roman_cache_dir="",
+    roman_max_mb=130.0
+):
+    log_path = output_paths["log_file"]
+    safe_targets = max(1, min(200, int(targets_count)))
+    min_ep = max(transit_math.ROMAN_MIN_EPOCHS, int(config.MIN_POINTS_REQUIRED))
+    batch_mono_records = []
+
+    if offline:
+        syn_count = max(1, min(50, safe_targets))
+        sim_url = "local://ROMAN_GBDTS_TRANSIT_SIM"
+        log_worker_event(
+            log_path,
+            "roman_transit offline=True: running deterministic 72-day GBTDS synthetic suite (count="
+            + str(syn_count)
+            + ", cadence=15min)."
+        )
+        suite = data_fetch.generate_roman_gbtds_benchmark_suite(
+            count=syn_count,
+            seed=42,
+            season_days=data_fetch.ROMAN_GBDTS_DEFAULT_SEASON_DAYS,
+            cadence_minutes=data_fetch.ROMAN_GBDTS_DEFAULT_CADENCE_MIN
+        )
+        found_count = 0
+        for ev_id, t_sim, f_sim, e_sim, sim_meta in suite:
+            if not _has_worker_ram_headroom(log_path, "roman_transit synthetic"):
+                break
+            active_sim_url = sim_url + "?case=" + str(sim_meta.get("case", "planet"))
+            update_pipeline_state(
+                "running",
+                ev_id,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "roman_transit",
+                extra_fields={
+                    "active_url": active_sim_url,
+                    "active_source_url": active_sim_url,
+                    "roman_transit_status": "offline_synthetic",
+                    "roman_transit_low_epoch_skipped": 0,
+                    "roman_mast_last_query": sim_url,
+                }
+            )
+            log_worker_event(
+                log_path,
+                "Evaluating synthetic Roman GBTDS "
+                + ev_id
+                + " | case="
+                + str(sim_meta.get("case", "planet"))
+                + " | N_epochs="
+                + str(len(t_sim))
+                + " | g="
+                + str(round(float(sim_meta.get("blend_ratio", 0.0)), 3))
+            )
+            dec_sim = evaluate_transit_signal(
+                ev_id,
+                sim_meta,
+                t_sim,
+                f_sim,
+                e_sim,
+                output_paths,
+                primary_mask_list=None,
+                scan_mode="roman_transit",
+                batch_mono_records=batch_mono_records,
+                offline=True,
+                hlsp_source="ROMAN_SIM"
+            )
+            del t_sim
+            del f_sim
+            del e_sim
+            gc.collect()
+            if dec_sim in ("planet_candidate", "anomaly_candidate", "monotransit_candidate"):
+                found_count = (found_count + 1)
+
+        enforce_batch_synchronous_epoch_guard(batch_mono_records, output_paths, log_path)
+        for mono_rec in batch_mono_records:
+            if mono_rec.get("demoted", False):
+                found_count = max(0, (found_count - 1))
+
+        update_pipeline_state(
+            "running",
+            "roman_transit_done",
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_transit",
+            extra_fields={
+                "active_url": sim_url,
+                "active_source_url": sim_url,
+                "roman_transit_status": "offline_synthetic",
+                "roman_transit_low_epoch_skipped": 0,
+                "roman_mast_last_query": sim_url,
+            }
+        )
+        if isinstance(scan_meta, dict):
+            scan_meta["total_count"] = len(suite)
+            scan_meta["next_offset"] = len(suite)
+        return found_count
+
+    clean_custom = str(custom_url or "").strip()
+    if clean_custom.startswith("file://"):
+        clean_custom = clean_custom[len("file://"):]
+
+    low_epoch_skipped = 0
+    evaluated_count = 0
+
+    def _run_transit_curve(ev_label, t_arr, f_arr, e_arr, meta_dict, active_url_val):
+        nonlocal low_epoch_skipped
+        nonlocal evaluated_count
+        gate_ok, n_ep = transit_math.check_min_epoch_gate(t_arr, min_epochs=min_ep)
+        if not gate_ok:
+            low_epoch_skipped = (low_epoch_skipped + 1)
+            log_worker_event(
+                log_path,
+                "Low-epoch gate skipped periodic BLS for "
+                + ev_label
+                + " (roman_transit): N_epochs="
+                + str(n_ep)
+                + " < "
+                + str(min_ep)
+                + " (use offline=True for 72-day synthetic GBTDS benchmark)"
+            )
+            update_pipeline_state(
+                "running",
+                ev_label,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "roman_transit",
+                extra_fields={
+                    "active_url": active_url_val,
+                    "active_source_url": active_url_val,
+                    "roman_transit_status": "low_epoch_skipped",
+                    "roman_transit_low_epoch_skipped": low_epoch_skipped,
+                }
+            )
+            return 0
+
+        update_pipeline_state(
+            "running",
+            ev_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_transit",
+            extra_fields={
+                "active_url": active_url_val,
+                "active_source_url": active_url_val,
+                "roman_transit_status": "evaluating",
+                "roman_transit_low_epoch_skipped": low_epoch_skipped,
+            }
+        )
+        dec_out = evaluate_transit_signal(
+            ev_label,
+            meta_dict,
+            t_arr,
+            f_arr,
+            e_arr,
+            output_paths,
+            primary_mask_list=None,
+            scan_mode="roman_transit",
+            batch_mono_records=batch_mono_records,
+            offline=False,
+            hlsp_source="ROMAN"
+        )
+        if dec_out == "insufficient_epochs":
+            low_epoch_skipped = (low_epoch_skipped + 1)
+            update_pipeline_state(
+                "running",
+                ev_label,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "roman_transit",
+                extra_fields={
+                    "active_url": active_url_val,
+                    "active_source_url": active_url_val,
+                    "roman_transit_status": "low_epoch_skipped",
+                    "roman_transit_low_epoch_skipped": low_epoch_skipped,
+                }
+            )
+            return 0
+        evaluated_count = (evaluated_count + 1)
+        if dec_out in ("planet_candidate", "anomaly_candidate", "monotransit_candidate"):
+            return 1
+        return 0
+
+    def _ingest_local_transit_parquet(pq_path, event_label, active_url_val):
+        low_p = str(pq_path).lower()
+        is_cat = ("_cat.parquet" in low_p) or ("catalog" in os.path.basename(low_p))
+        if is_cat:
+            cat_rows, cat_meta = data_fetch.load_roman_source_catalog(
+                pq_path,
+                ra_deg=ra_val,
+                dec_deg=dec_val,
+                radius_arcsec=float(radius_arcmin) * 60.0,
+                point_sources_only=True,
+                max_rows=safe_targets,
+                max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+            )
+            log_worker_event(
+                log_path,
+                "Roman L4 catalog loaded (roman_transit): "
+                + os.path.basename(pq_path)
+                + " | matched="
+                + str(cat_meta["total_matched"])
+                + " | returned="
+                + str(cat_meta["returned_rows"])
+            )
+            return 0, len(cat_rows)
+
+        t_arr, f_arr, e_arr, lc_meta = data_fetch.load_roman_parquet_lightcurve(
+            pq_path,
+            max_full_load_bytes=data_fetch.ROMAN_SAFE_MAX_BYTES
+        )
+        meta_dict = {
+            "ra": float(ra_val),
+            "dec": float(dec_val),
+            "teff": 0.0,
+            "rstar": 0.0,
+            "sector": 0,
+            "ticid": 0,
+            "telescop": "ROMAN",
+            "hlsp_source": "ROMAN",
+            "is_simulated": False,
+        }
+        if lc_meta.get("mag_ref") is not None:
+            meta_dict["mag_ref"] = lc_meta.get("mag_ref")
+        found_inc = _run_transit_curve(event_label, t_arr, f_arr, e_arr, meta_dict, active_url_val)
+        return found_inc, 1
+
+    # Direct local Parquet path bypasses MAST network calls
+    if len(clean_custom) > 0 and clean_custom.lower().endswith(".parquet") and os.path.isfile(clean_custom):
+        base_label = os.path.splitext(os.path.basename(clean_custom))[0].upper()
+        local_pq_url = "file://" + os.path.abspath(clean_custom)
+        found_c, ingested_c = _ingest_local_transit_parquet(clean_custom, base_label, local_pq_url)
+        if evaluated_count > 0:
+            final_local_status = "local_parquet_ok"
+        elif low_epoch_skipped > 0:
+            final_local_status = "low_epoch_skipped"
+        else:
+            final_local_status = "no_dense_curves"
+        update_pipeline_state(
+            "running",
+            base_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_transit",
+            extra_fields={
+                "active_url": local_pq_url,
+                "active_source_url": local_pq_url,
+                "roman_transit_status": final_local_status,
+                "roman_transit_low_epoch_skipped": low_epoch_skipped,
+                "roman_mast_datasets_count": 1,
+                "roman_mast_safe_products_count": ingested_c,
+                "roman_mast_downloaded_count": 0,
+                "roman_mast_last_query": clean_custom,
+            }
+        )
+        if isinstance(scan_meta, dict):
+            scan_meta["total_count"] = 1
+            scan_meta["next_offset"] = 1
+        return found_c
+
+    mast_ctx = _discover_and_group_roman_mast_products(
+        "roman_transit",
+        safe_targets,
+        output_paths,
+        ra_val,
+        dec_val,
+        radius_arcmin,
+        filters,
+        download_roman,
+        roman_cache_dir,
+        roman_max_mb,
+        log_path
+    )
+    datasets = mast_ctx["datasets"]
+    safe_products = mast_ctx["safe_products"]
+    downloaded_count = mast_ctx["downloaded_count"]
+    local_parquet_items = mast_ctx["local_parquet_items"]
+    visits_by_field = mast_ctx["visits_by_field"]
+    query_summary = mast_ctx["query_summary"]
+    mast_query_url = mast_ctx["mast_query_url"]
+
+    found_count = 0
+    consumed_cat_paths = set()
+    multivisit_lc_count = 0
+    for field_name, visit_group in visits_by_field.items():
+        if len(visit_group) < 2:
+            continue
+        if not _has_worker_ram_headroom(log_path, "roman_transit multivisit match"):
+            break
+        mv_curves = data_fetch.build_roman_multivisit_lightcurves(
+            visit_group,
+            match_radius_arcsec=0.15,
+            point_sources_only=True,
+            min_visits=2,
+            max_stars=safe_targets,
+            ra_deg=ra_val,
+            dec_deg=dec_val,
+            radius_arcsec=float(radius_arcmin) * 60.0,
+            visit_point_sources_only=False,
+            visit_max_rows=50000
+        )
+        for v_item in visit_group:
+            consumed_cat_paths.add(v_item["path"])
+        multivisit_lc_count = multivisit_lc_count + len(mv_curves)
+        log_worker_event(
+            log_path,
+            "Roman multi-visit match complete (roman_transit): field="
+            + field_name
+            + " | visits="
+            + str(len(visit_group))
+            + " | curves="
+            + str(len(mv_curves))
+        )
+        active_field_url = mast_query_url + "&skycell=" + str(field_name)
+        for t_mv, f_mv, e_mv, mv_meta in mv_curves:
+            if not _has_worker_ram_headroom(log_path, "roman_transit eval"):
+                break
+            star_lbl = str(mv_meta.get("label", "STAR")).strip().replace(" ", "_")
+            ev_label = "ROMAN_" + star_lbl.upper()
+            ev_ra = _safe_worker_float(mv_meta.get("ra_psf"), ra_val)
+            ev_dec = _safe_worker_float(mv_meta.get("dec_psf"), dec_val)
+            meta_mv = {
+                "ra": ev_ra,
+                "dec": ev_dec,
+                "teff": 0.0,
+                "rstar": 0.0,
+                "sector": 0,
+                "ticid": 0,
+                "telescop": "ROMAN",
+                "hlsp_source": "ROMAN",
+                "is_simulated": False,
+            }
+            found_count = found_count + _run_transit_curve(
+                ev_label, t_mv, f_mv, e_mv, meta_mv, active_field_url
+            )
+
+    for cand_path, is_cat_file, _ in local_parquet_items:
+        if is_cat_file and cand_path in consumed_cat_paths:
+            continue
+        if not _has_worker_ram_headroom(log_path, "roman_transit product ingest"):
+            break
+        ev_label = os.path.splitext(os.path.basename(cand_path))[0].upper()
+        active_prod_url = mast_query_url + "&product=" + os.path.basename(cand_path)
+        f_inc, _ = _ingest_local_transit_parquet(cand_path, ev_label, active_prod_url)
+        found_count = found_count + f_inc
+
+    enforce_batch_synchronous_epoch_guard(batch_mono_records, output_paths, log_path)
+    for mono_rec in batch_mono_records:
+        if mono_rec.get("demoted", False):
+            found_count = max(0, (found_count - 1))
+
+    if evaluated_count > 0:
+        final_status = "ok"
+    elif low_epoch_skipped > 0:
+        final_status = "low_epoch_skipped"
+    else:
+        final_status = "ok"
+
+    update_pipeline_state(
+        "running",
+        "roman_transit_done",
+        output_paths["candidates_csv"],
+        output_paths["state_json"],
+        "roman_transit",
+        extra_fields={
+            "active_url": mast_query_url,
+            "active_source_url": mast_query_url,
+            "roman_transit_status": final_status,
+            "roman_transit_low_epoch_skipped": low_epoch_skipped,
+            "roman_transit_evaluated_count": evaluated_count,
+            "roman_mast_datasets_count": len(datasets),
+            "roman_mast_safe_products_count": len(safe_products),
+            "roman_mast_downloaded_count": downloaded_count,
+            "roman_mast_multivisit_curves": multivisit_lc_count,
+            "roman_mast_last_query": query_summary,
+        }
+    )
+    if isinstance(scan_meta, dict):
+        scan_meta["total_count"] = len(datasets)
+        scan_meta["next_offset"] = len(datasets)
+    return found_count
+
+
 def parse_worker_args():
     parser = argparse.ArgumentParser(description="XWorlds Roman-Prep Discovery Worker")
     parser.add_argument(
         "--mode",
-        choices=["sibling", "sector", "faint", "microlensing", "ogle", "candidates", "roman_mast"],
+        choices=["sibling", "sector", "faint", "microlensing", "ogle", "candidates", "roman_mast", "roman_transit"],
         default="sibling"
     )
     parser.add_argument("--sector", type=int, default=config.SECTOR_DEFAULT)
@@ -5096,6 +5623,26 @@ def run_worker_pipeline():
     elif args.mode == "roman_mast" and args.offline:
         init_meta["active_url"] = "local://ROMAN_SIM"
         init_meta["active_source_url"] = "local://ROMAN_SIM"
+    elif args.mode == "roman_transit" and (not args.offline):
+        init_src_url = str(args.custom_url).strip()
+        if len(init_src_url) == 0:
+            init_src_url = str(args.dataset_url).strip()
+        if len(init_src_url) == 0:
+            init_src_url = (
+                "mast://roman_wfi?mode=roman_transit&ra="
+                + format(float(args.ra), ".4f")
+                + "&dec="
+                + format(float(args.dec), "+.4f")
+                + "&radius_arcmin="
+                + format(min(float(args.radius_arcmin), 30.0), ".1f")
+            )
+            if args.filters is not None and str(args.filters).strip() != "":
+                init_src_url = init_src_url + "&filters=" + str(args.filters).strip()
+        init_meta["active_url"] = init_src_url
+        init_meta["active_source_url"] = init_src_url
+    elif args.mode == "roman_transit" and args.offline:
+        init_meta["active_url"] = "local://ROMAN_GBDTS_TRANSIT_SIM"
+        init_meta["active_source_url"] = "local://ROMAN_GBDTS_TRANSIT_SIM"
 
     update_pipeline_state(
         "running",
@@ -5118,7 +5665,7 @@ def run_worker_pipeline():
         "latest_release_id": None
     }
 
-    if (not args.offline) and (args.mode not in ("candidates", "roman_mast")):
+    if (not args.offline) and (args.mode not in ("candidates", "roman_mast", "roman_transit")):
         run_live_preflight_probe(args.mode, log_path, offline=False)
 
     # Step 3: Dispatch selected science scan mode
@@ -5203,6 +5750,21 @@ def run_worker_pipeline():
             radius_arcmin=args.radius_arcmin,
             filters=args.filters,
             ml_sampler=args.ml_sampler,
+            scan_meta=batch_meta,
+            download_roman=args.download_roman,
+            roman_cache_dir=args.roman_cache_dir,
+            roman_max_mb=args.roman_max_mb
+        )
+    elif args.mode == "roman_transit":
+        new_found = scan_roman_transit_targets(
+            args.targets,
+            args.custom_url,
+            args.offline,
+            output_paths,
+            ra_val=args.ra,
+            dec_val=args.dec,
+            radius_arcmin=args.radius_arcmin,
+            filters=args.filters,
             scan_meta=batch_meta,
             download_roman=args.download_roman,
             roman_cache_dir=args.roman_cache_dir,

@@ -174,6 +174,9 @@
     if (typeof window.syncModeDependentFields === "function") {
       window.syncModeDependentFields();
     }
+    if (typeof window.syncScanModePickerUI === "function") {
+      window.syncScanModePickerUI();
+    }
 
     if (restoredAny) {
       window._localFormRestored = true;
@@ -524,7 +527,8 @@
     payload.ml_sampler = (rawSampler === "nested") ? "nested" : "emcee";
     payload.candidate_type = rawCtype;
     payload.target_filter = filterEl ? String(filterEl.value || "").trim() : "";
-    if (String(payload.mode || "").trim().toLowerCase() === "roman_mast") {
+    var payloadModeLow = String(payload.mode || "").trim().toLowerCase();
+    if (payloadModeLow === "roman_mast" || payloadModeLow === "roman_transit") {
       if (payload.ra === undefined) {
         var rRa = document.getElementById("roman-ra");
         var raNum = rRa ? parseFloat(rRa.value) : NaN;
@@ -578,6 +582,9 @@
     var scanMode = String(rec.scan_mode || "").trim().toLowerCase();
     var hlsp = String(rec.hlsp_source || "").trim().toUpperCase();
     var dec = String(rec.decision || "").trim().toLowerCase();
+    if (scanMode === "roman_transit") {
+      return "transit";
+    }
     if (scanMode === "ogle" || scanMode === "microlensing" || scanMode === "roman_mast") {
       return "microlensing";
     }
@@ -612,13 +619,16 @@
     }
     var hlsp = String(rec.hlsp_source || "").trim().toUpperCase();
     var scanMode = String(rec.scan_mode || "").trim().toLowerCase();
+    if (hlsp === "ROMAN_SIM") {
+      return true;
+    }
     if (scanMode === "offline") {
       return true;
     }
     if (rec.is_simulated === false) {
       return false;
     }
-    if (scanMode === "roman_mast") {
+    if (scanMode === "roman_mast" || scanMode === "roman_transit") {
       return false;
     }
     if (hlsp === "ROMAN") {
@@ -633,7 +643,7 @@
       return false;
     }
     var scanMode = String(rec.scan_mode || "").trim().toLowerCase();
-    if (scanMode === "roman_mast") {
+    if (scanMode === "roman_mast" || scanMode === "roman_transit") {
       return true;
     }
     var imgPath = String(rec.image_path || "").trim().toLowerCase().replace(/\\/g, "/");
@@ -1349,9 +1359,420 @@
     }
   }
 
+  var SCAN_MODE_META = {
+    roman_mast: {
+      title: "Roman WFI Microlensing",
+      sub: "Roman WFI \u2022 MAST Microlensing",
+      pillText: "LIVE",
+      pillClass: "mode-pill mode-pill-live"
+    },
+    roman_transit: {
+      title: "Roman WFI Transits",
+      sub: "Roman WFI \u2022 MAST Transits",
+      pillText: "LIVE",
+      pillClass: "mode-pill mode-pill-live"
+    },
+    ogle: {
+      title: "OGLE Bulge Microlensing",
+      sub: "OGLE EWS \u2022 Bulge Microlensing",
+      pillText: "LIVE",
+      pillClass: "mode-pill mode-pill-live"
+    },
+    sibling: {
+      title: "TESS TOI Sibling Hunter",
+      sub: "TESS TOIs \u2022 Sibling Hunter",
+      pillText: "LIVE",
+      pillClass: "mode-pill mode-pill-live"
+    },
+    sector: {
+      title: "TESS Sector Manifest",
+      sub: "TESS Sectors \u2022 Manifest Slicer",
+      pillText: "LIVE",
+      pillClass: "mode-pill mode-pill-live"
+    },
+    faint: {
+      title: "TESS Faint HLSP",
+      sub: "QLP / TGLC \u2022 1D Light Curves",
+      pillText: "LIVE",
+      pillClass: "mode-pill mode-pill-live"
+    },
+    microlensing: {
+      title: "Roman VBBL Benchmark",
+      sub: "Local Synthetic \u2022 VBBL Lensing",
+      pillText: "OFFLINE",
+      pillClass: "mode-pill mode-pill-offline"
+    },
+    candidates: {
+      title: "Saved Candidates Archive",
+      sub: "Local Re-Vet \u2022 Permanent Exports",
+      pillText: "OFFLINE",
+      pillClass: "mode-pill mode-pill-offline"
+    }
+  };
+
+  function getScanModeOptionNodes() {
+    var sheetEl = document.getElementById("scan-mode-sheet");
+    if (sheetEl && typeof sheetEl.querySelectorAll === "function") {
+      return sheetEl.querySelectorAll(".mode-option");
+    }
+    if (typeof document.querySelectorAll === "function") {
+      return document.querySelectorAll(".mode-option");
+    }
+    return [];
+  }
+
+  function setElClassActive(el, className, active) {
+    if (!el) {
+      return;
+    }
+    if (el.classList && typeof el.classList.add === "function" && typeof el.classList.remove === "function") {
+      if (active) {
+        el.classList.add(className);
+      } else {
+        el.classList.remove(className);
+      }
+      return;
+    }
+    var cur = String(el.className || "").trim();
+    var parts = cur ? cur.split(/\s+/) : [];
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] && parts[i] !== className) {
+        out.push(parts[i]);
+      }
+    }
+    if (active) {
+      out.push(className);
+    }
+    el.className = out.join(" ");
+  }
+
+  function syncScanModePickerUI() {
+    var modeEl = document.getElementById("scan-mode");
+    var rawVal = modeEl ? String(modeEl.value || "").trim() : "roman_mast";
+    if (!rawVal || !Object.prototype.hasOwnProperty.call(SCAN_MODE_META, rawVal)) {
+      rawVal = "roman_mast";
+    }
+    var meta = SCAN_MODE_META[rawVal];
+    var titleEl = document.getElementById("scan-mode-trigger-title");
+    var subEl = document.getElementById("scan-mode-trigger-sub");
+    var pillEl = document.getElementById("scan-mode-trigger-pill");
+    if (titleEl) {
+      titleEl.textContent = meta.title;
+    }
+    if (subEl) {
+      subEl.textContent = meta.sub;
+    }
+    if (pillEl) {
+      pillEl.textContent = meta.pillText;
+      pillEl.className = meta.pillClass;
+    }
+
+    var opts = getScanModeOptionNodes();
+    for (var i = 0; i < opts.length; i++) {
+      var optEl = opts[i];
+      if (!optEl) {
+        continue;
+      }
+      var optVal = "";
+      if (typeof optEl.getAttribute === "function") {
+        optVal = String(optEl.getAttribute("data-mode-value") || "").trim();
+      } else if (optEl.dataset && optEl.dataset.modeValue) {
+        optVal = String(optEl.dataset.modeValue).trim();
+      }
+      var isActive = (optVal === rawVal);
+      setElClassActive(optEl, "is-active", isActive);
+      if (typeof optEl.setAttribute === "function") {
+        optEl.setAttribute("aria-selected", isActive ? "true" : "false");
+      }
+    }
+  }
+
+  function isScanModeSheetOpen() {
+    var sheetEl = document.getElementById("scan-mode-sheet");
+    if (!sheetEl) {
+      return false;
+    }
+    if (sheetEl.hidden === false && sheetEl.style && sheetEl.style.display !== "none") {
+      return true;
+    }
+    if (sheetEl.classList && typeof sheetEl.classList.contains === "function") {
+      return sheetEl.classList.contains("is-open");
+    }
+    return String(sheetEl.className || "").indexOf("is-open") >= 0;
+  }
+
+  function openScanModeSheet() {
+    var sheetEl = document.getElementById("scan-mode-sheet");
+    var triggerEl = document.getElementById("scan-mode-trigger");
+    if (!sheetEl) {
+      return;
+    }
+    syncScanModePickerUI();
+    sheetEl.hidden = false;
+    if (typeof sheetEl.removeAttribute === "function") {
+      sheetEl.removeAttribute("hidden");
+    }
+    if (sheetEl.style) {
+      sheetEl.style.display = "block";
+    }
+    setElClassActive(sheetEl, "is-open", true);
+    if (triggerEl && typeof triggerEl.setAttribute === "function") {
+      triggerEl.setAttribute("aria-expanded", "true");
+    }
+    var opts = getScanModeOptionNodes();
+    var modeEl = document.getElementById("scan-mode");
+    var activeVal = modeEl ? String(modeEl.value || "") : "";
+    for (var i = 0; i < opts.length; i++) {
+      var o = opts[i];
+      if (!o || typeof o.getAttribute !== "function") {
+        continue;
+      }
+      if (String(o.getAttribute("data-mode-value") || "") === activeVal) {
+        if (typeof o.focus === "function") {
+          try {
+            o.focus({ preventScroll: true });
+          } catch (err) {
+            try {
+              o.focus();
+            } catch (err2) {}
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  function closeScanModeSheet(restoreFocus) {
+    var sheetEl = document.getElementById("scan-mode-sheet");
+    var triggerEl = document.getElementById("scan-mode-trigger");
+    if (sheetEl) {
+      setElClassActive(sheetEl, "is-open", false);
+      sheetEl.hidden = true;
+      if (typeof sheetEl.setAttribute === "function") {
+        sheetEl.setAttribute("hidden", "");
+      }
+      if (sheetEl.style) {
+        sheetEl.style.display = "none";
+      }
+    }
+    if (triggerEl && typeof triggerEl.setAttribute === "function") {
+      triggerEl.setAttribute("aria-expanded", "false");
+    }
+    if (restoreFocus && triggerEl && typeof triggerEl.focus === "function") {
+      try {
+        triggerEl.focus({ preventScroll: true });
+      } catch (err) {
+        try {
+          triggerEl.focus();
+        } catch (err2) {}
+      }
+    }
+  }
+
+  function dispatchModeChangeEvent(modeEl) {
+    if (!modeEl) {
+      return;
+    }
+    if (typeof modeEl.dispatchEvent === "function") {
+      var ev = null;
+      if (typeof Event === "function") {
+        try {
+          ev = new Event("change", { bubbles: true });
+        } catch (err) {
+          ev = null;
+        }
+      }
+      if (!ev && document && typeof document.createEvent === "function") {
+        try {
+          ev = document.createEvent("Event");
+          ev.initEvent("change", true, false);
+        } catch (err) {
+          ev = null;
+        }
+      }
+      if (ev) {
+        modeEl.dispatchEvent(ev);
+        return;
+      }
+    }
+    if (typeof modeEl.trigger === "function") {
+      modeEl.trigger("change");
+    }
+  }
+
+  function selectScanModeFromPicker(modeVal) {
+    var modeEl = document.getElementById("scan-mode");
+    var cleanVal = String(modeVal || "").trim();
+    if (!cleanVal || !Object.prototype.hasOwnProperty.call(SCAN_MODE_META, cleanVal)) {
+      return;
+    }
+    if (modeEl) {
+      modeEl.value = cleanVal;
+      dispatchModeChangeEvent(modeEl);
+    }
+    syncScanModePickerUI();
+    closeScanModeSheet(true);
+  }
+
+  function attachScanModeValueObserver(modeEl) {
+    if (!modeEl || modeEl._xworldsValueObserved) {
+      return;
+    }
+    try {
+      var ownDesc = Object.getOwnPropertyDescriptor(modeEl, "value");
+      var proto = (typeof Object.getPrototypeOf === "function") ? Object.getPrototypeOf(modeEl) : null;
+      var protoDesc = null;
+      while (proto && !protoDesc) {
+        protoDesc = Object.getOwnPropertyDescriptor(proto, "value");
+        proto = (typeof Object.getPrototypeOf === "function") ? Object.getPrototypeOf(proto) : null;
+      }
+      var targetDesc = (ownDesc && (ownDesc.get || ownDesc.set)) ? ownDesc : protoDesc;
+      if (targetDesc && typeof targetDesc.get === "function" && typeof targetDesc.set === "function" && targetDesc.configurable !== false) {
+        Object.defineProperty(modeEl, "value", {
+          configurable: true,
+          enumerable: true,
+          get: function() {
+            return targetDesc.get.call(this);
+          },
+          set: function(nextVal) {
+            targetDesc.set.call(this, nextVal);
+            syncScanModePickerUI();
+          }
+        });
+        modeEl._xworldsValueObserved = true;
+      } else if (ownDesc && Object.prototype.hasOwnProperty.call(ownDesc, "value") && ownDesc.configurable !== false) {
+        var backingVal = ownDesc.value;
+        Object.defineProperty(modeEl, "value", {
+          configurable: true,
+          enumerable: true,
+          get: function() {
+            return backingVal;
+          },
+          set: function(nextVal) {
+            backingVal = nextVal;
+            syncScanModePickerUI();
+          }
+        });
+        modeEl._xworldsValueObserved = true;
+      }
+    } catch (err) {}
+  }
+
+  function initScanModePicker() {
+    var modeEl = document.getElementById("scan-mode");
+    var triggerEl = document.getElementById("scan-mode-trigger");
+    var sheetEl = document.getElementById("scan-mode-sheet");
+    var backdropEl = document.getElementById("scan-mode-backdrop");
+    var closeBtn = document.getElementById("scan-mode-close");
+    var labelEl = document.getElementById("scan-mode-label");
+
+    if (!modeEl || !triggerEl || !sheetEl) {
+      return;
+    }
+
+    setElClassActive(modeEl, "sr-only-select", true);
+    modeEl.tabIndex = -1;
+    if (typeof modeEl.setAttribute === "function") {
+      modeEl.setAttribute("aria-hidden", "true");
+    }
+
+    if (labelEl && typeof labelEl.addEventListener === "function") {
+      labelEl.addEventListener("click", function(ev) {
+        if (ev && typeof ev.preventDefault === "function") {
+          ev.preventDefault();
+        }
+        openScanModeSheet();
+      });
+    }
+
+    if (typeof triggerEl.addEventListener === "function") {
+      triggerEl.addEventListener("click", function() {
+        if (isScanModeSheetOpen()) {
+          closeScanModeSheet(false);
+        } else {
+          openScanModeSheet();
+        }
+      });
+    }
+
+    if (closeBtn && typeof closeBtn.addEventListener === "function") {
+      closeBtn.addEventListener("click", function() {
+        closeScanModeSheet(true);
+      });
+    }
+
+    if (backdropEl && typeof backdropEl.addEventListener === "function") {
+      backdropEl.addEventListener("click", function() {
+        closeScanModeSheet(true);
+      });
+    }
+
+    var opts = getScanModeOptionNodes();
+    for (var i = 0; i < opts.length; i++) {
+      (function(optEl) {
+        if (!optEl || typeof optEl.addEventListener !== "function") {
+          return;
+        }
+        optEl.addEventListener("click", function() {
+          var val = "";
+          if (typeof optEl.getAttribute === "function") {
+            val = String(optEl.getAttribute("data-mode-value") || "").trim();
+          }
+          selectScanModeFromPicker(val);
+        });
+      })(opts[i]);
+    }
+
+    if (typeof modeEl.addEventListener === "function") {
+      modeEl.addEventListener("change", syncScanModePickerUI);
+    }
+
+    if (document && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", function(ev) {
+        if (ev && (ev.key === "Escape" || ev.key === "Esc") && isScanModeSheetOpen()) {
+          if (typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+          }
+          closeScanModeSheet(true);
+        }
+      });
+      document.addEventListener("click", function(ev) {
+        if (!isScanModeSheetOpen()) {
+          return;
+        }
+        var target = ev ? ev.target : null;
+        if (!target) {
+          return;
+        }
+        var fieldEl = document.getElementById("scan-mode-field");
+        if (fieldEl && typeof fieldEl.contains === "function") {
+          if (!fieldEl.contains(target)) {
+            closeScanModeSheet(false);
+          }
+          return;
+        }
+        var inside = (target === triggerEl || target === labelEl || target === sheetEl);
+        if (!inside && sheetEl && typeof sheetEl.contains === "function" && sheetEl.contains(target)) {
+          inside = true;
+        }
+        if (!inside) {
+          closeScanModeSheet(false);
+        }
+      });
+    }
+
+    attachScanModeValueObserver(modeEl);
+    syncScanModePickerUI();
+  }
+
   window.fetchStatus = fetchStatus;
   window.fetchLog = fetchLog;
   window.fetchCandidates = fetchCandidates;
+  window.syncScanModePickerUI = syncScanModePickerUI;
+  window.openScanModeSheet = openScanModeSheet;
+  window.closeScanModeSheet = closeScanModeSheet;
+  window.selectScanModeFromPicker = selectScanModeFromPicker;
   window.hasValidExportImagePath = hasValidExportImagePath;
   window.hasValidExportFitsPath = hasValidExportFitsPath;
   window.buildExportAssetUrl = buildExportAssetUrl;
@@ -1368,6 +1789,7 @@
   window.resetFitsZoom = resetFitsZoom;
 
   restoreScanFormFromStorage();
+  initScanModePicker();
   attachFormPersistenceListeners();
   attachCopyLogListener();
   attachFitsInspectorListeners();
