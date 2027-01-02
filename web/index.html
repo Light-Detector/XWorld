@@ -86,11 +86,44 @@
       min-height: 28px;
     }
     .btn-sync:active { opacity: 0.85; }
+    .btn-sync:disabled { opacity: 0.55; cursor: not-allowed; }
+    .sync-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .dataset-count {
+      font-size: 12px;
+      font-weight: 600;
+      color: #7ee787;
+      margin-top: 4px;
+    }
+    .targets-hint {
+      font-size: 11px;
+      color: #d29922;
+      margin-top: 2px;
+    }
+    .roman-box {
+      border: 1px solid #21262d;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 8px;
+      background: #0d1117;
+    }
+    .roman-box-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #79c0ff;
+      margin-bottom: 6px;
+    }
     .sync-meta {
       font-size: 11px;
       color: #8b949e;
       margin-top: 3px;
     }
+    .sync-meta.syncing { color: #58a6ff; }
+    .sync-meta.sync-error { color: #f85149; }
     .readonly-url {
       background: #0d1117;
       color: #7ee787;
@@ -439,10 +472,49 @@
           <option value="sibling">Mask-and-Strip Sibling Hunter (TESS TOIs)</option>
           <option value="sector">Blind TESS Sector Manifest Slicer (MAST)</option>
           <option value="faint">Faint Star 1D HLSP Hunter (QLP / TGLC)</option>
-          <option value="microlensing">Roman-Cadence Microlensing Anomaly Engine</option>
+          <option value="microlensing">Roman-Cadence Microlensing Anomaly Engine (Synthetic — local://MulensModel/VBBL_Roman)</option>
           <option value="ogle">Live OGLE Bulge Microlensing Hunter (EWS)</option>
+          <option value="roman_mast">Live Roman WFI Microlensing (MAST)</option>
           <option value="candidates">Saved Candidates (Re-Vet / Demo)</option>
         </select>
+      </div>
+
+      <div class="roman-box" id="roman-mast-fields" style="display:none">
+        <div class="roman-box-title">Live Roman WFI MAST Parameters (v4 verified defaults)</div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="roman-ra">RA (deg)</label>
+            <input id="roman-ra" type="number" value="266.4168" step="0.0001" min="0" max="360">
+          </div>
+          <div class="field">
+            <label for="roman-dec">Dec (deg)</label>
+            <input id="roman-dec" type="number" value="-29.0078" step="0.0001" min="-90" max="90">
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="roman-radius-arcmin">Radius (arcmin)</label>
+            <input id="roman-radius-arcmin" type="number" value="30.0" step="0.5" min="0.5" max="30">
+          </div>
+          <div class="field">
+            <label for="roman-filters">Filters</label>
+            <input id="roman-filters" type="text" value="F146" placeholder="F146">
+          </div>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="roman-max-mb">Cache Cap (MB)</label>
+            <input id="roman-max-mb" type="number" value="130.0" step="1" min="1" max="500">
+          </div>
+          <div class="field">
+            <label for="roman-cache-dir">Roman Cache Dir</label>
+            <input id="roman-cache-dir" type="text" value="/tmp/roman_live_15/roman_cache">
+          </div>
+        </div>
+        <label class="check-row" style="margin-bottom:0">
+          <input id="roman-download" type="checkbox" checked>
+          <span>Download bounded safe Roman Parquet files (no .asdf)</span>
+        </label>
       </div>
 
       <div class="field" id="candidate-type-field" style="display:none">
@@ -470,9 +542,14 @@
       <div class="field">
         <div class="label-row">
           <label for="datasetSelect">Dataset / Release (Auto-Updated)</label>
-          <button id="sync-releases-btn" class="btn-sync" type="button" onclick="syncReleases()">Sync Releases</button>
+          <div class="sync-actions">
+            <button id="sync-releases-btn" class="btn-sync" type="button" onclick="syncReleases()">Sync Releases</button>
+            <button id="sync-all-btn" class="btn-sync" type="button" onclick="syncAllReleases()">Sync All</button>
+          </div>
         </div>
         <select id="datasetSelect"></select>
+        <div id="dataset-count" class="dataset-count">Available: Loading...</div>
+        <div id="targets-hint" class="targets-hint">Suggested safe Targets: 10-25 (RAM &lt; 3.50 GiB)</div>
         <div id="sync-status" class="sync-meta">Synced: Loading...</div>
       </div>
 
@@ -616,6 +693,20 @@
     var initialServerState = null;
     var lastKnownWorkerStatus = "idle";
     var autoCheckedOfflineForMicro = false;
+    var autoSetTargetsForRomanMast = false;
+    var prevTargetsBeforeRomanMast = "";
+    var syncTimerId = null;
+
+    var ROMAN_MAST_DEFAULTS = {
+      ra: 266.4168,
+      dec: -29.0078,
+      radius_arcmin: 30.0,
+      filters: "F146",
+      download_roman: true,
+      roman_max_mb: 130.0,
+      roman_cache_dir: "/tmp/roman_live_15/roman_cache",
+      targets: 50
+    };
 
     function resolveCurrentDatasetId() {
       var entry = getSelectedDatasetEntry();
@@ -626,6 +717,7 @@
       var mVal = modeEl ? modeEl.value : "sibling";
       if (mVal === "sibling") { return "exofop_all_tois"; }
       if (mVal === "microlensing") { return "roman_vbbl_bench"; }
+      if (mVal === "roman_mast") { return "roman_mast_f146_gc"; }
       if (mVal === "ogle") { return "ogle_live_2026"; }
       if (mVal === "candidates") { return "saved_candidates"; }
       if (mVal === "faint") { return "qlp_104"; }
@@ -661,6 +753,7 @@
     function renderSyncStatusBanner(data) {
       var syncEl = document.getElementById("sync-status");
       if (!syncEl) { return; }
+      syncEl.className = "sync-meta";
       var modeEl = document.getElementById("scan-mode");
       var curMode = modeEl ? modeEl.value : "sibling";
       var summary = (data && data.new_releases_summary) ? data.new_releases_summary : latestReleasesSummary;
@@ -668,17 +761,66 @@
         syncEl.textContent = "Synced: " + summary.modes[curMode].message;
         return;
       }
-      if (summary && summary.has_updates && summary.banner) {
-        syncEl.textContent = summary.banner;
-        return;
-      }
       if (summary && summary.modes && summary.modes[curMode] && summary.modes[curMode].message) {
         syncEl.textContent = "Synced: " + summary.modes[curMode].message;
+        return;
+      }
+      if (summary && summary.has_updates && summary.banner) {
+        syncEl.textContent = summary.banner;
         return;
       }
       var tsText = (data && data.updated_at_ist) ? data.updated_at_ist : "Ready";
       syncEl.textContent = "Synced: " + tsText;
     }
+
+    function getFallbackTargetsHint(curMode) {
+      if (curMode === "roman_mast") { return "Suggested safe Targets: 15-50 (bounded 130 MB cache, RAM < 3.50 GiB)"; }
+      if (curMode === "microlensing") { return "Suggested safe Targets: 5-15 (synthetic, RAM < 3.50 GiB)"; }
+      if (curMode === "ogle") { return "Suggested safe Targets: 10-25 (emcee) or 5-10 (dynesty), RAM < 3.50 GiB"; }
+      if (curMode === "candidates") { return "Suggested safe Targets: 5-20 (dynesty) or 15-50 (emcee), RAM < 3.50 GiB"; }
+      if (curMode === "sector") { return "Suggested safe Targets: 15-30 (RAM < 3.50 GiB)"; }
+      return "Suggested safe Targets: 10-25 (RAM < 3.50 GiB)";
+    }
+
+    function renderDatasetCountAndHint() {
+      var modeEl = document.getElementById("scan-mode");
+      var curMode = modeEl ? modeEl.value : "sibling";
+      var countEl = document.getElementById("dataset-count");
+      var hintEl = document.getElementById("targets-hint");
+      var entry = getSelectedDatasetEntry();
+
+      if (countEl) {
+        var countText = "";
+        if (entry && entry.count_label) {
+          countText = String(entry.count_label);
+        } else if (curMode === "microlensing") {
+          countText = "Synthetic (generated on demand)";
+        } else if (curMode === "roman_mast") {
+          countText = "Live MAST query on launch (click Sync Releases to check cache)";
+        } else if (curMode === "candidates") {
+          countText = "Local saved FITS archive";
+        } else {
+          countText = "Count pending (click Sync Releases)";
+        }
+        if (curMode === "candidates" && entry && entry.category_counts) {
+          var ctypeEl = document.getElementById("candidate-type");
+          var curCtype = ctypeEl ? String(ctypeEl.value || "ogle").trim().toLowerCase() : "ogle";
+          if (entry.category_counts[curCtype] !== undefined) {
+            countText = countText + " — " + curCtype + ": " + String(entry.category_counts[curCtype]);
+          }
+        }
+        countEl.textContent = "Available: " + countText;
+      }
+
+      if (hintEl) {
+        if (entry && entry.safe_targets_hint) {
+          hintEl.textContent = String(entry.safe_targets_hint);
+        } else {
+          hintEl.textContent = getFallbackTargetsHint(curMode);
+        }
+      }
+    }
+    window.renderDatasetCountAndHint = renderDatasetCountAndHint;
 
     function getSelectedDatasetEntry() {
       var modeEl = document.getElementById("scan-mode");
@@ -716,7 +858,7 @@
       if (ctypeField && ctypeField.style) {
         ctypeField.style.display = (curMode === "candidates") ? "" : "none";
       }
-      var showSampler = (curMode === "ogle" || (curMode === "candidates" && (curCtype === "ogle" || curCtype === "simulated")));
+      var showSampler = (curMode === "ogle" || curMode === "roman_mast" || (curMode === "candidates" && (curCtype === "ogle" || curCtype === "simulated")));
       var samplerField = document.getElementById("ml-sampler-field");
       if (samplerField && samplerField.style) {
         samplerField.style.display = showSampler ? "" : "none";
@@ -724,6 +866,10 @@
       var samplerEl = document.getElementById("ml-sampler");
       if (samplerEl) {
         samplerEl.disabled = !showSampler;
+      }
+      var romanField = document.getElementById("roman-mast-fields");
+      if (romanField && romanField.style) {
+        romanField.style.display = (curMode === "roman_mast") ? "" : "none";
       }
       var filterField = document.getElementById("target-filter-field");
       if (filterField && filterField.style) {
@@ -743,7 +889,19 @@
           id: "saved_candidates",
           label: "Saved Permanent Exports & ECSV/CSV Archive",
           url: "local://data/exports/permanent",
-          sector: 0
+          sector: 0,
+          count_label: "Local saved FITS archive",
+          safe_targets_hint: getFallbackTargetsHint("candidates")
+        }];
+      } else if (modeEl.value === "roman_mast" && opts.length === 0) {
+        opts = [{
+          id: "roman_mast_f146_gc",
+          label: "Roman WFI Live Bulge/GC (F146, r=30', v4 defaults)",
+          url: "mast://roman_wfi?ra=266.4168&dec=-29.0078&radius_arcmin=30.0&filters=F146",
+          sector: 0,
+          defaults: ROMAN_MAST_DEFAULTS,
+          count_label: "Live MAST query on launch",
+          safe_targets_hint: getFallbackTargetsHint("roman_mast")
         }];
       }
       var prevVal = dsEl.value;
@@ -789,6 +947,7 @@
         dsEl.value = targetVal;
       }
       updateAttachedUrlBox();
+      renderDatasetCountAndHint();
     }
 
     function applyInitialServerStateOnce(st) {
@@ -830,6 +989,27 @@
       if (st.target_filter !== undefined && document.getElementById("target-filter")) {
         document.getElementById("target-filter").value = String(st.target_filter || "");
       }
+      if (st.roman_ra !== undefined && document.getElementById("roman-ra")) {
+        document.getElementById("roman-ra").value = String(st.roman_ra);
+      }
+      if (st.roman_dec !== undefined && document.getElementById("roman-dec")) {
+        document.getElementById("roman-dec").value = String(st.roman_dec);
+      }
+      if (st.roman_radius_arcmin !== undefined && document.getElementById("roman-radius-arcmin")) {
+        document.getElementById("roman-radius-arcmin").value = String(st.roman_radius_arcmin);
+      }
+      if (st.roman_filters !== undefined && document.getElementById("roman-filters")) {
+        document.getElementById("roman-filters").value = String(st.roman_filters || "F146");
+      }
+      if (st.roman_max_mb !== undefined && document.getElementById("roman-max-mb")) {
+        document.getElementById("roman-max-mb").value = String(st.roman_max_mb);
+      }
+      if (st.roman_cache_dir !== undefined && document.getElementById("roman-cache-dir")) {
+        document.getElementById("roman-cache-dir").value = String(st.roman_cache_dir || ROMAN_MAST_DEFAULTS.roman_cache_dir);
+      }
+      if (st.download_roman !== undefined && document.getElementById("roman-download")) {
+        document.getElementById("roman-download").checked = Boolean(st.download_roman);
+      }
       syncModeDependentFields();
       if (catalogOptions[modeSel.value]) {
         populateDatasetDropdown(false, st.dataset_url || "", st.sector);
@@ -840,20 +1020,87 @@
           applySavedOffsetForSelection();
         }
         renderSyncStatusBanner(catalogOptions);
+        renderDatasetCountAndHint();
         formSyncedOnce = true;
       }
     }
 
-    function loadCatalogOptions(forceRefresh) {
+    function setSyncButtonsBusy(isBusy, syncAllMode) {
       var btn = document.getElementById("sync-releases-btn");
-      if (btn && forceRefresh) {
-        btn.textContent = "Syncing...";
+      var allBtn = document.getElementById("sync-all-btn");
+      if (btn) {
+        btn.disabled = Boolean(isBusy);
+        btn.textContent = (isBusy && !syncAllMode) ? "Syncing..." : "Sync Releases";
       }
+      if (allBtn) {
+        allBtn.disabled = Boolean(isBusy);
+        allBtn.textContent = (isBusy && syncAllMode) ? "Syncing All..." : "Sync All";
+      }
+    }
+
+    function clearSyncProgressTimer() {
+      if (syncTimerId !== null) {
+        clearInterval(syncTimerId);
+        syncTimerId = null;
+      }
+    }
+
+    function loadCatalogOptions(forceRefresh, syncAllMode) {
+      var modeElStart = document.getElementById("scan-mode");
+      var reqMode = syncAllMode ? "all" : (modeElStart ? modeElStart.value : "sibling");
+      var syncEl = document.getElementById("sync-status");
+      var abortCtrl = null;
+      var abortTimerId = null;
+
+      clearSyncProgressTimer();
+      if (forceRefresh) {
+        setSyncButtonsBusy(true, Boolean(syncAllMode));
+        var startMs = Date.now();
+        var isLocalInstant = (reqMode === "microlensing" || reqMode === "candidates" || reqMode === "roman_mast");
+        if (syncEl) {
+          syncEl.className = "sync-meta syncing";
+          if (reqMode === "microlensing" || reqMode === "candidates") {
+            syncEl.textContent = "Checking local " + reqMode + " mode (no remote network calls)...";
+          } else if (reqMode === "roman_mast") {
+            syncEl.textContent = "Checking local Roman Parquet cache...";
+          } else {
+            syncEl.textContent = "Syncing " + reqMode + " releases (5s/req timeout)... 0s";
+          }
+        }
+        if (!isLocalInstant && typeof setInterval === "function") {
+          syncTimerId = setInterval(function() {
+            if (syncEl) {
+              var elapsedS = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+              syncEl.className = "sync-meta syncing";
+              syncEl.textContent = "Syncing " + reqMode + " releases (5s/req timeout)... " + String(elapsedS) + "s";
+            }
+          }, 1000);
+        }
+      }
+
       var reqPromise;
       if (forceRefresh) {
-        reqPromise = fetch("/api/sync-catalog", { method: "POST" }).then(function(r) {
+        var syncPayload = { mode: reqMode, all: Boolean(syncAllMode) };
+        var rCacheEl = document.getElementById("roman-cache-dir");
+        if (reqMode === "roman_mast" && rCacheEl && String(rCacheEl.value || "").trim() !== "") {
+          syncPayload.roman_cache_dir = String(rCacheEl.value).trim();
+        }
+        var fetchOpts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(syncPayload)
+        };
+        if (typeof AbortController === "function" && typeof setTimeout === "function") {
+          abortCtrl = new AbortController();
+          fetchOpts.signal = abortCtrl.signal;
+          var clientTimeoutMs = syncAllMode ? 18000 : 12000;
+          abortTimerId = setTimeout(function() {
+            abortCtrl.abort();
+          }, clientTimeoutMs);
+        }
+        reqPromise = fetch("/api/sync-catalog", fetchOpts).then(function(r) {
           if (!r.ok && r.status === 404) {
-            return fetch("/api/catalog_options?refresh=1");
+            return fetch("/api/catalog_options?refresh=1" + "&mode=" + encodeURIComponent(reqMode));
           }
           return r;
         });
@@ -866,8 +1113,15 @@
         });
       }
       reqPromise
-        .then(function(r) { return r.json(); })
+        .then(function(r) {
+          if (r && r.ok === false) {
+            throw new Error("HTTP " + String(r.status || 0));
+          }
+          return r.json();
+        })
         .then(function(data) {
+          if (abortTimerId !== null) { clearTimeout(abortTimerId); abortTimerId = null; }
+          clearSyncProgressTimer();
           catalogOptions = data || {};
           scanProgressMap = catalogOptions.scan_progress || {};
           latestReleasesSummary = catalogOptions.new_releases_summary || null;
@@ -914,20 +1168,35 @@
             }
             window._suppressInitialOffsetSync = false;
             renderSyncStatusBanner(catalogOptions);
+            renderDatasetCountAndHint();
           }
-          if (btn) {
-            btn.textContent = "Sync Releases";
+          if (forceRefresh) {
+            setSyncButtonsBusy(false, false);
           }
         })
-        .catch(function() {
-          if (btn) {
-            btn.textContent = "Sync Releases";
+        .catch(function(err) {
+          if (abortTimerId !== null) { clearTimeout(abortTimerId); abortTimerId = null; }
+          clearSyncProgressTimer();
+          if (forceRefresh) {
+            setSyncButtonsBusy(false, false);
+            if (syncEl) {
+              syncEl.className = "sync-meta sync-error";
+              if (err && err.name === "AbortError") {
+                syncEl.textContent = "Sync timed out — showing cached catalog.";
+              } else {
+                syncEl.textContent = "Sync failed (" + String((err && err.message) ? err.message : "network error") + ") — showing cached catalog.";
+              }
+            }
           }
         });
     }
 
     function syncReleases() {
-      loadCatalogOptions(true);
+      loadCatalogOptions(true, false);
+    }
+
+    function syncAllReleases() {
+      loadCatalogOptions(true, true);
     }
 
     (function() {
@@ -945,16 +1214,43 @@
               window.saveScanFormToStorage();
             }
           }
+          var tgtEl = document.getElementById("scan-targets");
+          if (modeEl.value === "roman_mast" && tgtEl) {
+            if (!autoSetTargetsForRomanMast) {
+              prevTargetsBeforeRomanMast = String(tgtEl.value || "15");
+            }
+            tgtEl.value = String(ROMAN_MAST_DEFAULTS.targets);
+            autoSetTargetsForRomanMast = true;
+            if (typeof window.saveScanFormToStorage === "function") {
+              window.saveScanFormToStorage();
+            }
+          } else if (modeEl.value !== "roman_mast" && autoSetTargetsForRomanMast && tgtEl) {
+            if (prevTargetsBeforeRomanMast) {
+              tgtEl.value = prevTargetsBeforeRomanMast;
+            }
+            autoSetTargetsForRomanMast = false;
+            if (typeof window.saveScanFormToStorage === "function") {
+              window.saveScanFormToStorage();
+            }
+          }
           populateDatasetDropdown(false, "", null);
           applySavedOffsetForSelection();
           syncModeDependentFields();
           renderSyncStatusBanner(catalogOptions);
+          renderDatasetCountAndHint();
+        });
+      }
+      var tgtInput = document.getElementById("scan-targets");
+      if (tgtInput) {
+        tgtInput.addEventListener("input", function() {
+          autoSetTargetsForRomanMast = false;
         });
       }
       var ctypeEl = document.getElementById("candidate-type");
       if (ctypeEl) {
         ctypeEl.addEventListener("change", function() {
           syncModeDependentFields();
+          renderDatasetCountAndHint();
         });
       }
       var offEl = document.getElementById("scan-offline");
@@ -971,6 +1267,7 @@
           updateAttachedUrlBox();
           applySavedOffsetForSelection();
           renderSyncStatusBanner(catalogOptions);
+          renderDatasetCountAndHint();
         });
       }
       var ordEl = document.getElementById("scan-order");
@@ -982,6 +1279,7 @@
         });
       }
       syncModeDependentFields();
+      renderDatasetCountAndHint();
     })();
 
     function escapeHtml(text) {
@@ -1046,6 +1344,26 @@
         candidate_type: ctypeEl ? (ctypeEl.value || "ogle") : "ogle",
         target_filter: filterEl ? String(filterEl.value || "").trim() : ""
       };
+      if (mode === "roman_mast") {
+        var rRaEl = document.getElementById("roman-ra");
+        var rDecEl = document.getElementById("roman-dec");
+        var rRadEl = document.getElementById("roman-radius-arcmin");
+        var rFiltEl = document.getElementById("roman-filters");
+        var rMaxEl = document.getElementById("roman-max-mb");
+        var rCacheEl = document.getElementById("roman-cache-dir");
+        var rDlEl = document.getElementById("roman-download");
+        var raParsed = rRaEl ? parseFloat(rRaEl.value) : NaN;
+        var decParsed = rDecEl ? parseFloat(rDecEl.value) : NaN;
+        var radParsed = rRadEl ? parseFloat(rRadEl.value) : NaN;
+        var maxMbParsed = rMaxEl ? parseFloat(rMaxEl.value) : NaN;
+        payload.ra = isNaN(raParsed) ? ROMAN_MAST_DEFAULTS.ra : raParsed;
+        payload.dec = isNaN(decParsed) ? ROMAN_MAST_DEFAULTS.dec : decParsed;
+        payload.radius_arcmin = isNaN(radParsed) ? ROMAN_MAST_DEFAULTS.radius_arcmin : radParsed;
+        payload.filters = rFiltEl ? (String(rFiltEl.value || "").trim() || ROMAN_MAST_DEFAULTS.filters) : ROMAN_MAST_DEFAULTS.filters;
+        payload.roman_max_mb = isNaN(maxMbParsed) ? ROMAN_MAST_DEFAULTS.roman_max_mb : maxMbParsed;
+        payload.roman_cache_dir = rCacheEl ? (String(rCacheEl.value || "").trim() || ROMAN_MAST_DEFAULTS.roman_cache_dir) : ROMAN_MAST_DEFAULTS.roman_cache_dir;
+        payload.download_roman = rDlEl ? Boolean(rDlEl.checked) : ROMAN_MAST_DEFAULTS.download_roman;
+      }
       if (typeof window.buildScanPayload === "function") {
         payload = window.buildScanPayload(payload);
       }

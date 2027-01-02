@@ -8176,6 +8176,327 @@ class TestXWorldsPipeline(unittest.TestCase):
             res_fits_js = subprocess.run([node_bin, "-e", node_fits_chk], capture_output=True, text=True)
             self.assertEqual(res_fits_js.returncode, 0, res_fits_js.stderr + "\n" + res_fits_js.stdout)
 
+    def test_roman_mast_ui_per_mode_sync_and_dataset_counts(self):
+        """Verify roman_mast daemon defaults/flags, per-mode fast sync, counts metadata, and UI."""
+        import http.server
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        from xworlds import catalog_index
+
+        with tempfile.TemporaryDirectory() as tmp_d:
+            orig_attrs = {
+                "CATALOG_CACHE_FILE": exo_daemon.CATALOG_CACHE_FILE,
+                "STATE_JSON": exo_daemon.STATE_JSON,
+                "CANDIDATES_CSV": exo_daemon.CANDIDATES_CSV,
+                "ECSV_FILE": exo_daemon.ECSV_FILE,
+                "SCAN_PROGRESS_JSON": exo_daemon.SCAN_PROGRESS_JSON,
+                "TOI_CACHE_CSV": exo_daemon.TOI_CACHE_CSV,
+                "EXPORTS_DIR": config.EXPORTS_DIR,
+            }
+            cache_p = os.path.join(tmp_d, "catalog_index.json")
+            state_p = os.path.join(tmp_d, "state.json")
+            prog_p = os.path.join(tmp_d, "scan_progress.json")
+            toi_p = os.path.join(tmp_d, "toi_cache.csv")
+            exp_p = os.path.join(tmp_d, "exports")
+            perm_ogle = os.path.join(exp_p, "permanent", "ogle")
+            perm_tess = os.path.join(exp_p, "permanent", "tess")
+            perm_sim = os.path.join(exp_p, "permanent", "simulated")
+            os.makedirs(perm_ogle, exist_ok=True)
+            os.makedirs(perm_tess, exist_ok=True)
+            os.makedirs(perm_sim, exist_ok=True)
+            for fp in (
+                os.path.join(perm_ogle, "o1.fits"),
+                os.path.join(perm_ogle, "o2.fits"),
+                os.path.join(perm_tess, "t1.fits"),
+                os.path.join(perm_sim, "s1.fits"),
+            ):
+                with open(fp, "wb") as fw:
+                    fw.write(b"FITS")
+
+            roman_parent = os.path.join(tmp_d, "roman_live_test")
+            roman_cache = os.path.join(roman_parent, "roman_cache")
+            os.makedirs(roman_cache, exist_ok=True)
+            for v_idx in range(15):
+                fname = "r01054_p_v0100200100" + str(1000 + v_idx) + "_267m27x51y29_f146_cat.parquet"
+                with open(os.path.join(roman_cache, fname), "wb") as fw:
+                    fw.write(b"PAR1")
+            with open(os.path.join(roman_parent, "state.json"), "w", encoding="utf-8") as frs:
+                json.dump({"roman_mast_safe_products_count": 48, "roman_mast_datasets_count": 50}, frs)
+
+            with open(toi_p, "w", encoding="utf-8") as ftoi:
+                ftoi.write("TIC ID,TOI\n100001,501.01\n100002,502.01\n100003,503.01\n")
+
+            try:
+                exo_daemon.CATALOG_CACHE_FILE = cache_p
+                exo_daemon.STATE_JSON = state_p
+                exo_daemon.CANDIDATES_CSV = os.path.join(tmp_d, "candidates.csv")
+                exo_daemon.ECSV_FILE = os.path.join(tmp_d, "candidates.ecsv")
+                exo_daemon.SCAN_PROGRESS_JSON = prog_p
+                exo_daemon.TOI_CACHE_CSV = toi_p
+                config.EXPORTS_DIR = exp_p
+
+                with open(state_p, "w", encoding="utf-8") as fst:
+                    json.dump({"roman_cache_dir": roman_cache, "roman_mast_safe_products_count": 48, "roman_mast_datasets_count": 50}, fst)
+
+                ogle_rows = []
+                for idx in range(1, 1421):
+                    ogle_rows.append('<A HREF="blg-' + str(idx).zfill(4) + '.html">2026-BLG-' + str(idx).zfill(4) + '</A>')
+                ogle_html = "<HTML><BODY><H1>OGLE-IV EWS 2026 SEASON</H1>" + " ".join(ogle_rows) + "</BODY></HTML>"
+                called_urls = []
+
+                def fake_fetch(url, timeout_sec=8):
+                    called_urls.append((url, timeout_sec))
+                    if "ogle" in url:
+                        return ogle_html
+                    return ""
+
+                with patch.object(catalog_index, "fetch_text_with_doh", return_value=""):
+                    catalog_index.discover_live_catalog_options(cache_p, force_refresh=True, ttl_hours=6)
+
+                httpd = http.server.HTTPServer(("127.0.0.1", 0), exo_daemon.ExoHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                base = "http://127.0.0.1:" + str(port)
+                try:
+                    # 1. Local synthetic / roman_mast / candidates sync skips remote network calls immediately
+                    with patch.object(catalog_index, "fetch_text_with_doh", side_effect=fake_fetch):
+                        for local_mode in ("microlensing", "candidates", "roman_mast"):
+                            called_urls.clear()
+                            req_loc = urllib.request.Request(
+                                base + "/api/sync-catalog",
+                                data=json.dumps({"mode": local_mode}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST"
+                            )
+                            res_loc = json.loads(urllib.request.urlopen(req_loc, timeout=5).read().decode("utf-8"))
+                            self.assertEqual(called_urls, [], "local mode must skip network: " + local_mode)
+                            self.assertTrue(res_loc["new_releases_summary"]["skipped_network"])
+                            self.assertEqual(res_loc["new_releases_summary"]["synced_mode"], local_mode)
+
+                        # 2. Per-mode sync for ogle probes ONLY OGLE_EWS_URL with short 5s timeout
+                        called_urls.clear()
+                        req_og = urllib.request.Request(
+                            base + "/api/sync-catalog",
+                            data=json.dumps({"mode": "ogle"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        res_og = json.loads(urllib.request.urlopen(req_og, timeout=5).read().decode("utf-8"))
+                        self.assertEqual(len(called_urls), 1)
+                        self.assertEqual(called_urls[0][0], catalog_index.OGLE_EWS_URL)
+                        self.assertEqual(called_urls[0][1], 5)
+                        self.assertEqual(res_og["new_releases_summary"]["synced_mode"], "ogle")
+                        self.assertEqual(res_og["ogle"][0]["available_count"], 1420)
+                        self.assertEqual(res_og["ogle"][0]["count_label"], "1,420 EWS events")
+
+                        # 3. Verify counts metadata for microlensing, roman_mast, sibling, candidates
+                        self.assertIsNone(res_og["microlensing"][0]["available_count"])
+                        self.assertEqual(res_og["microlensing"][0]["count_label"], "Synthetic (generated on demand)")
+                        self.assertEqual(res_og["roman_mast"][0]["available_count"], 48)
+                        self.assertEqual(res_og["roman_mast"][0]["count_label"], "15 cached visits / 48 safe MAST products")
+                        self.assertEqual(res_og["roman_mast"][0]["cached_visits"], 15)
+                        self.assertIn("RAM < 3.50 GiB", res_og["roman_mast"][0]["safe_targets_hint"])
+                        self.assertEqual(res_og["sibling"][0]["available_count"], 3)
+                        self.assertEqual(res_og["sibling"][0]["count_label"], "3 TOIs")
+                        self.assertEqual(res_og["candidates"][0]["available_count"], 4)
+                        self.assertEqual(res_og["candidates"][0]["category_counts"]["ogle"], 2)
+                        self.assertEqual(res_og["candidates"][0]["category_counts"]["tess"], 1)
+                        self.assertEqual(res_og["candidates"][0]["category_counts"]["simulated"], 1)
+
+                        # 4. Invalid sync mode rejected with HTTP 400
+                        req_bad_sync = urllib.request.Request(
+                            base + "/api/sync-catalog",
+                            data=json.dumps({"mode": "bogus"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as bad_sync_err:
+                            urllib.request.urlopen(req_bad_sync, timeout=5)
+                        self.assertEqual(bad_sync_err.exception.code, 400)
+
+                    # 5. POST /api/scan mode=roman_mast applies verified v4 defaults and forwards flags
+                    launched_cmds = []
+
+                    def fake_popen(cmd, **kwargs):
+                        launched_cmds.append(list(cmd))
+                        return type("DummyProc", (), {"pid": 999997})()
+
+                    with patch.object(exo_daemon.subprocess, "Popen", side_effect=fake_popen), \
+                         patch.object(exo_daemon, "is_worker_scan_active", return_value=False):
+                        req_rm = urllib.request.Request(
+                            base + "/api/scan",
+                            data=json.dumps({"mode": "roman_mast", "targets": 50, "offline": False}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        self.assertEqual(urllib.request.urlopen(req_rm, timeout=5).status, 200)
+
+                        req_rm_nodl = urllib.request.Request(
+                            base + "/api/scan",
+                            data=json.dumps({"mode": "roman_mast", "targets": 20, "download_roman": False, "offline": False}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        self.assertEqual(urllib.request.urlopen(req_rm_nodl, timeout=5).status, 200)
+
+                        req_rm_bad = urllib.request.Request(
+                            base + "/api/scan",
+                            data=json.dumps({"mode": "roman_mast", "roman_max_mb": -5}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST"
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as bad_rm_err:
+                            urllib.request.urlopen(req_rm_bad, timeout=5)
+                        self.assertEqual(bad_rm_err.exception.code, 400)
+
+                    cmd_def = launched_cmds[0]
+                    self.assertEqual(cmd_def[cmd_def.index("--mode") + 1], "roman_mast")
+                    self.assertEqual(cmd_def[cmd_def.index("--targets") + 1], "50")
+                    self.assertEqual(cmd_def[cmd_def.index("--ra") + 1], "266.4168")
+                    self.assertEqual(cmd_def[cmd_def.index("--dec") + 1], "-29.0078")
+                    self.assertEqual(cmd_def[cmd_def.index("--radius-arcmin") + 1], "30.0")
+                    self.assertEqual(cmd_def[cmd_def.index("--filters") + 1], "F146")
+                    self.assertIn("--download-roman", cmd_def)
+                    self.assertEqual(cmd_def[cmd_def.index("--roman-max-mb") + 1], "130.0")
+                    self.assertEqual(cmd_def[cmd_def.index("--roman-cache-dir") + 1], "/tmp/roman_live_15/roman_cache")
+                    self.assertNotIn("--offline", cmd_def)
+
+                    cmd_nodl = launched_cmds[1]
+                    self.assertNotIn("--download-roman", cmd_nodl)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                for k_attr, v_orig in orig_attrs.items():
+                    if k_attr == "EXPORTS_DIR":
+                        config.EXPORTS_DIR = v_orig
+                    else:
+                        setattr(exo_daemon, k_attr, v_orig)
+
+        # 6. Verify Web UI HTML & JS behavior in Node VM
+        with open(os.path.join(config.WEB_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
+            app_src = fa.read()
+        self.assertIn('value="roman_mast">Live Roman WFI Microlensing (MAST)</option>', html_src)
+        self.assertIn("local://MulensModel/VBBL_Roman", html_src)
+        self.assertIn('id="roman-mast-fields"', html_src)
+        self.assertIn('id="dataset-count"', html_src)
+        self.assertIn('id="targets-hint"', html_src)
+        self.assertIn('id="sync-all-btn"', html_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            import re
+            m_js = re.findall(r"<script(?![^>]*src=)[^>]*>([\s\S]*?)</script>", html_src)
+            inline_js = m_js[-1] if m_js else ""
+            node_chk = (
+                "const vm = require('vm');\n"
+                "(async () => {\n"
+                "  const store = {};\n"
+                "  function makeEl(extra) {\n"
+                "    const ls = {};\n"
+                "    return Object.assign({\n"
+                "      value: '', checked: false, disabled: false, textContent: '', innerHTML: '', className: '',\n"
+                "      style: {}, options: [], attrs: {},\n"
+                "      classList: { add: () => {}, remove: () => {} },\n"
+                "      addEventListener: (ev, fn) => { (ls[ev] = ls[ev] || []).push(fn); },\n"
+                "      trigger: (ev) => { (ls[ev] || []).forEach(fn => fn()); },\n"
+                "      appendChild: () => {}, setAttribute: function(k, v) { this.attrs[k] = v; }, getAttribute: function(k) { return this.attrs[k]; }\n"
+                "    }, extra || {});\n"
+                "  }\n"
+                "  const elems = {\n"
+                "    'scan-mode': makeEl({ value: 'sibling', options: [{ value: 'sibling' }, { value: 'ogle' }, { value: 'microlensing' }, { value: 'roman_mast' }, { value: 'candidates' }] }),\n"
+                "    'candidate-type': makeEl({ value: 'ogle', options: [{ value: 'ogle' }, { value: 'tess' }, { value: 'simulated' }] }),\n"
+                "    'candidate-type-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'ml-sampler': makeEl({ value: 'emcee', disabled: true, options: [{ value: 'emcee' }, { value: 'nested' }] }),\n"
+                "    'ml-sampler-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'roman-mast-fields': makeEl({ style: { display: 'none' } }),\n"
+                "    'roman-ra': makeEl({ value: '266.4168' }),\n"
+                "    'roman-dec': makeEl({ value: '-29.0078' }),\n"
+                "    'roman-radius-arcmin': makeEl({ value: '30.0' }),\n"
+                "    'roman-filters': makeEl({ value: 'F146' }),\n"
+                "    'roman-max-mb': makeEl({ value: '130.0' }),\n"
+                "    'roman-cache-dir': makeEl({ value: '/tmp/roman_live_15/roman_cache' }),\n"
+                "    'roman-download': makeEl({ checked: true }),\n"
+                "    'target-filter': makeEl({ value: '' }), 'target-filter-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'datasetSelect': makeEl({ value: '', options: [] }),\n"
+                "    'dataset-count': makeEl({ textContent: '' }),\n"
+                "    'targets-hint': makeEl({ textContent: '' }),\n"
+                "    'sync-status': makeEl({ textContent: '' }),\n"
+                "    'sync-releases-btn': makeEl({ textContent: 'Sync Releases' }),\n"
+                "    'sync-all-btn': makeEl({ textContent: 'Sync All' }),\n"
+                "    'attached-url': makeEl({ value: '' }),\n"
+                "    'scan-offset': makeEl({ value: '0' }), 'scan-targets': makeEl({ value: '15' }),\n"
+                "    'scan-order': makeEl({ value: 'reverse' }), 'scan-offline': makeEl({ checked: false }),\n"
+                "    'scan-skip-scanned': makeEl({ checked: true }), 'custom-url': makeEl({ value: '' }),\n"
+                "    'run-scan-btn': makeEl({}), 'worker-log': makeEl({ textContent: '' }),\n"
+                "    'cand-count': makeEl({}), 'cards-container': makeEl({})\n"
+                "  };\n"
+                "  const sampleCatalog = {\n"
+                "    sibling: [{ id: 'exofop_all_tois', label: 'All TOIs', url: 'https://exofop', sector: 0, available_count: 8066, count_label: '8,066 TOIs', safe_targets_hint: 'Suggested safe Targets: 10-25 (RAM < 3.50 GiB)' }],\n"
+                "    ogle: [{ id: 'ogle_live_2026', label: 'OGLE 2026', url: 'https://ogle', sector: 2026, available_count: 1420, count_label: '1,420 EWS events', safe_targets_hint: 'Suggested safe Targets: 10-25 (emcee) or 5-10 (dynesty), RAM < 3.50 GiB' }],\n"
+                "    microlensing: [{ id: 'roman_vbbl_bench', label: 'VBBL', url: 'local://MulensModel/VBBL_Roman', sector: 0, available_count: null, count_label: 'Synthetic (generated on demand)', safe_targets_hint: 'Suggested safe Targets: 5-15 (synthetic, RAM < 3.50 GiB)' }],\n"
+                "    roman_mast: [{ id: 'roman_mast_f146_gc', label: 'Roman Live', url: 'mast://roman_wfi', sector: 0, available_count: 48, count_label: '15 cached visits / 48 safe MAST products', safe_targets_hint: 'Suggested safe Targets: 15-50 (bounded 130 MB cache, RAM < 3.50 GiB)' }],\n"
+                "    candidates: [{ id: 'saved_candidates', label: 'Saved', url: 'local://data/exports/permanent', sector: 0, available_count: 4, count_label: '4 saved FITS (2 OGLE, 1 TESS, 1 sim)', category_counts: { ogle: 2, tess: 1, simulated: 1 }, safe_targets_hint: 'Suggested safe Targets: 5-20 (dynesty) or 15-50 (emcee), RAM < 3.50 GiB' }],\n"
+                "    scan_progress: {},\n"
+                "    new_releases_summary: { has_updates: false, synced_mode: 'all', modes: { ogle: { message: 'OGLE ok' }, microlensing: { message: 'Synthetic ok' }, roman_mast: { message: '15 cached visits / 48 safe MAST products' } } }\n"
+                "  };\n"
+                "  let syncBodies = []; let scanBody = null;\n"
+                "  const flush = () => new Promise(r => setTimeout(r, 20));\n"
+                "  const ctx = {\n"
+                "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
+                "    document: { body: makeEl({}), documentElement: makeEl({}), getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible', createElement: () => makeEl({}), createTextNode: (t) => ({ text: String(t || '') }), querySelector: () => null, querySelectorAll: () => [] },\n"
+                "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
+                "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout, clearTimeout,\n"
+                "    fetch: (url, opts) => {\n"
+                "      if (url === '/api/sync-catalog') { syncBodies.push(JSON.parse(opts.body)); return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(sampleCatalog) }); }\n"
+                "      if (url === '/api/catalog') { return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(sampleCatalog) }); }\n"
+                "      if (url === '/api/scan') { scanBody = JSON.parse(opts.body); return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('OK') }); }\n"
+                "      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(''), json: () => Promise.resolve({}) });\n"
+                "    },\n"
+                "    console, Promise, Number, String, Boolean, Math, Date, JSON, parseInt, parseFloat, isNaN, Error, Object\n"
+                "  };\n"
+                "  ctx.window = ctx; vm.createContext(ctx);\n"
+                "  vm.runInContext(" + json.dumps(inline_js) + ", ctx);\n"
+                "  vm.runInContext(" + json.dumps(app_src) + ", ctx);\n"
+                "  await flush();\n"
+                "  elems['scan-mode'].value = 'roman_mast'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['roman-mast-fields'].style.display !== '') throw new Error('roman-mast-fields must show');\n"
+                "  if (elems['ml-sampler'].disabled !== false) throw new Error('ml-sampler must enable for roman_mast');\n"
+                "  if (elems['scan-targets'].value !== '50') throw new Error('roman_mast must default targets to 50');\n"
+                "  if (!elems['dataset-count'].textContent.includes('15 cached visits / 48 safe MAST products')) throw new Error('missing roman count label');\n"
+                "  if (!elems['targets-hint'].textContent.includes('RAM < 3.50 GiB')) throw new Error('missing RAM hint');\n"
+                "  elems['roman-ra'].value = '0';\n"
+                "  ctx.launchScan(); await flush();\n"
+                "  if (!scanBody || scanBody.mode !== 'roman_mast' || scanBody.ra !== 0 || scanBody.dec !== -29.0078 || scanBody.radius_arcmin !== 30 || scanBody.filters !== 'F146' || scanBody.download_roman !== true || scanBody.roman_max_mb !== 130 || scanBody.targets !== 50 || scanBody.offline !== false) throw new Error('bad roman launch payload: ' + JSON.stringify(scanBody));\n"
+                "  ctx.syncReleases(); await flush();\n"
+                "  if (syncBodies[syncBodies.length - 1].mode !== 'roman_mast' || syncBodies[syncBodies.length - 1].all !== false) throw new Error('syncReleases must send selected mode');\n"
+                "  elems['scan-mode'].value = 'ogle'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['roman-mast-fields'].style.display !== 'none') throw new Error('roman-mast-fields must hide');\n"
+                "  if (elems['scan-targets'].value !== '15') throw new Error('targets must restore when leaving roman_mast');\n"
+                "  if (!elems['dataset-count'].textContent.includes('1,420 EWS events')) throw new Error('missing ogle count label');\n"
+                "  ctx.syncReleases(); await flush();\n"
+                "  if (syncBodies[syncBodies.length - 1].mode !== 'ogle') throw new Error('syncReleases must send ogle');\n"
+                "  ctx.syncAllReleases(); await flush();\n"
+                "  if (syncBodies[syncBodies.length - 1].mode !== 'all' || syncBodies[syncBodies.length - 1].all !== true) throw new Error('syncAllReleases must send all');\n"
+                "  if (elems['sync-releases-btn'].disabled !== false || elems['sync-all-btn'].disabled !== false) throw new Error('sync buttons must re-enable');\n"
+                "  elems['scan-mode'].value = 'microlensing'; elems['scan-mode'].trigger('change');\n"
+                "  if (!elems['dataset-count'].textContent.includes('Synthetic (generated on demand)')) throw new Error('missing synthetic label');\n"
+                "  elems['roman-filters'].value = 'F146'; elems['roman-filters'].trigger('input');\n"
+                "  if (store['xworlds_form_roman-filters'] !== 'F146') throw new Error('roman-filters must persist');\n"
+                "})().catch(e => { console.error(e); process.exit(1); });\n"
+            )
+            res_js = subprocess.run([node_bin, "-e", node_chk], capture_output=True, text=True)
+            self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

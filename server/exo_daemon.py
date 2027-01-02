@@ -1056,8 +1056,26 @@ def load_synchronized_state():
         st["roman_mast_datasets_count"] = 0
     if "roman_mast_safe_products_count" not in st:
         st["roman_mast_safe_products_count"] = 0
+    if "roman_mast_downloaded_count" not in st:
+        st["roman_mast_downloaded_count"] = 0
+    if "roman_mast_multivisit_curves" not in st:
+        st["roman_mast_multivisit_curves"] = 0
     if "roman_mast_last_query" not in st:
         st["roman_mast_last_query"] = ""
+    if "roman_ra" not in st:
+        st["roman_ra"] = catalog_index.ROMAN_MAST_DEFAULT_RA
+    if "roman_dec" not in st:
+        st["roman_dec"] = catalog_index.ROMAN_MAST_DEFAULT_DEC
+    if "roman_radius_arcmin" not in st:
+        st["roman_radius_arcmin"] = catalog_index.ROMAN_MAST_DEFAULT_RADIUS_ARCMIN
+    if "roman_filters" not in st:
+        st["roman_filters"] = catalog_index.ROMAN_MAST_DEFAULT_FILTERS
+    if "download_roman" not in st:
+        st["download_roman"] = True
+    if "roman_max_mb" not in st:
+        st["roman_max_mb"] = catalog_index.ROMAN_MAST_DEFAULT_MAX_MB
+    if "roman_cache_dir" not in st:
+        st["roman_cache_dir"] = catalog_index.ROMAN_MAST_DEFAULT_CACHE_DIR
     if "doh_url" not in st:
         st["doh_url"] = ""
     else:
@@ -1265,36 +1283,86 @@ def reconcile_startup_state():
     return st
 
 
+def _is_finite_float(val):
+    return (val == val) and (val != float("inf")) and (val != float("-inf"))
+
+
+def _parse_optional_bool(raw_val, default_val=False):
+    if raw_val is None:
+        return bool(default_val)
+    if isinstance(raw_val, bool):
+        return raw_val
+    clean = str(raw_val).strip().lower()
+    if len(clean) == 0:
+        return bool(default_val)
+    if clean in ("1", "true", "yes", "on"):
+        return True
+    if clean in ("0", "false", "no", "off"):
+        return False
+    return bool(default_val)
+
+
 # ---------------------------------------------------------------------
 # NAME: Concurrent Release Index Prefetcher
-# FORMULA: Executor(max_workers=5).submit(fetch_text_with_doh, url, 8)
-# WHAT IT DOES: Probes SPOC, QLP, TGLC, OGLE, and TOI release URLs concurrently
-# HOW IT HELPS: Completes Sync Releases in under 15s and persists working doh_url
+# FORMULA: Executor(max_workers=N).submit(fetch_text_with_doh, url, 5)
+# WHAT IT DOES: Probes only the release URLs required for the selected sync mode
+# HOW IT HELPS: Keeps Sync Releases fast on mobile and skips local:// modes immediately
 # QUANTITIES:
+#   sync_mode  : Target discovery mode or "all" (string)
 #   prefetched : Dictionary mapping index URL to downloaded text (dict)
 # ---------------------------------------------------------------------
-def prefetch_sync_catalog_texts():
+def prefetch_sync_catalog_texts(sync_mode="all"):
+    eff_mode = catalog_index.normalize_sync_mode(sync_mode)
+    if len(eff_mode) == 0:
+        eff_mode = "all"
+
+    if eff_mode in catalog_index.LOCAL_ONLY_MODES:
+        return {}
+
+    if eff_mode == "sector":
+        sync_urls = (catalog_index.SPOC_INDEX_URL,)
+    elif eff_mode == "faint":
+        sync_urls = (catalog_index.QLP_INDEX_URL, catalog_index.TGLC_INDEX_URL)
+    elif eff_mode == "sibling":
+        sync_urls = (
+            catalog_index.SPOC_INDEX_URL,
+            catalog_index.NASA_TAP_TOI_CSV_URL,
+            catalog_index.EXOFOP_TOI_CSV_URL
+        )
+    elif eff_mode == "ogle":
+        sync_urls = (catalog_index.OGLE_EWS_URL,)
+    else:
+        sync_urls = (
+            catalog_index.SPOC_INDEX_URL,
+            catalog_index.QLP_INDEX_URL,
+            catalog_index.TGLC_INDEX_URL,
+            catalog_index.OGLE_EWS_URL,
+            catalog_index.NASA_TAP_TOI_CSV_URL,
+            catalog_index.EXOFOP_TOI_CSV_URL
+        )
+
+    if len(sync_urls) == 0:
+        return {}
+
     st = load_synchronized_state()
     pref_doh = str(st.get("doh_url", "")).strip()
     catalog_index.set_preferred_doh_url(pref_doh)
 
-    sync_urls = (
-        catalog_index.SPOC_INDEX_URL,
-        catalog_index.QLP_INDEX_URL,
-        catalog_index.TGLC_INDEX_URL,
-        catalog_index.OGLE_EWS_URL,
-        catalog_index.NASA_TAP_TOI_CSV_URL,
-        catalog_index.EXOFOP_TOI_CSV_URL
-    )
+    if eff_mode == "all":
+        budget_sec = 10.0
+    else:
+        budget_sec = 8.0
+
+    max_workers = min(6, max(1, len(sync_urls)))
     prefetched = {}
-    executor = ThreadPoolExecutor(max_workers=6)
+    executor = ThreadPoolExecutor(max_workers=max_workers)
     try:
         future_map = {}
         for probe_url in sync_urls:
-            fut = executor.submit(catalog_index.fetch_text_with_doh, probe_url, 12)
+            fut = executor.submit(catalog_index.fetch_text_with_doh, probe_url, 5)
             future_map[probe_url] = fut
 
-        deadline = time.time() + 20.0
+        deadline = time.time() + budget_sec
         for probe_url in sync_urls:
             fut = future_map[probe_url]
             rem_s = max(0.2, deadline - time.time())
@@ -1629,6 +1697,66 @@ class ExoHandler(SimpleHTTPRequestHandler):
         raw_dec = str(params.get("dec", [""])[0]).strip()
         raw_rad = str(params.get("radius_arcmin", [""])[0]).strip()
         raw_filters = str(params.get("filters", [""])[0]).strip()
+        raw_dl_roman = params.get("download_roman", [""])[0]
+        raw_roman_max_mb = str(params.get("roman_max_mb", [""])[0]).strip()
+        raw_roman_cache_dir = str(params.get("roman_cache_dir", [""])[0]).strip()
+        download_roman = False
+
+        if raw_mode == "roman_mast":
+            if len(raw_ra) == 0:
+                raw_ra = str(catalog_index.ROMAN_MAST_DEFAULT_RA)
+            if len(raw_dec) == 0:
+                raw_dec = str(catalog_index.ROMAN_MAST_DEFAULT_DEC)
+            if len(raw_rad) == 0:
+                raw_rad = str(catalog_index.ROMAN_MAST_DEFAULT_RADIUS_ARCMIN)
+            if len(raw_filters) == 0:
+                raw_filters = catalog_index.ROMAN_MAST_DEFAULT_FILTERS
+            download_roman = _parse_optional_bool(raw_dl_roman, default_val=True)
+            if len(raw_roman_max_mb) == 0:
+                raw_roman_max_mb = str(catalog_index.ROMAN_MAST_DEFAULT_MAX_MB)
+            if len(raw_roman_cache_dir) == 0:
+                raw_roman_cache_dir = catalog_index.ROMAN_MAST_DEFAULT_CACHE_DIR
+
+            try:
+                ra_f = float(raw_ra)
+            except Exception:
+                return None, "Error: Invalid ra value for roman_mast.\n"
+            if (not _is_finite_float(ra_f)) or ra_f < 0.0 or ra_f > 360.0:
+                return None, "Error: ra must be between 0 and 360 degrees.\n"
+            raw_ra = str(ra_f)
+
+            try:
+                dec_f = float(raw_dec)
+            except Exception:
+                return None, "Error: Invalid dec value for roman_mast.\n"
+            if (not _is_finite_float(dec_f)) or dec_f < -90.0 or dec_f > 90.0:
+                return None, "Error: dec must be between -90 and 90 degrees.\n"
+            raw_dec = str(dec_f)
+
+            try:
+                rad_f = float(raw_rad)
+            except Exception:
+                return None, "Error: Invalid radius_arcmin value for roman_mast.\n"
+            if (not _is_finite_float(rad_f)) or rad_f <= 0.0 or rad_f > 60.0:
+                return None, "Error: radius_arcmin must be between 0 and 60.\n"
+            raw_rad = str(rad_f)
+
+            if ("\x00" in raw_filters) or ("\r" in raw_filters) or ("\n" in raw_filters) or (len(raw_filters) > 64):
+                return None, "Error: Invalid filters value for roman_mast.\n"
+
+            try:
+                max_mb_f = float(raw_roman_max_mb)
+            except Exception:
+                return None, "Error: Invalid roman_max_mb value for roman_mast.\n"
+            if (not _is_finite_float(max_mb_f)) or max_mb_f <= 0.0 or max_mb_f > 1000.0:
+                return None, "Error: roman_max_mb must be between 0 and 1000 MB.\n"
+            raw_roman_max_mb = str(max_mb_f)
+
+            if ("\x00" in raw_roman_cache_dir) or ("\r" in raw_roman_cache_dir) or ("\n" in raw_roman_cache_dir) or (len(raw_roman_cache_dir) > 512):
+                return None, "Error: Invalid roman_cache_dir value for roman_mast.\n"
+        else:
+            download_roman = _parse_optional_bool(raw_dl_roman, default_val=False)
+
         resolved = {
             "mode": raw_mode,
             "sector": scan_sector,
@@ -1648,9 +1776,50 @@ class ExoHandler(SimpleHTTPRequestHandler):
             "ra": raw_ra,
             "dec": raw_dec,
             "radius_arcmin": raw_rad,
-            "filters": raw_filters
+            "filters": raw_filters,
+            "download_roman": download_roman,
+            "roman_max_mb": raw_roman_max_mb,
+            "roman_cache_dir": raw_roman_cache_dir
         }
         return resolved, ""
+
+    def _resolve_roman_sync_context(self, params=None):
+        st = load_synchronized_state()
+        explicit_dir = ""
+        if isinstance(params, dict):
+            raw_param_dir = str(params.get("roman_cache_dir", [""])[0]).strip()
+            if len(raw_param_dir) > 0 and ("\x00" not in raw_param_dir) and ("\r" not in raw_param_dir) and ("\n" not in raw_param_dir) and (len(raw_param_dir) <= 512):
+                explicit_dir = raw_param_dir
+
+        state_dir = str(st.get("roman_cache_dir", "")).strip()
+        if len(explicit_dir) > 0:
+            cache_dir = explicit_dir
+        elif len(state_dir) > 0:
+            cache_dir = state_dir
+        else:
+            cache_dir = catalog_index.ROMAN_MAST_DEFAULT_CACHE_DIR
+
+        roman_state_meta = {}
+        if len(explicit_dir) == 0 or (len(state_dir) > 0 and os.path.abspath(explicit_dir) == os.path.abspath(state_dir)):
+            roman_state_meta = {
+                "roman_mast_safe_products_count": st.get("roman_mast_safe_products_count", 0),
+                "roman_mast_datasets_count": st.get("roman_mast_datasets_count", 0)
+            }
+        return cache_dir, roman_state_meta
+
+    def _resolve_sync_mode_param(self, params):
+        if isinstance(params, dict):
+            all_flag = _parse_optional_bool(params.get("all", [""])[0], default_val=False)
+            sync_all_flag = _parse_optional_bool(params.get("sync_all", [""])[0], default_val=False)
+            if all_flag or sync_all_flag:
+                return "all", ""
+            raw_mode = str(params.get("mode", [""])[0]).strip()
+        else:
+            raw_mode = ""
+        norm_mode = catalog_index.normalize_sync_mode(raw_mode)
+        if len(norm_mode) == 0:
+            return "", ("Unsupported sync mode: " + raw_mode)
+        return norm_mode, ""
 
     def _resolve_progress_file(self):
         if SCAN_PROGRESS_JSON != config.SCAN_PROGRESS_JSON:
@@ -1680,25 +1849,32 @@ class ExoHandler(SimpleHTTPRequestHandler):
             send_bytes_response(self, "text/plain; charset=utf-8", err_msg.encode("utf-8"), status_code=400)
             return
 
-        save_state_updates(
-            {
-                "mode": resolved["mode"],
-                "sector": resolved["sector"],
-                "offset": resolved["offset"],
-                "targets": resolved["targets"],
-                "order": resolved["order"],
-                "skip_scanned": resolved["skip_scanned"],
-                "ml_sampler": resolved["ml_sampler"],
-                "candidate_type": resolved["candidate_type"],
-                "target_filter": resolved["target_filter"],
-                "custom_url": resolved["custom_url"],
-                "offline": resolved["offline"],
-                "dataset_url": resolved["dataset_url"],
-                "dataset_source": resolved["dataset_source"],
-                "dataset_label": resolved["dataset_label"],
-                "status": "running"
-            }
-        )
+        state_payload = {
+            "mode": resolved["mode"],
+            "sector": resolved["sector"],
+            "offset": resolved["offset"],
+            "targets": resolved["targets"],
+            "order": resolved["order"],
+            "skip_scanned": resolved["skip_scanned"],
+            "ml_sampler": resolved["ml_sampler"],
+            "candidate_type": resolved["candidate_type"],
+            "target_filter": resolved["target_filter"],
+            "custom_url": resolved["custom_url"],
+            "offline": resolved["offline"],
+            "dataset_url": resolved["dataset_url"],
+            "dataset_source": resolved["dataset_source"],
+            "dataset_label": resolved["dataset_label"],
+            "status": "running"
+        }
+        if resolved["mode"] == "roman_mast":
+            state_payload["roman_ra"] = float(resolved["ra"])
+            state_payload["roman_dec"] = float(resolved["dec"])
+            state_payload["roman_radius_arcmin"] = float(resolved["radius_arcmin"])
+            state_payload["roman_filters"] = resolved["filters"]
+            state_payload["download_roman"] = bool(resolved["download_roman"])
+            state_payload["roman_max_mb"] = float(resolved["roman_max_mb"])
+            state_payload["roman_cache_dir"] = resolved["roman_cache_dir"]
+        save_state_updates(state_payload)
 
         worker_script = os.path.join(config.SERVER_DIR, "exo_worker.py")
         cmd = [
@@ -1743,6 +1919,12 @@ class ExoHandler(SimpleHTTPRequestHandler):
             cmd.extend(["--radius-arcmin", str(resolved["radius_arcmin"])])
         if len(resolved.get("filters", "")) > 0:
             cmd.extend(["--filters", str(resolved["filters"])])
+        if resolved.get("download_roman", False):
+            cmd.append("--download-roman")
+        if len(resolved.get("roman_max_mb", "")) > 0:
+            cmd.extend(["--roman-max-mb", str(resolved["roman_max_mb"])])
+        if len(resolved.get("roman_cache_dir", "")) > 0:
+            cmd.extend(["--roman-cache-dir", str(resolved["roman_cache_dir"])])
         if resolved["offline"]:
             cmd.append("--offline")
 
@@ -1763,14 +1945,26 @@ class ExoHandler(SimpleHTTPRequestHandler):
             params = self._parse_post_params(u.query)
             self._execute_scan_request(params)
         elif p == "/api/sync-catalog":
-            prefetched = prefetch_sync_catalog_texts()
+            params = self._parse_post_params(u.query)
+            sync_mode, mode_err = self._resolve_sync_mode_param(params)
+            if len(mode_err) > 0:
+                err_b = json.dumps({"error": mode_err}).encode("utf-8")
+                send_bytes_response(self, "application/json", err_b, status_code=400)
+                return
+            prefetched = prefetch_sync_catalog_texts(sync_mode=sync_mode)
+            roman_cache_dir, roman_state_meta = self._resolve_roman_sync_context(params)
             sync_data = catalog_index.sync_catalog_and_progress(
                 cache_path=CATALOG_CACHE_FILE,
                 progress_path=self._resolve_progress_file(),
                 toi_cache_path=self._resolve_toi_cache_file(),
                 force_refresh=True,
                 ttl_hours=6,
-                prefetched_texts=prefetched
+                prefetched_texts=prefetched,
+                sync_mode=sync_mode,
+                roman_cache_dir=roman_cache_dir,
+                roman_state_meta=roman_state_meta,
+                exports_dir=config.EXPORTS_DIR,
+                request_timeout_sec=5
             )
             cat_bytes = json.dumps(sync_data, indent=2).encode("utf-8")
             send_bytes_response(self, "application/json", cat_bytes)
@@ -1871,16 +2065,27 @@ class ExoHandler(SimpleHTTPRequestHandler):
         elif p in ("/api/catalog", "/api/catalog_options"):
             params = parse_qs(u.query)
             force_ref = params.get("refresh", ["0"])[0] in ("1", "true")
+            sync_mode, mode_err = self._resolve_sync_mode_param(params)
+            if len(mode_err) > 0:
+                err_b = json.dumps({"error": mode_err}).encode("utf-8")
+                send_bytes_response(self, "application/json", err_b, status_code=400)
+                return
             prefetched = None
             if force_ref:
-                prefetched = prefetch_sync_catalog_texts()
+                prefetched = prefetch_sync_catalog_texts(sync_mode=sync_mode)
+            roman_cache_dir, roman_state_meta = self._resolve_roman_sync_context(params)
             catalog_data = catalog_index.sync_catalog_and_progress(
                 cache_path=CATALOG_CACHE_FILE,
                 progress_path=self._resolve_progress_file(),
                 toi_cache_path=self._resolve_toi_cache_file(),
                 force_refresh=force_ref,
                 ttl_hours=6,
-                prefetched_texts=prefetched
+                prefetched_texts=prefetched,
+                sync_mode=sync_mode,
+                roman_cache_dir=roman_cache_dir,
+                roman_state_meta=roman_state_meta,
+                exports_dir=config.EXPORTS_DIR,
+                request_timeout_sec=5
             )
             cat_bytes = json.dumps(catalog_data, indent=2).encode("utf-8")
             send_bytes_response(self, "application/json", cat_bytes)

@@ -19,7 +19,14 @@
     { id: "scan-targets", type: "value" },
     { id: "scan-order", type: "value" },
     { id: "scan-offline", type: "checked" },
-    { id: "scan-skip-scanned", type: "checked" }
+    { id: "scan-skip-scanned", type: "checked" },
+    { id: "roman-ra", type: "value" },
+    { id: "roman-dec", type: "value" },
+    { id: "roman-radius-arcmin", type: "value" },
+    { id: "roman-filters", type: "value" },
+    { id: "roman-max-mb", type: "value" },
+    { id: "roman-cache-dir", type: "value" },
+    { id: "roman-download", type: "checked" }
   ];
 
   function storageKey(fieldId) {
@@ -147,6 +154,23 @@
       restoredAny = true;
     }
 
+    var romanTextIds = ["roman-ra", "roman-dec", "roman-radius-arcmin", "roman-filters", "roman-max-mb", "roman-cache-dir"];
+    for (var ri = 0; ri < romanTextIds.length; ri++) {
+      var rId = romanTextIds[ri];
+      var rSaved = safeStorageGet(storageKey(rId));
+      var rEl = document.getElementById(rId);
+      if (rSaved !== null && rSaved !== "" && rEl) {
+        rEl.value = rSaved;
+        restoredAny = true;
+      }
+    }
+    var savedRomanDl = safeStorageGet(storageKey("roman-download"));
+    var romanDlEl = document.getElementById("roman-download");
+    if (savedRomanDl !== null && romanDlEl) {
+      romanDlEl.checked = (savedRomanDl === "true");
+      restoredAny = true;
+    }
+
     if (typeof window.syncModeDependentFields === "function") {
       window.syncModeDependentFields();
     }
@@ -170,7 +194,7 @@
         continue;
       }
       el.addEventListener("change", saveScanFormToStorage);
-      if (spec.id === "scan-offset" || spec.id === "scan-targets" || spec.id === "target-filter") {
+      if (spec.id === "scan-offset" || spec.id === "scan-targets" || spec.id === "target-filter" || spec.id.indexOf("roman-") === 0) {
         el.addEventListener("input", saveScanFormToStorage);
       }
     }
@@ -500,6 +524,40 @@
     payload.ml_sampler = (rawSampler === "nested") ? "nested" : "emcee";
     payload.candidate_type = rawCtype;
     payload.target_filter = filterEl ? String(filterEl.value || "").trim() : "";
+    if (String(payload.mode || "").trim().toLowerCase() === "roman_mast") {
+      if (payload.ra === undefined) {
+        var rRa = document.getElementById("roman-ra");
+        var raNum = rRa ? parseFloat(rRa.value) : NaN;
+        payload.ra = isNaN(raNum) ? 266.4168 : raNum;
+      }
+      if (payload.dec === undefined) {
+        var rDec = document.getElementById("roman-dec");
+        var decNum = rDec ? parseFloat(rDec.value) : NaN;
+        payload.dec = isNaN(decNum) ? -29.0078 : decNum;
+      }
+      if (payload.radius_arcmin === undefined) {
+        var rRad = document.getElementById("roman-radius-arcmin");
+        var radNum = rRad ? parseFloat(rRad.value) : NaN;
+        payload.radius_arcmin = isNaN(radNum) ? 30.0 : radNum;
+      }
+      if (payload.filters === undefined) {
+        var rFilt = document.getElementById("roman-filters");
+        payload.filters = rFilt ? (String(rFilt.value || "").trim() || "F146") : "F146";
+      }
+      if (payload.roman_max_mb === undefined) {
+        var rMax = document.getElementById("roman-max-mb");
+        var maxNum = rMax ? parseFloat(rMax.value) : NaN;
+        payload.roman_max_mb = isNaN(maxNum) ? 130.0 : maxNum;
+      }
+      if (payload.roman_cache_dir === undefined) {
+        var rCache = document.getElementById("roman-cache-dir");
+        payload.roman_cache_dir = rCache ? (String(rCache.value || "").trim() || "/tmp/roman_live_15/roman_cache") : "/tmp/roman_live_15/roman_cache";
+      }
+      if (payload.download_roman === undefined) {
+        var rDl = document.getElementById("roman-download");
+        payload.download_roman = rDl ? Boolean(rDl.checked) : true;
+      }
+    }
     return payload;
   }
 

@@ -29,6 +29,16 @@ NASA_TAP_TOI_CSV_URL = (
     "order+by+toi+desc&format=csv"
 )
 ROMAN_BENCH_URL = "local://MulensModel/VBBL_Roman"
+ROMAN_MAST_URL = "mast://roman_wfi?ra=266.4168&dec=-29.0078&radius_arcmin=30.0&filters=F146"
+ROMAN_MAST_DEFAULT_RA = 266.4168
+ROMAN_MAST_DEFAULT_DEC = -29.0078
+ROMAN_MAST_DEFAULT_RADIUS_ARCMIN = 30.0
+ROMAN_MAST_DEFAULT_FILTERS = "F146"
+ROMAN_MAST_DEFAULT_MAX_MB = 130.0
+ROMAN_MAST_DEFAULT_CACHE_DIR = "/tmp/roman_live_15/roman_cache"
+ROMAN_MAST_DEFAULT_TARGETS = 50
+SYNC_MODES = ("sector", "faint", "sibling", "ogle", "microlensing", "candidates", "roman_mast", "all")
+LOCAL_ONLY_MODES = ("microlensing", "candidates", "roman_mast")
 
 DOH_FALLBACK_URLS = [
     "",
@@ -394,10 +404,13 @@ def fetch_text_with_doh(url, timeout_sec=8):
         return ""
 
     safe_timeout = max(2, min(15, int(timeout_sec)))
-    conn_timeout = max(2, min(10, safe_timeout))
+    if safe_timeout <= 6:
+        conn_timeout = max(2, min(3, safe_timeout))
+    else:
+        conn_timeout = max(2, min(10, safe_timeout))
     timeout_str = str(safe_timeout)
     conn_str = str(conn_timeout)
-    proc_timeout = float(safe_timeout) + 3.0
+    proc_timeout = float(safe_timeout) + 2.0
     target_host, target_port = _extract_host_port_from_url(target_url)
 
     def _run_cat_curl(cmd_list):
@@ -482,7 +495,12 @@ def fetch_text_with_doh(url, timeout_sec=8):
 
     # Step 2: Execute dual-stack curl with Happy Eyeballs and raw IP DoH failover
     t_start = time.time()
-    max_wall = max(24.0, float(safe_timeout) * 2.5)
+    if safe_timeout <= 6:
+        max_wall = max(6.0, float(safe_timeout) * 1.6)
+        extra_fb_wall = min(4.0, float(safe_timeout))
+    else:
+        max_wall = max(12.0, float(safe_timeout) * 2.0)
+        extra_fb_wall = min(8.0, float(safe_timeout))
     last_retryable = False
     for idx_r, doh_url in enumerate(resolvers):
         if idx_r > 0 and (time.time() - t_start) >= max_wall:
@@ -533,7 +551,7 @@ def fetch_text_with_doh(url, timeout_sec=8):
             ("-6", _GOOGLE_IPV6_DOH, ""),
         ])
         for fb_family, fb_doh, fb_dns in fallback_specs:
-            if (time.time() - t_start) >= (max_wall + 12.0):
+            if (time.time() - t_start) >= (max_wall + extra_fb_wall):
                 break
             fb_cmd = _build_cat_cmd(fb_doh, ip_family=fb_family, dns_servers=fb_dns)
             fb_proc, fb_rc = _run_cat_curl(fb_cmd)
@@ -959,12 +977,404 @@ def _build_microlensing_entries():
     return [
         {
             "id": "roman_vbbl_bench",
-            "label": "Roman-Cadence Synthetic Benchmark (VBBL)",
+            "label": "Roman-Cadence Synthetic Benchmark (VBBL — local://)",
             "sector": 0,
             "source": "ROMAN",
             "url": ROMAN_BENCH_URL
         }
     ]
+
+
+def _build_roman_mast_entries():
+    return [
+        {
+            "id": "roman_mast_f146_gc",
+            "label": "Roman WFI Live Bulge/GC (F146, r=30', v4 defaults)",
+            "sector": 0,
+            "source": "ROMAN_MAST",
+            "url": ROMAN_MAST_URL,
+            "defaults": {
+                "ra": ROMAN_MAST_DEFAULT_RA,
+                "dec": ROMAN_MAST_DEFAULT_DEC,
+                "radius_arcmin": ROMAN_MAST_DEFAULT_RADIUS_ARCMIN,
+                "filters": ROMAN_MAST_DEFAULT_FILTERS,
+                "download_roman": True,
+                "roman_max_mb": ROMAN_MAST_DEFAULT_MAX_MB,
+                "roman_cache_dir": ROMAN_MAST_DEFAULT_CACHE_DIR,
+                "targets": ROMAN_MAST_DEFAULT_TARGETS
+            }
+        }
+    ]
+
+
+def _build_candidates_entries():
+    return [
+        {
+            "id": "saved_candidates",
+            "label": "Saved Permanent Exports & ECSV/CSV Archive",
+            "sector": 0,
+            "source": "LOCAL",
+            "url": "local://data/exports/permanent"
+        }
+    ]
+
+
+def normalize_sync_mode(mode_val):
+    if mode_val is None:
+        return "all"
+    raw = str(mode_val).strip().lower()
+    if len(raw) == 0:
+        return "all"
+    if raw in SYNC_MODES:
+        return raw
+    return ""
+
+
+def _safe_int_nonneg(raw_val):
+    try:
+        return max(0, int(raw_val))
+    except Exception:
+        return 0
+
+
+def _read_json_dict_safe(file_path):
+    if not file_path or not os.path.isfile(file_path):
+        return {}
+    try:
+        f_in = open(file_path, "r", encoding="utf-8")
+        obj = json.load(f_in)
+        f_in.close()
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    return {}
+
+
+def inspect_roman_cache_counts(cache_dir="", state_meta=None):
+    clean_dir = str(cache_dir or "").strip()
+    if ("\x00" in clean_dir) or ("\r" in clean_dir) or ("\n" in clean_dir):
+        clean_dir = ""
+    if len(clean_dir) == 0:
+        clean_dir = ROMAN_MAST_DEFAULT_CACHE_DIR
+
+    cached_visits = 0
+    cached_parquets = 0
+    if os.path.isdir(clean_dir):
+        try:
+            entries = os.listdir(clean_dir)
+        except Exception:
+            entries = []
+        for fname in entries:
+            low_f = str(fname).lower()
+            if not low_f.endswith(".parquet"):
+                continue
+            fpath = os.path.join(clean_dir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            cached_parquets = (cached_parquets + 1)
+            is_visit_cat = ("_cat.parquet" in low_f) and (
+                ("_p_v" in low_f) or (re.search(r"_v\d{8,}", low_f) is not None)
+            )
+            if is_visit_cat:
+                cached_visits = (cached_visits + 1)
+    if cached_visits == 0 and cached_parquets > 0:
+        cached_visits = cached_parquets
+
+    safe_products = 0
+    datasets_count = 0
+    if isinstance(state_meta, dict):
+        safe_products = _safe_int_nonneg(state_meta.get("roman_mast_safe_products_count", 0))
+        datasets_count = _safe_int_nonneg(state_meta.get("roman_mast_datasets_count", 0))
+
+    if safe_products == 0 and datasets_count == 0:
+        parent_state_path = os.path.join(os.path.dirname(os.path.abspath(clean_dir)), "state.json")
+        parent_state = _read_json_dict_safe(parent_state_path)
+        if parent_state:
+            safe_products = _safe_int_nonneg(parent_state.get("roman_mast_safe_products_count", 0))
+            datasets_count = _safe_int_nonneg(parent_state.get("roman_mast_datasets_count", 0))
+
+    return {
+        "cache_dir": clean_dir,
+        "cached_visits": cached_visits,
+        "cached_parquets": cached_parquets,
+        "safe_products_count": safe_products,
+        "datasets_count": datasets_count
+    }
+
+
+def inspect_saved_candidates_counts(exports_dir=""):
+    counts = {
+        "total": 0,
+        "ogle": 0,
+        "tess": 0,
+        "simulated": 0,
+        "roman": 0
+    }
+    clean_exp = str(exports_dir or "").strip()
+    if len(clean_exp) == 0:
+        return counts
+    perm_dir = os.path.join(clean_exp, "permanent")
+    if not os.path.isdir(perm_dir):
+        return counts
+    for sub in ("ogle", "tess", "simulated", "roman"):
+        sub_dir = os.path.join(perm_dir, sub)
+        if not os.path.isdir(sub_dir):
+            continue
+        try:
+            names = os.listdir(sub_dir)
+        except Exception:
+            names = []
+        sub_cnt = 0
+        for fname in names:
+            if not str(fname).lower().endswith(".fits"):
+                continue
+            fpath = os.path.join(sub_dir, fname)
+            if os.path.isfile(fpath) and (not os.path.islink(fpath)):
+                sub_cnt = (sub_cnt + 1)
+        counts[sub] = sub_cnt
+        counts["total"] = (counts["total"] + sub_cnt)
+
+    try:
+        root_names = os.listdir(perm_dir)
+    except Exception:
+        root_names = []
+    for fname in root_names:
+        if not str(fname).lower().endswith(".fits"):
+            continue
+        fpath = os.path.join(perm_dir, fname)
+        if os.path.isfile(fpath) and (not os.path.islink(fpath)):
+            counts["total"] = (counts["total"] + 1)
+    return counts
+
+
+def _lookup_progress_total_count(raw_prog, mode_name, dataset_id):
+    best_cnt = 0
+    for ord_name in ("reverse", "forward"):
+        key = make_progress_key(mode_name, dataset_id, ord_name)
+        rec = raw_prog.get(key)
+        if isinstance(rec, dict):
+            cand = _safe_int_nonneg(rec.get("total_count", 0))
+            if cand > best_cnt:
+                best_cnt = cand
+    return best_cnt
+
+
+def _enrich_catalog_counts(
+    catalog_obj,
+    raw_prog,
+    toi_total_cnt,
+    ogle_live_cnt,
+    ogle_active_yr,
+    roman_counts,
+    cand_counts
+):
+    prog_map = raw_prog
+    if not isinstance(prog_map, dict):
+        prog_map = {}
+    meta_map = prog_map.get("_meta")
+    if not isinstance(meta_map, dict):
+        meta_map = {}
+
+    eff_toi_cnt = _safe_int_nonneg(toi_total_cnt)
+    if eff_toi_cnt == 0:
+        eff_toi_cnt = _safe_int_nonneg(meta_map.get("toi_total_count", 0))
+
+    eff_ogle_cnt = _safe_int_nonneg(ogle_live_cnt)
+    if eff_ogle_cnt == 0:
+        eff_ogle_cnt = _safe_int_nonneg(meta_map.get("ogle_total_count", 0))
+
+    eff_ogle_yr = _safe_int_nonneg(ogle_active_yr)
+    if eff_ogle_yr == 0:
+        eff_ogle_yr = _safe_int_nonneg(meta_map.get("ogle_year", 0))
+
+    r_info = roman_counts
+    if not isinstance(r_info, dict):
+        r_info = inspect_roman_cache_counts()
+    r_visits = _safe_int_nonneg(r_info.get("cached_visits", 0))
+    r_parquets = _safe_int_nonneg(r_info.get("cached_parquets", 0))
+    r_safe = _safe_int_nonneg(r_info.get("safe_products_count", 0))
+    r_ds = _safe_int_nonneg(r_info.get("datasets_count", 0))
+
+    c_info = cand_counts
+    if not isinstance(c_info, dict):
+        c_info = {"total": 0, "ogle": 0, "tess": 0, "simulated": 0, "roman": 0}
+    c_total = _safe_int_nonneg(c_info.get("total", 0))
+    if c_total == 0:
+        c_total = _lookup_progress_total_count(prog_map, "candidates", "saved_candidates")
+
+    if r_visits > 0 and r_safe > 0:
+        roman_avail = r_safe
+        roman_lbl = format(r_visits, ",") + " cached visits / " + format(r_safe, ",") + " safe MAST products"
+    elif r_visits > 0:
+        roman_avail = r_visits
+        roman_lbl = format(r_visits, ",") + " cached visits (" + format(r_parquets, ",") + " Parquet files)"
+    elif r_safe > 0:
+        roman_avail = r_safe
+        roman_lbl = format(r_safe, ",") + " safe MAST products (live query on launch)"
+    else:
+        roman_avail = None
+        roman_lbl = "Live MAST query on launch (0 cached visits)"
+
+    cand_parts = []
+    for k_sub, k_lbl in (("ogle", "OGLE"), ("tess", "TESS"), ("roman", "Roman"), ("simulated", "sim")):
+        sub_v = _safe_int_nonneg(c_info.get(k_sub, 0))
+        if sub_v > 0:
+            cand_parts.append(format(sub_v, ",") + " " + k_lbl)
+    if len(cand_parts) > 0:
+        cand_lbl = format(c_total, ",") + " saved FITS (" + ", ".join(cand_parts) + ")"
+    elif c_total > 0:
+        cand_lbl = format(c_total, ",") + " saved FITS files"
+    else:
+        cand_lbl = "0 saved FITS files"
+
+    out_cat = dict(catalog_obj)
+
+    sec_out = []
+    for item in catalog_obj.get("sector", []):
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        ds_id = str(ent.get("id", ""))
+        cnt = _lookup_progress_total_count(prog_map, "sector", ds_id)
+        if cnt > 0:
+            ent["available_count"] = cnt
+            ent["count_label"] = format(cnt, ",") + " light curves"
+        else:
+            ent["available_count"] = None
+            ent["count_label"] = "Counted from sector manifest on launch"
+        ent["safe_targets_hint"] = "Suggested safe Targets: 15-30 (RAM < 3.50 GiB)"
+        sec_out.append(ent)
+    out_cat["sector"] = sec_out
+
+    faint_out = []
+    for item in catalog_obj.get("faint", []):
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        ds_id = str(ent.get("id", ""))
+        cnt = _lookup_progress_total_count(prog_map, "faint", ds_id)
+        if cnt > 0:
+            ent["available_count"] = cnt
+            ent["count_label"] = format(cnt, ",") + " light curves"
+        else:
+            ent["available_count"] = None
+            ent["count_label"] = "Counted from HLSP manifest on launch"
+        ent["safe_targets_hint"] = "Suggested safe Targets: 10-25 (RAM < 3.50 GiB)"
+        faint_out.append(ent)
+    out_cat["faint"] = faint_out
+
+    sib_out = []
+    for item in catalog_obj.get("sibling", []):
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        ds_id = str(ent.get("id", ""))
+        cnt = _lookup_progress_total_count(prog_map, "sibling", ds_id)
+        if ds_id == "exofop_all_tois":
+            if eff_toi_cnt > 0:
+                cnt = eff_toi_cnt
+            if cnt > 0:
+                ent["available_count"] = cnt
+                ent["count_label"] = format(cnt, ",") + " TOIs"
+            else:
+                ent["available_count"] = None
+                ent["count_label"] = "TOI count pending (click Sync Releases)"
+        else:
+            if cnt > 0:
+                ent["available_count"] = cnt
+                ent["count_label"] = format(cnt, ",") + " TOIs"
+            elif eff_toi_cnt > 0:
+                ent["available_count"] = eff_toi_cnt
+                ent["count_label"] = "Filtered from " + format(eff_toi_cnt, ",") + " TOIs"
+            else:
+                ent["available_count"] = None
+                ent["count_label"] = "Counted from sector TOIs on launch"
+        ent["safe_targets_hint"] = "Suggested safe Targets: 10-25 (RAM < 3.50 GiB)"
+        sib_out.append(ent)
+    out_cat["sibling"] = sib_out
+
+    ogle_out = []
+    ogle_list = catalog_obj.get("ogle", [])
+    for idx_o, item in enumerate(ogle_list):
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        ds_id = str(ent.get("id", ""))
+        yr_val = _safe_int_nonneg(ent.get("sector", 0))
+        cnt = _lookup_progress_total_count(prog_map, "ogle", ds_id)
+        is_active = (idx_o == 0) or (eff_ogle_yr > 0 and yr_val == eff_ogle_yr) or ds_id.startswith("ogle_live_")
+        if is_active and eff_ogle_cnt > cnt:
+            cnt = eff_ogle_cnt
+        if cnt > 0:
+            ent["available_count"] = cnt
+            ent["count_label"] = format(cnt, ",") + " EWS events"
+        elif is_active:
+            ent["available_count"] = None
+            ent["count_label"] = "Live EWS count pending (click Sync Releases)"
+        else:
+            ent["available_count"] = None
+            ent["count_label"] = "Archive count loaded on launch"
+        ent["safe_targets_hint"] = "Suggested safe Targets: 10-25 (emcee) or 5-10 (dynesty), RAM < 3.50 GiB"
+        ogle_out.append(ent)
+    out_cat["ogle"] = ogle_out
+
+    micro_out = []
+    micro_src = catalog_obj.get("microlensing", [])
+    if not isinstance(micro_src, list) or len(micro_src) == 0:
+        micro_src = _build_microlensing_entries()
+    for item in micro_src:
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        ent["available_count"] = None
+        ent["count_label"] = "Synthetic (generated on demand)"
+        ent["safe_targets_hint"] = "Suggested safe Targets: 5-15 (synthetic, RAM < 3.50 GiB)"
+        micro_out.append(ent)
+    out_cat["microlensing"] = micro_out
+
+    roman_out = []
+    roman_src = catalog_obj.get("roman_mast", [])
+    if not isinstance(roman_src, list) or len(roman_src) == 0:
+        roman_src = _build_roman_mast_entries()
+    for item in roman_src:
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        if "defaults" not in ent or not isinstance(ent.get("defaults"), dict):
+            ent["defaults"] = _build_roman_mast_entries()[0]["defaults"]
+        ent["available_count"] = roman_avail
+        ent["count_label"] = roman_lbl
+        ent["cached_visits"] = r_visits
+        ent["cached_parquets"] = r_parquets
+        ent["safe_products_count"] = r_safe
+        ent["datasets_count"] = r_ds
+        ent["safe_targets_hint"] = "Suggested safe Targets: 15-50 (bounded 130 MB cache, RAM < 3.50 GiB)"
+        roman_out.append(ent)
+    out_cat["roman_mast"] = roman_out
+
+    cand_out = []
+    cand_src = catalog_obj.get("candidates", [])
+    if not isinstance(cand_src, list) or len(cand_src) == 0:
+        cand_src = _build_candidates_entries()
+    for item in cand_src:
+        if not isinstance(item, dict):
+            continue
+        ent = dict(item)
+        ent["available_count"] = c_total
+        ent["count_label"] = cand_lbl
+        ent["category_counts"] = {
+            "ogle": _safe_int_nonneg(c_info.get("ogle", 0)),
+            "tess": _safe_int_nonneg(c_info.get("tess", 0)),
+            "roman": _safe_int_nonneg(c_info.get("roman", 0)),
+            "simulated": _safe_int_nonneg(c_info.get("simulated", 0)),
+            "total": c_total
+        }
+        ent["safe_targets_hint"] = "Suggested safe Targets: 5-20 (dynesty) or 15-50 (emcee), RAM < 3.50 GiB"
+        cand_out.append(ent)
+    out_cat["candidates"] = cand_out
+
+    return out_cat, roman_avail, roman_lbl, c_total, cand_lbl
 
 
 def _filter_entries_by_source(entries, source_name):
@@ -1054,6 +1464,9 @@ def resolve_dataset_id(mode, sector=0, dataset_url="", dataset_source="", datase
 
     if clean_mode == "microlensing":
         return "roman_vbbl_bench"
+
+    if clean_mode == "roman_mast":
+        return "roman_mast_f146_gc"
 
     if clean_mode == "candidates":
         return "saved_candidates"
@@ -1364,12 +1777,35 @@ def extract_ogle_alert_stats_from_html(html_text, fallback_year=None):
 #   ttl_hours     : Maximum cache age in hours before automatic refresh (float, h)
 #   catalog_obj   : Dictionary keyed by discovery mode with attached URLs (dict)
 # ---------------------------------------------------------------------
-def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6, prefetched_texts=None):
+def _ensure_local_modes_in_catalog(cat_obj):
+    if not isinstance(cat_obj, dict):
+        return cat_obj
+    out_cat = dict(cat_obj)
+    if "roman_mast" not in out_cat or not isinstance(out_cat.get("roman_mast"), list) or len(out_cat.get("roman_mast")) == 0:
+        out_cat["roman_mast"] = _build_roman_mast_entries()
+    if "candidates" not in out_cat or not isinstance(out_cat.get("candidates"), list) or len(out_cat.get("candidates")) == 0:
+        out_cat["candidates"] = _build_candidates_entries()
+    return out_cat
+
+
+def _discover_catalog_internal(
+    cache_path=None,
+    force_refresh=False,
+    ttl_hours=6,
+    prefetched_texts=None,
+    sync_mode="all",
+    request_timeout_sec=8
+):
     # Step 1: Resolve cache file path and return fresh cache if within TTL
     if cache_path and len(str(cache_path).strip()) > 0:
         target_cache = str(cache_path).strip()
     else:
         target_cache = DEFAULT_CACHE_PATH
+
+    eff_mode = normalize_sync_mode(sync_mode)
+    if len(eff_mode) == 0:
+        eff_mode = "all"
+    req_timeout = max(2, min(15, int(request_timeout_sec)))
 
     prev_cache = _load_valid_cache_dict(target_cache)
     if (not force_refresh) and (prev_cache is not None):
@@ -1377,77 +1813,135 @@ def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6
             age_sec = time.time() - os.path.getmtime(target_cache)
             ttl_sec = max(0.0, float(ttl_hours) * 3600.0)
             if age_sec < ttl_sec:
-                return prev_cache, prev_cache, ""
+                ensured = _ensure_local_modes_in_catalog(prev_cache)
+                return ensured, prev_cache, ""
         except Exception:
             pass
+
+    if force_refresh and eff_mode in LOCAL_ONLY_MODES:
+        if prev_cache is not None:
+            local_cat = _ensure_local_modes_in_catalog(prev_cache)
+        else:
+            seed_spoc = _build_seed_spoc_entries()
+            seed_faint = []
+            for item in _build_seed_qlp_entries():
+                seed_faint.append(item)
+            for item in _build_seed_tglc_entries():
+                seed_faint.append(item)
+            local_cat = {
+                "sector": seed_spoc,
+                "faint": seed_faint,
+                "sibling": _build_sibling_entries(seed_spoc),
+                "ogle": _build_seed_ogle_entries(),
+                "microlensing": _build_microlensing_entries(),
+                "roman_mast": _build_roman_mast_entries(),
+                "candidates": _build_candidates_entries(),
+                "sync_status": "local_only",
+                "updated_at_ist": get_ist_sync_timestamp()
+            }
+            _save_cache_atomic(target_cache, local_cat)
+        return local_cat, prev_cache, ""
 
     used_fallback = False
     pre_map = prefetched_texts
     if not isinstance(pre_map, dict):
         pre_map = {}
 
-    # Step 2: Fetch and parse live TESS SPOC sectors
-    if SPOC_INDEX_URL in pre_map:
-        spoc_html = str(pre_map.get(SPOC_INDEX_URL, ""))
+    fetch_spoc = (eff_mode in ("all", "sector", "sibling"))
+    fetch_faint = (eff_mode in ("all", "faint"))
+    fetch_ogle = (eff_mode in ("all", "ogle"))
+
+    # Step 2: Fetch and parse live TESS SPOC sectors (only when requested)
+    spoc_entries = []
+    if fetch_spoc:
+        if SPOC_INDEX_URL in pre_map:
+            spoc_html = str(pre_map.get(SPOC_INDEX_URL, ""))
+        else:
+            spoc_html = fetch_text_with_doh(SPOC_INDEX_URL, timeout_sec=req_timeout)
+        spoc_entries = parse_spoc_sectors_from_html(spoc_html)
+        if len(spoc_entries) == 0:
+            used_fallback = True
+            if prev_cache is not None and len(prev_cache.get("sector", [])) > 0:
+                spoc_entries = prev_cache["sector"]
+            else:
+                spoc_entries = _build_seed_spoc_entries()
     else:
-        spoc_html = fetch_text_with_doh(SPOC_INDEX_URL, timeout_sec=8)
-    spoc_entries = parse_spoc_sectors_from_html(spoc_html)
-    if len(spoc_entries) == 0:
-        used_fallback = True
         if prev_cache is not None and len(prev_cache.get("sector", [])) > 0:
             spoc_entries = prev_cache["sector"]
         else:
             spoc_entries = _build_seed_spoc_entries()
 
-    # Step 3: Fetch and parse live QLP and TGLC HLSP sectors
-    if QLP_INDEX_URL in pre_map:
-        qlp_html = str(pre_map.get(QLP_INDEX_URL, ""))
-    else:
-        qlp_html = fetch_text_with_doh(QLP_INDEX_URL, timeout_sec=8)
-    qlp_entries = parse_qlp_sectors_from_html(qlp_html)
-    if len(qlp_entries) == 0:
-        used_fallback = True
-        prev_qlp = []
-        if prev_cache is not None:
-            prev_qlp = _filter_entries_by_source(prev_cache.get("faint", []), "QLP")
-        if len(prev_qlp) > 0:
-            qlp_entries = prev_qlp
+    # Step 3: Fetch and parse live QLP and TGLC HLSP sectors (only when requested)
+    if fetch_faint:
+        if QLP_INDEX_URL in pre_map:
+            qlp_html = str(pre_map.get(QLP_INDEX_URL, ""))
         else:
-            qlp_entries = _build_seed_qlp_entries()
+            qlp_html = fetch_text_with_doh(QLP_INDEX_URL, timeout_sec=req_timeout)
+        qlp_entries = parse_qlp_sectors_from_html(qlp_html)
+        if len(qlp_entries) == 0:
+            used_fallback = True
+            prev_qlp = []
+            if prev_cache is not None:
+                prev_qlp = _filter_entries_by_source(prev_cache.get("faint", []), "QLP")
+            if len(prev_qlp) > 0:
+                qlp_entries = prev_qlp
+            else:
+                qlp_entries = _build_seed_qlp_entries()
 
-    if TGLC_INDEX_URL in pre_map:
-        tglc_html = str(pre_map.get(TGLC_INDEX_URL, ""))
-    else:
-        tglc_html = fetch_text_with_doh(TGLC_INDEX_URL, timeout_sec=8)
-    tglc_entries = parse_tglc_sectors_from_html(tglc_html)
-    if len(tglc_entries) == 0:
-        used_fallback = True
-        prev_tglc = []
-        if prev_cache is not None:
-            prev_tglc = _filter_entries_by_source(prev_cache.get("faint", []), "TGLC")
-        if len(prev_tglc) > 0:
-            tglc_entries = prev_tglc
+        if TGLC_INDEX_URL in pre_map:
+            tglc_html = str(pre_map.get(TGLC_INDEX_URL, ""))
         else:
-            tglc_entries = _build_seed_tglc_entries()
+            tglc_html = fetch_text_with_doh(TGLC_INDEX_URL, timeout_sec=req_timeout)
+        tglc_entries = parse_tglc_sectors_from_html(tglc_html)
+        if len(tglc_entries) == 0:
+            used_fallback = True
+            prev_tglc = []
+            if prev_cache is not None:
+                prev_tglc = _filter_entries_by_source(prev_cache.get("faint", []), "TGLC")
+            if len(prev_tglc) > 0:
+                tglc_entries = prev_tglc
+            else:
+                tglc_entries = _build_seed_tglc_entries()
 
-    faint_entries = []
-    for item in qlp_entries:
-        faint_entries.append(item)
-    for item in tglc_entries:
-        faint_entries.append(item)
+        faint_entries = []
+        for item in qlp_entries:
+            faint_entries.append(item)
+        for item in tglc_entries:
+            faint_entries.append(item)
+    else:
+        if prev_cache is not None and len(prev_cache.get("faint", [])) > 0:
+            faint_entries = prev_cache["faint"]
+        else:
+            faint_entries = []
+            for item in _build_seed_qlp_entries():
+                faint_entries.append(item)
+            for item in _build_seed_tglc_entries():
+                faint_entries.append(item)
 
-    # Step 4: Build sibling and microlensing mode options
-    sibling_entries = _build_sibling_entries(spoc_entries)
+    # Step 4: Build sibling, microlensing, roman_mast, and candidates mode options
+    if fetch_spoc or prev_cache is None or len(prev_cache.get("sibling", [])) == 0:
+        sibling_entries = _build_sibling_entries(spoc_entries)
+    else:
+        sibling_entries = prev_cache["sibling"]
     micro_entries = _build_microlensing_entries()
+    roman_entries = _build_roman_mast_entries()
+    cand_entries = _build_candidates_entries()
 
-    # Step 5: Fetch and parse live OGLE-IV EWS seasons
-    if OGLE_EWS_URL in pre_map:
-        ogle_html = str(pre_map.get(OGLE_EWS_URL, ""))
+    # Step 5: Fetch and parse live OGLE-IV EWS seasons (only when requested)
+    ogle_html = ""
+    if fetch_ogle:
+        if OGLE_EWS_URL in pre_map:
+            ogle_html = str(pre_map.get(OGLE_EWS_URL, ""))
+        else:
+            ogle_html = fetch_text_with_doh(OGLE_EWS_URL, timeout_sec=req_timeout)
+        ogle_entries = parse_ogle_seasons_from_html(ogle_html)
+        if len(ogle_entries) == 0:
+            used_fallback = True
+            if prev_cache is not None and len(prev_cache.get("ogle", [])) > 0:
+                ogle_entries = prev_cache["ogle"]
+            else:
+                ogle_entries = _build_seed_ogle_entries()
     else:
-        ogle_html = fetch_text_with_doh(OGLE_EWS_URL, timeout_sec=8)
-    ogle_entries = parse_ogle_seasons_from_html(ogle_html)
-    if len(ogle_entries) == 0:
-        used_fallback = True
         if prev_cache is not None and len(prev_cache.get("ogle", [])) > 0:
             ogle_entries = prev_cache["ogle"]
         else:
@@ -1464,6 +1958,8 @@ def _discover_catalog_internal(cache_path=None, force_refresh=False, ttl_hours=6
         "sibling": sibling_entries,
         "ogle": ogle_entries,
         "microlensing": micro_entries,
+        "roman_mast": roman_entries,
+        "candidates": cand_entries,
         "sync_status": sync_status,
         "updated_at_ist": get_ist_sync_timestamp()
     }
@@ -1502,7 +1998,12 @@ def sync_catalog_and_progress(
     toi_cache_path=None,
     force_refresh=True,
     ttl_hours=6,
-    prefetched_texts=None
+    prefetched_texts=None,
+    sync_mode="all",
+    roman_cache_dir="",
+    roman_state_meta=None,
+    exports_dir="",
+    request_timeout_sec=8
 ):
     if progress_path and len(str(progress_path).strip()) > 0:
         prog_file = str(progress_path).strip()
@@ -1513,6 +2014,12 @@ def sync_catalog_and_progress(
         toi_file = str(toi_cache_path).strip()
     else:
         toi_file = DEFAULT_TOI_CACHE_PATH
+
+    eff_mode = normalize_sync_mode(sync_mode)
+    if len(eff_mode) == 0:
+        eff_mode = "all"
+    req_timeout = max(2, min(15, int(request_timeout_sec)))
+    skipped_network = bool(force_refresh and (eff_mode in LOCAL_ONLY_MODES))
 
     # Step 1: Load prior progress snapshots before discovering live releases
     raw_prog = _load_scan_progress_raw(progress_path=prog_file)
@@ -1526,10 +2033,17 @@ def sync_catalog_and_progress(
         cache_path=cache_path,
         force_refresh=force_refresh,
         ttl_hours=ttl_hours,
-        prefetched_texts=prefetched_texts
+        prefetched_texts=prefetched_texts,
+        sync_mode=eff_mode,
+        request_timeout_sec=req_timeout
     )
 
-    if force_refresh:
+    check_sector = (eff_mode in ("all", "sector"))
+    check_faint = (eff_mode in ("all", "faint"))
+    check_sibling = (eff_mode in ("all", "sibling"))
+    check_ogle = (eff_mode in ("all", "ogle"))
+
+    if force_refresh and check_sibling:
         pre_toi = None
         if isinstance(prefetched_texts, dict):
             if NASA_TAP_TOI_CSV_URL in prefetched_texts and len(str(prefetched_texts.get(NASA_TAP_TOI_CSV_URL, "")).strip()) > 0:
@@ -1538,7 +2052,7 @@ def sync_catalog_and_progress(
                 pre_toi = prefetched_texts.get(EXOFOP_TOI_CSV_URL, "")
         toi_stats = refresh_exofop_toi_cache(
             toi_cache_path=toi_file,
-            timeout_sec=8,
+            timeout_sec=req_timeout,
             prefetched_text=pre_toi
         )
     else:
@@ -1590,7 +2104,7 @@ def sync_catalog_and_progress(
     if not isinstance(spoc_prev_rec, dict):
         spoc_prev_rec = {}
 
-    if prev_spoc_sec > 0 and spoc_new_sec > prev_spoc_sec:
+    if check_sector and prev_spoc_sec > 0 and spoc_new_sec > prev_spoc_sec:
         spoc_delta = (spoc_new_sec - prev_spoc_sec)
         raw_prog[spoc_key] = {
             "mode": "sector",
@@ -1618,6 +2132,7 @@ def sync_catalog_and_progress(
         changed_banners.append(spoc_msg)
         mode_summaries["sector"] = {
             "changed": True,
+            "synced": True,
             "default_dataset_id": spoc_def_id,
             "latest_release_id": spoc_new_sec,
             "previous_release_id": prev_spoc_sec,
@@ -1629,7 +2144,7 @@ def sync_catalog_and_progress(
         }
     else:
         kept_off = max(0, int(spoc_prev_rec.get("next_offset", 0)))
-        if spoc_key not in raw_prog or spoc_prev_rec.get("latest_release_id") != spoc_new_sec:
+        if check_sector and (spoc_key not in raw_prog or spoc_prev_rec.get("latest_release_id") != spoc_new_sec):
             raw_prog[spoc_key] = {
                 "mode": "sector",
                 "dataset_id": spoc_def_id,
@@ -1644,6 +2159,7 @@ def sync_catalog_and_progress(
         spoc_msg = "Sector " + str(spoc_new_sec) + " unchanged — resuming at offset " + str(kept_off)
         mode_summaries["sector"] = {
             "changed": False,
+            "synced": bool(check_sector),
             "default_dataset_id": spoc_def_id,
             "latest_release_id": spoc_new_sec,
             "previous_release_id": spoc_new_sec,
@@ -1693,7 +2209,7 @@ def sync_catalog_and_progress(
     if not isinstance(faint_prev_rec, dict):
         faint_prev_rec = {}
 
-    if prev_faint_sec > 0 and faint_new_sec > prev_faint_sec:
+    if check_faint and prev_faint_sec > 0 and faint_new_sec > prev_faint_sec:
         faint_delta = (faint_new_sec - prev_faint_sec)
         raw_prog[faint_key] = {
             "mode": "faint",
@@ -1721,6 +2237,7 @@ def sync_catalog_and_progress(
         changed_banners.append(faint_msg)
         mode_summaries["faint"] = {
             "changed": True,
+            "synced": True,
             "default_dataset_id": faint_def_id,
             "latest_release_id": faint_new_sec,
             "previous_release_id": prev_faint_sec,
@@ -1732,7 +2249,7 @@ def sync_catalog_and_progress(
         }
     else:
         kept_foff = max(0, int(faint_prev_rec.get("next_offset", 0)))
-        if faint_key not in raw_prog or faint_prev_rec.get("latest_release_id") != faint_new_sec:
+        if check_faint and (faint_key not in raw_prog or faint_prev_rec.get("latest_release_id") != faint_new_sec):
             raw_prog[faint_key] = {
                 "mode": "faint",
                 "dataset_id": faint_def_id,
@@ -1747,6 +2264,7 @@ def sync_catalog_and_progress(
         faint_msg = "HLSP Sector " + str(faint_new_sec) + " unchanged — resuming at offset " + str(kept_foff)
         mode_summaries["faint"] = {
             "changed": False,
+            "synced": bool(check_faint),
             "default_dataset_id": faint_def_id,
             "latest_release_id": faint_new_sec,
             "previous_release_id": faint_new_sec,
@@ -1780,7 +2298,7 @@ def sync_catalog_and_progress(
 
     toi_id_grew = (len(prev_toi_id) > 0 and _parse_toi_float(new_toi_id) > _parse_toi_float(prev_toi_id))
     toi_cnt_grew = (prev_toi_cnt > 0 and new_toi_cnt > prev_toi_cnt)
-    if toi_id_grew or toi_cnt_grew:
+    if check_sibling and (toi_id_grew or toi_cnt_grew):
         toi_delta = max(0, new_toi_cnt - prev_toi_cnt)
         if toi_delta == 0:
             toi_delta = 1
@@ -1803,6 +2321,7 @@ def sync_catalog_and_progress(
         changed_banners.append(sib_msg)
         mode_summaries["sibling"] = {
             "changed": True,
+            "synced": True,
             "default_dataset_id": sib_def_id,
             "latest_release_id": new_toi_id,
             "previous_release_id": prev_toi_id,
@@ -1822,20 +2341,22 @@ def sync_catalog_and_progress(
             eff_toi_cnt = new_toi_cnt
         else:
             eff_toi_cnt = prev_toi_cnt
-        raw_prog[sib_rev_key] = {
-            "mode": "sibling",
-            "dataset_id": sib_def_id,
-            "order": "reverse",
-            "last_offset": max(0, int(sib_prev_rec.get("last_offset", 0))),
-            "next_offset": kept_soff,
-            "latest_release_id": eff_toi_id,
-            "total_count": eff_toi_cnt,
-            "new_items_detected": 0,
-            "updated_at": now_iso
-        }
-        sib_msg = "TOI catalog unchanged (" + str(eff_toi_cnt) + ") — resuming at offset " + str(kept_soff)
+        if check_sibling:
+            raw_prog[sib_rev_key] = {
+                "mode": "sibling",
+                "dataset_id": sib_def_id,
+                "order": "reverse",
+                "last_offset": max(0, int(sib_prev_rec.get("last_offset", 0))),
+                "next_offset": kept_soff,
+                "latest_release_id": eff_toi_id,
+                "total_count": eff_toi_cnt,
+                "new_items_detected": 0,
+                "updated_at": now_iso
+            }
+        sib_msg = "TOI catalog unchanged (" + format(eff_toi_cnt, ",") + ") — resuming at offset " + str(kept_soff)
         mode_summaries["sibling"] = {
             "changed": False,
+            "synced": bool(check_sibling),
             "default_dataset_id": sib_def_id,
             "latest_release_id": eff_toi_id,
             "previous_release_id": eff_toi_id,
@@ -1875,7 +2396,7 @@ def sync_catalog_and_progress(
     ogle_id_grew = (len(prev_ogle_id) > 0 and _ogle_id_sort_key(ogle_latest_id) > _ogle_id_sort_key(prev_ogle_id))
     ogle_cnt_grew = (prev_ogle_cnt > 0 and ogle_total_cnt > prev_ogle_cnt)
 
-    if ogle_yr_grew or ogle_id_grew or ogle_cnt_grew:
+    if check_ogle and (ogle_yr_grew or ogle_id_grew or ogle_cnt_grew):
         ogle_delta = max(0, ogle_total_cnt - prev_ogle_cnt)
         if ogle_yr_grew:
             ogle_delta = max(1, ogle_total_cnt)
@@ -1902,6 +2423,7 @@ def sync_catalog_and_progress(
         changed_banners.append(ogle_msg)
         mode_summaries["ogle"] = {
             "changed": True,
+            "synced": True,
             "default_dataset_id": ogle_def_id,
             "latest_release_id": ogle_latest_id,
             "previous_release_id": prev_ogle_id,
@@ -1921,20 +2443,22 @@ def sync_catalog_and_progress(
             eff_ogle_cnt = ogle_total_cnt
         else:
             eff_ogle_cnt = prev_ogle_cnt
-        raw_prog[ogle_rev_key] = {
-            "mode": "ogle",
-            "dataset_id": ogle_def_id,
-            "order": "reverse",
-            "last_offset": max(0, int(ogle_prev_rec.get("last_offset", 0))),
-            "next_offset": kept_ooff,
-            "latest_release_id": eff_ogle_id,
-            "total_count": eff_ogle_cnt,
-            "new_items_detected": 0,
-            "updated_at": now_iso
-        }
+        if check_ogle:
+            raw_prog[ogle_rev_key] = {
+                "mode": "ogle",
+                "dataset_id": ogle_def_id,
+                "order": "reverse",
+                "last_offset": max(0, int(ogle_prev_rec.get("last_offset", 0))),
+                "next_offset": kept_ooff,
+                "latest_release_id": eff_ogle_id,
+                "total_count": eff_ogle_cnt,
+                "new_items_detected": 0,
+                "updated_at": now_iso
+            }
         ogle_msg = "OGLE " + str(ogle_yr) + " unchanged — resuming at offset " + str(kept_ooff)
         mode_summaries["ogle"] = {
             "changed": False,
+            "synced": bool(check_ogle),
             "default_dataset_id": ogle_def_id,
             "latest_release_id": eff_ogle_id,
             "previous_release_id": eff_ogle_id,
@@ -1945,44 +2469,125 @@ def sync_catalog_and_progress(
             "message": ogle_msg
         }
 
-    # Step 6: Save updated release snapshot metadata and return unified response payload
-    if len(new_toi_id) > 0:
-        snap_toi_id = new_toi_id
+    # Step 6: Save updated release snapshot metadata (skip write on local-only checks)
+    if check_sibling:
+        if len(new_toi_id) > 0:
+            snap_toi_id = new_toi_id
+        else:
+            snap_toi_id = prev_toi_id
+        if new_toi_cnt > 0:
+            snap_toi_cnt = new_toi_cnt
+        else:
+            snap_toi_cnt = prev_toi_cnt
     else:
         snap_toi_id = prev_toi_id
-    if new_toi_cnt > 0:
-        snap_toi_cnt = new_toi_cnt
-    else:
         snap_toi_cnt = prev_toi_cnt
-    if len(ogle_latest_id) > 0:
-        snap_ogle_id = ogle_latest_id
+
+    if check_ogle:
+        if len(ogle_latest_id) > 0:
+            snap_ogle_id = ogle_latest_id
+        else:
+            snap_ogle_id = prev_ogle_id
+        if ogle_total_cnt > 0:
+            snap_ogle_cnt = ogle_total_cnt
+        else:
+            snap_ogle_cnt = prev_ogle_cnt
+        snap_ogle_yr = ogle_yr
     else:
         snap_ogle_id = prev_ogle_id
-    if ogle_total_cnt > 0:
-        snap_ogle_cnt = ogle_total_cnt
-    else:
         snap_ogle_cnt = prev_ogle_cnt
+        snap_ogle_yr = prev_ogle_yr
 
-    raw_prog["_meta"] = {
-        "sector_latest_id": spoc_new_sec,
-        "faint_latest_id": faint_new_sec,
-        "qlp_latest_id": qlp_new_sec,
-        "tglc_latest_id": tglc_new_sec,
-        "toi_latest_id": snap_toi_id,
-        "toi_total_count": snap_toi_cnt,
-        "ogle_latest_id": snap_ogle_id,
-        "ogle_total_count": snap_ogle_cnt,
-        "ogle_year": ogle_yr,
-        "updated_at": now_iso
+    if check_sector:
+        snap_sec_id = spoc_new_sec
+    else:
+        snap_sec_id = prev_spoc_sec
+
+    if check_faint:
+        snap_faint_id = faint_new_sec
+        snap_qlp_id = qlp_new_sec
+        snap_tglc_id = tglc_new_sec
+    else:
+        snap_faint_id = prev_faint_sec
+        snap_qlp_id = _safe_int_nonneg(prev_meta.get("qlp_latest_id", qlp_new_sec))
+        snap_tglc_id = _safe_int_nonneg(prev_meta.get("tglc_latest_id", tglc_new_sec))
+
+    if not skipped_network:
+        raw_prog["_meta"] = {
+            "sector_latest_id": snap_sec_id,
+            "faint_latest_id": snap_faint_id,
+            "qlp_latest_id": snap_qlp_id,
+            "tglc_latest_id": snap_tglc_id,
+            "toi_latest_id": snap_toi_id,
+            "toi_total_count": snap_toi_cnt,
+            "ogle_latest_id": snap_ogle_id,
+            "ogle_total_count": snap_ogle_cnt,
+            "ogle_year": snap_ogle_yr,
+            "updated_at": now_iso
+        }
+        _save_cache_atomic(prog_file, raw_prog)
+
+    roman_counts = inspect_roman_cache_counts(roman_cache_dir, state_meta=roman_state_meta)
+    cand_counts = inspect_saved_candidates_counts(exports_dir)
+    display_toi_cnt = max(_safe_int_nonneg(snap_toi_cnt), _safe_int_nonneg(new_toi_cnt))
+    enriched_cat, roman_avail, roman_lbl, cand_total, cand_lbl = _enrich_catalog_counts(
+        catalog_obj,
+        raw_prog,
+        display_toi_cnt,
+        snap_ogle_cnt,
+        snap_ogle_yr,
+        roman_counts,
+        cand_counts
+    )
+
+    if roman_avail is None:
+        roman_summary_cnt = 0
+    else:
+        roman_summary_cnt = int(roman_avail)
+
+    mode_summaries["microlensing"] = {
+        "changed": False,
+        "synced": (eff_mode in ("all", "microlensing")),
+        "default_dataset_id": "roman_vbbl_bench",
+        "latest_release_id": "local://MulensModel/VBBL_Roman",
+        "previous_release_id": "local://MulensModel/VBBL_Roman",
+        "total_count": 0,
+        "new_items_detected": 0,
+        "offset_reset": False,
+        "next_offset": get_saved_next_offset("microlensing", "roman_vbbl_bench", "reverse", progress_path=prog_file),
+        "message": "Synthetic (generated on demand) — skipped remote network calls."
     }
-    _save_cache_atomic(prog_file, raw_prog)
+    mode_summaries["roman_mast"] = {
+        "changed": False,
+        "synced": (eff_mode in ("all", "roman_mast")),
+        "default_dataset_id": "roman_mast_f146_gc",
+        "latest_release_id": "F146",
+        "previous_release_id": "F146",
+        "total_count": roman_summary_cnt,
+        "new_items_detected": 0,
+        "offset_reset": False,
+        "next_offset": 0,
+        "message": roman_lbl + " (local cache check, no remote HTML sync)."
+    }
+    mode_summaries["candidates"] = {
+        "changed": False,
+        "synced": (eff_mode in ("all", "candidates")),
+        "default_dataset_id": "saved_candidates",
+        "latest_release_id": "local://data/exports/permanent",
+        "previous_release_id": "local://data/exports/permanent",
+        "total_count": cand_total,
+        "new_items_detected": 0,
+        "offset_reset": False,
+        "next_offset": 0,
+        "message": cand_lbl + " — local archive, skipped remote network calls."
+    }
 
     clean_entries = {}
     for pk, pv in raw_prog.items():
         if not str(pk).startswith("_") and isinstance(pv, dict):
             clean_entries[str(pk)] = dict(pv)
 
-    micro_entries = catalog_obj.get("microlensing", [])
+    micro_entries = enriched_cat.get("microlensing", [])
     micro_def_id = "roman_vbbl_bench"
     if len(micro_entries) > 0:
         micro_def_id = str(micro_entries[0].get("id", "roman_vbbl_bench"))
@@ -1992,21 +2597,28 @@ def sync_catalog_and_progress(
         "faint": faint_def_id,
         "sibling": sib_def_id,
         "ogle": ogle_def_id,
-        "microlensing": micro_def_id
+        "microlensing": micro_def_id,
+        "roman_mast": "roman_mast_f146_gc",
+        "candidates": "saved_candidates"
     }
 
     if len(changed_banners) > 0:
         banner_txt = "Synced: " + "; ".join(changed_banners)
         has_updates = True
+    elif eff_mode != "all" and eff_mode in mode_summaries:
+        banner_txt = "Synced: " + mode_summaries[eff_mode]["message"]
+        has_updates = False
     else:
         banner_txt = "Synced: " + mode_summaries["sector"]["message"]
         has_updates = False
 
-    out_payload = dict(catalog_obj)
+    out_payload = dict(enriched_cat)
     out_payload["default_datasets"] = default_datasets
     out_payload["scan_progress"] = clean_entries
     out_payload["new_releases_summary"] = {
         "has_updates": has_updates,
+        "synced_mode": eff_mode,
+        "skipped_network": skipped_network,
         "banner": banner_txt,
         "modes": mode_summaries,
         "toi_source": str(toi_stats.get("source", "offline")),
