@@ -77,6 +77,7 @@ LAST_ACTIVITY_TIME = time.monotonic()
 _ACTIVITY_LOCK = threading.Lock()
 _SHUTDOWN_LOCK = threading.Lock()
 _IDLE_WATCHDOG_CHECK_SEC = 10.0
+_IDLE_TIMEOUT_OVERRIDE = None
 
 
 # ---------------------------------------------------------------------
@@ -261,24 +262,65 @@ def get_last_activity_time():
 
 
 # ---------------------------------------------------------------------
-# NAME: Idle Timeout Environment Reader
-# FORMULA: timeout_sec = float(EXO_IDLE_TIMEOUT_SEC or 120)
-# WHAT IT DOES: Parses idle shutdown timeout from EXO_IDLE_TIMEOUT_SEC
-# HOW IT HELPS: Defaults to 120s in production and disables when set to 0
+# NAME: Idle Timeout CLI and Environment Reader
+# FORMULA: timeout_sec = cli(--idle-timeout) or XWORLDS_IDLE_TIMEOUT or EXO_IDLE_TIMEOUT_SEC or 0
+# WHAT IT DOES: Parses idle shutdown timeout from CLI flags or env vars
+# HOW IT HELPS: Disables idle exit by default (0) while keeping opt-in timeouts
 # QUANTITIES:
-#   timeout_val : Configured idle timeout in seconds (float)
+#   timeout_val : Configured idle timeout in seconds, 0.0 when disabled (float)
 # ---------------------------------------------------------------------
-def get_idle_timeout_seconds():
-    raw_val = os.environ.get("EXO_IDLE_TIMEOUT_SEC", "120").strip()
-    if len(raw_val) == 0:
-        return 120.0
+def _parse_timeout_value(raw_val):
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    clean_val = str(raw_val).strip()
+    if len(clean_val) == 0:
+        return None
     try:
-        timeout_val = float(raw_val)
+        timeout_val = float(clean_val)
     except Exception:
-        return 120.0
+        return None
+    if not _is_finite_float(timeout_val):
+        return None
     if timeout_val <= 0.0:
         return 0.0
     return timeout_val
+
+
+def parse_cli_idle_timeout(argv=None):
+    args = argv
+    if args is None:
+        args = sys.argv[1:]
+    idx = 0
+    result = None
+    while idx < len(args):
+        tok = str(args[idx])
+        if tok == "--idle-timeout" and (idx + 1) < len(args):
+            parsed = _parse_timeout_value(args[idx + 1])
+            if parsed is not None:
+                result = parsed
+            idx = idx + 2
+            continue
+        if tok.startswith("--idle-timeout="):
+            raw_part = tok[len("--idle-timeout="):]
+            parsed = _parse_timeout_value(raw_part)
+            if parsed is not None:
+                result = parsed
+        idx = idx + 1
+    return result
+
+
+def get_idle_timeout_seconds():
+    if _IDLE_TIMEOUT_OVERRIDE is not None:
+        if _IDLE_TIMEOUT_OVERRIDE <= 0.0:
+            return 0.0
+        return float(_IDLE_TIMEOUT_OVERRIDE)
+    for env_name in ("XWORLDS_IDLE_TIMEOUT", "EXO_IDLE_TIMEOUT_SEC"):
+        raw_val = os.environ.get(env_name, "").strip()
+        if len(raw_val) > 0:
+            parsed = _parse_timeout_value(raw_val)
+            if parsed is not None:
+                return parsed
+    return 0.0
 
 
 # ---------------------------------------------------------------------
@@ -365,6 +407,7 @@ def remove_daemon_pid_files():
 def has_active_worker():
     if is_worker_scan_active():
         return True
+    _reap_finished_workers()
     if len(_ACTIVE_WORKER_PROCS) > 0:
         return True
     for pf in (PID_WORKER, LOCAL_PID_WORKER):
@@ -469,8 +512,15 @@ def trigger_server_shutdown(httpd):
 #   httpd      : Active HTTPServer instance
 #   stop_event : Threading event to cancel watchdog on shutdown (Event or None)
 # ---------------------------------------------------------------------
-def start_idle_watchdog(httpd):
-    idle_timeout_sec = get_idle_timeout_seconds()
+def start_idle_watchdog(httpd, idle_timeout=None):
+    if idle_timeout is not None:
+        parsed_explicit = _parse_timeout_value(idle_timeout)
+        if parsed_explicit is None:
+            idle_timeout_sec = 0.0
+        else:
+            idle_timeout_sec = parsed_explicit
+    else:
+        idle_timeout_sec = get_idle_timeout_seconds()
     if idle_timeout_sec <= 0.0:
         return None
 
@@ -498,10 +548,14 @@ def start_idle_watchdog(httpd):
                 except Exception:
                     pass
                 return
-            current_timeout = get_idle_timeout_seconds()
+            if idle_timeout is not None:
+                current_timeout = idle_timeout_sec
+            else:
+                current_timeout = get_idle_timeout_seconds()
             if current_timeout <= 0.0:
                 return
             if has_active_worker():
+                touch_activity_timestamp()
                 continue
             elapsed = (time.monotonic() - get_last_activity_time())
             if elapsed >= current_timeout:
@@ -2468,6 +2522,10 @@ def run_daemon_server():
 #   run_fg : True when foreground test mode is requested (boolean)
 # ---------------------------------------------------------------------
 def run_double_fork_daemon():
+    global _IDLE_TIMEOUT_OVERRIDE
+    cli_timeout = parse_cli_idle_timeout()
+    if cli_timeout is not None:
+        _IDLE_TIMEOUT_OVERRIDE = cli_timeout
     get_or_create_token()
     stop_previous_daemon_instances()
     reconcile_startup_state()

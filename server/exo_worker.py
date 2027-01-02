@@ -4421,6 +4421,8 @@ def scan_roman_mast_targets(
             output_paths["state_json"],
             "roman_mast",
             extra_fields={
+                "active_url": "local://ROMAN_SIM",
+                "active_source_url": "local://ROMAN_SIM",
                 "roman_mast_status": "offline_fallback",
                 "roman_mast_downloaded_count": 0,
                 "roman_mast_last_query": "local://ROMAN_SIM",
@@ -4487,6 +4489,19 @@ def scan_roman_mast_targets(
     # Direct local Parquet path bypasses MAST network calls
     if len(clean_custom) > 0 and clean_custom.lower().endswith(".parquet") and os.path.isfile(clean_custom):
         base_label = os.path.splitext(os.path.basename(clean_custom))[0].upper()
+        local_pq_url = "file://" + os.path.abspath(clean_custom)
+        update_pipeline_state(
+            "running",
+            base_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "active_url": local_pq_url,
+                "active_source_url": local_pq_url,
+                "roman_mast_last_query": clean_custom,
+            }
+        )
         found_c, ingested_c = _ingest_local_parquet(clean_custom, base_label)
         update_pipeline_state(
             "running",
@@ -4495,6 +4510,8 @@ def scan_roman_mast_targets(
             output_paths["state_json"],
             "roman_mast",
             extra_fields={
+                "active_url": local_pq_url,
+                "active_source_url": local_pq_url,
                 "roman_mast_status": "local_parquet_ok",
                 "roman_mast_datasets_count": 1,
                 "roman_mast_safe_products_count": ingested_c,
@@ -4519,6 +4536,28 @@ def scan_roman_mast_targets(
         + " r="
         + format(min(float(radius_arcmin), 30.0), ".1f")
         + "arcmin"
+    )
+    mast_query_url = (
+        "mast://roman_wfi?ra="
+        + format(float(ra_val), ".4f")
+        + "&dec="
+        + format(float(dec_val), "+.4f")
+        + "&radius_arcmin="
+        + format(min(float(radius_arcmin), 30.0), ".1f")
+    )
+    if norm_filters is not None:
+        mast_query_url = mast_query_url + "&filters=" + norm_filters
+    update_pipeline_state(
+        "running",
+        "roman_mast_query",
+        output_paths["candidates_csv"],
+        output_paths["state_json"],
+        "roman_mast",
+        extra_fields={
+            "active_url": mast_query_url,
+            "active_source_url": mast_query_url,
+            "roman_mast_last_query": query_summary,
+        }
     )
     log_worker_event(log_path, "Querying live Roman MAST metadata: " + query_summary)
     datasets = data_fetch.query_roman_mast(
@@ -4834,6 +4873,7 @@ def scan_roman_mast_targets(
             + " | curves="
             + str(len(mv_curves))
         )
+        active_field_url = mast_query_url + "&skycell=" + str(field_name)
         for t_mv, f_mv, e_mv, mv_meta in mv_curves:
             if not _has_worker_ram_headroom(log_path, "roman_mast multivisit fit"):
                 break
@@ -4843,6 +4883,18 @@ def scan_roman_mast_targets(
             ev_label = "ROMAN_" + star_lbl.upper()
             ev_ra = _safe_worker_float(mv_meta.get("ra_psf"), ra_val)
             ev_dec = _safe_worker_float(mv_meta.get("dec_psf"), dec_val)
+            update_pipeline_state(
+                "running",
+                ev_label,
+                output_paths["candidates_csv"],
+                output_paths["state_json"],
+                "roman_mast",
+                extra_fields={
+                    "active_url": active_field_url,
+                    "active_source_url": active_field_url,
+                    "roman_mast_last_query": query_summary,
+                }
+            )
             dec_mv = _evaluate_and_export_microlensing(
                 ev_label,
                 t_mv,
@@ -4865,6 +4917,19 @@ def scan_roman_mast_targets(
         if not _has_worker_ram_headroom(log_path, "roman_mast product ingest"):
             break
         ev_label = os.path.splitext(os.path.basename(cand_path))[0].upper()
+        active_prod_url = mast_query_url + "&product=" + os.path.basename(cand_path)
+        update_pipeline_state(
+            "running",
+            ev_label,
+            output_paths["candidates_csv"],
+            output_paths["state_json"],
+            "roman_mast",
+            extra_fields={
+                "active_url": active_prod_url,
+                "active_source_url": active_prod_url,
+                "roman_mast_last_query": query_summary,
+            }
+        )
         f_inc, _ = _ingest_local_parquet(cand_path, ev_label)
         found_count = found_count + f_inc
 
@@ -4875,6 +4940,8 @@ def scan_roman_mast_targets(
         output_paths["state_json"],
         "roman_mast",
         extra_fields={
+            "active_url": mast_query_url,
+            "active_source_url": mast_query_url,
             "roman_mast_status": "ok",
             "roman_mast_datasets_count": len(datasets),
             "roman_mast_safe_products_count": len(safe_products),
@@ -5009,6 +5076,26 @@ def run_worker_pipeline():
         if len(init_src_url) == 0:
             init_src_url = "https://ogle.astrouw.edu.pl/ogle4/ews/ews.html"
         init_meta["active_url"] = init_src_url
+    elif args.mode == "roman_mast" and (not args.offline):
+        init_src_url = str(args.custom_url).strip()
+        if len(init_src_url) == 0:
+            init_src_url = str(args.dataset_url).strip()
+        if len(init_src_url) == 0:
+            init_src_url = (
+                "mast://roman_wfi?ra="
+                + format(float(args.ra), ".4f")
+                + "&dec="
+                + format(float(args.dec), "+.4f")
+                + "&radius_arcmin="
+                + format(min(float(args.radius_arcmin), 30.0), ".1f")
+            )
+            if args.filters is not None and str(args.filters).strip() != "":
+                init_src_url = init_src_url + "&filters=" + str(args.filters).strip()
+        init_meta["active_url"] = init_src_url
+        init_meta["active_source_url"] = init_src_url
+    elif args.mode == "roman_mast" and args.offline:
+        init_meta["active_url"] = "local://ROMAN_SIM"
+        init_meta["active_source_url"] = "local://ROMAN_SIM"
 
     update_pipeline_state(
         "running",

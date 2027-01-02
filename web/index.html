@@ -93,6 +93,55 @@
       gap: 4px;
       flex-wrap: wrap;
     }
+    .sync-actions-row {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 6px;
+      width: 100%;
+    }
+    .sync-actions-row .btn-sync {
+      width: 100%;
+      min-height: 34px;
+      text-align: center;
+    }
+    .control-drawer {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 6px 8px;
+      margin-bottom: 8px;
+    }
+    .drawer-summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: #8b949e;
+      list-style: none;
+      padding: 2px 0;
+    }
+    .control-drawer[open] > .drawer-summary {
+      margin-bottom: 8px;
+      color: #c9d1d9;
+    }
+    .drawer-btn-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+    .btn-tool {
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      min-height: 36px;
+      font-size: 12px;
+      padding: 6px 8px;
+    }
+    .btn-tool.btn-stop {
+      background: #da3633;
+      color: #ffffff;
+      border-color: #f85149;
+    }
     .dataset-count {
       font-size: 12px;
       font-weight: 600;
@@ -169,7 +218,7 @@
       background: #0d1117;
       border: 1px solid #21262d;
       border-radius: 6px;
-      color: #7ee787;
+      color: #8b949e;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
       padding: 6px 8px;
@@ -323,6 +372,7 @@
     .tag-rejected { background: #da363333; color: #f85149; }
     .tag-benchmark { background: #6e40c933; color: #d2a8ff; border: 1px solid #6e40c9; }
     .tag-simulated { background: #1f6feb33; color: #79c0ff; border: 1px solid #388bfd; }
+    .tag-roman { background: #0e749033; color: #56d4dd; border: 1px solid #0e7490; }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
@@ -469,18 +519,22 @@
       <div class="field">
         <label for="scan-mode">Discovery Mode</label>
         <select id="scan-mode">
-          <option value="sibling">Mask-and-Strip Sibling Hunter (TESS TOIs)</option>
-          <option value="sector">Blind TESS Sector Manifest Slicer (MAST)</option>
-          <option value="faint">Faint Star 1D HLSP Hunter (QLP / TGLC)</option>
-          <option value="microlensing">Roman-Cadence Microlensing Anomaly Engine (Synthetic — local://MulensModel/VBBL_Roman)</option>
-          <option value="ogle">Live OGLE Bulge Microlensing Hunter (EWS)</option>
-          <option value="roman_mast">Live Roman WFI Microlensing (MAST)</option>
-          <option value="candidates">Saved Candidates (Re-Vet / Demo)</option>
+          <optgroup label="Live Telescope Surveys (Online)">
+            <option value="roman_mast">Live Roman WFI Microlensing (MAST)</option>
+            <option value="ogle">Live OGLE Bulge Microlensing (EWS)</option>
+            <option value="sibling">TESS TOIs — Sibling Hunter (MAST)</option>
+            <option value="sector">TESS Sectors — Manifest Slicer (MAST)</option>
+            <option value="faint">TESS Faint Stars — 1D HLSP (QLP / TGLC)</option>
+          </optgroup>
+          <optgroup label="Offline / Local &amp; Saved">
+            <option value="microlensing">Roman Synthetic Benchmark (VBBL — Offline)</option>
+            <option value="candidates">Saved Candidates (Local Re-Vet / Demo)</option>
+          </optgroup>
         </select>
       </div>
 
-      <div class="roman-box" id="roman-mast-fields" style="display:none">
-        <div class="roman-box-title">Live Roman WFI MAST Parameters (v4 verified defaults)</div>
+      <details class="roman-box control-drawer" id="roman-mast-fields" style="display:none">
+        <summary id="roman-mast-summary" class="roman-box-title drawer-summary">Roman WFI Parameters (RA 266.42, Dec -29.01, F146, 130 MB)</summary>
         <div class="form-grid">
           <div class="field">
             <label for="roman-ra">RA (deg)</label>
@@ -515,7 +569,7 @@
           <input id="roman-download" type="checkbox" checked>
           <span>Download bounded safe Roman Parquet files (no .asdf)</span>
         </label>
-      </div>
+      </details>
 
       <div class="field" id="candidate-type-field" style="display:none">
         <label for="candidate-type">Candidate Type</label>
@@ -540,12 +594,10 @@
       </div>
 
       <div class="field">
-        <div class="label-row">
-          <label for="datasetSelect">Dataset / Release (Auto-Updated)</label>
-          <div class="sync-actions">
-            <button id="sync-releases-btn" class="btn-sync" type="button" onclick="syncReleases()">Sync Releases</button>
-            <button id="sync-all-btn" class="btn-sync" type="button" onclick="syncAllReleases()">Sync All</button>
-          </div>
+        <label for="datasetSelect">Dataset / Release (Auto-Updated)</label>
+        <div class="sync-actions-row">
+          <button id="sync-releases-btn" class="btn-sync" type="button" onclick="syncReleases()">Sync Releases</button>
+          <button id="sync-all-btn" class="btn-sync" type="button" onclick="syncAllReleases()">Sync All</button>
         </div>
         <select id="datasetSelect"></select>
         <div id="dataset-count" class="dataset-count">Available: Loading...</div>
@@ -553,10 +605,13 @@
         <div id="sync-status" class="sync-meta">Synced: Loading...</div>
       </div>
 
-      <div class="field">
-        <label for="attached-url">Attached Source URL</label>
-        <input id="attached-url" class="readonly-url" type="text" readonly value="">
-      </div>
+      <details class="control-drawer" id="attached-url-drawer">
+        <summary class="drawer-summary">Advanced / Raw Source URL</summary>
+        <div class="field" style="margin-bottom:0">
+          <label for="attached-url">Attached Source URL</label>
+          <input id="attached-url" class="readonly-url" type="text" readonly value="">
+        </div>
+      </details>
 
       <div class="form-grid">
         <div class="field">
@@ -577,12 +632,12 @@
         </select>
       </div>
 
-      <div class="field">
+      <div class="field" id="custom-url-field">
         <label for="custom-url">Optional Custom MAST FITS URL (HTTPS)</label>
         <input id="custom-url" type="text" placeholder="https://mast.stsci.edu/...">
       </div>
 
-      <label class="check-row">
+      <label class="check-row" id="scan-offline-row">
         <input id="scan-offline" type="checkbox">
         <span>Use offline synthetic benchmark instead of live telescope data</span>
       </label>
@@ -592,27 +647,33 @@
         <span>Skip Already Scanned</span>
       </label>
 
-      <div id="active-mast-url" class="active-url-bar">Active Source URL: Ready</div>
+      <div id="active-mast-url" class="active-url-bar">Last Active Run URL: Ready</div>
 
       <div class="btn-row">
         <button id="run-scan-btn" class="btn btn-launch" type="button" onclick="launchScan()">Run Discovery Scan</button>
         <button class="btn btn-warn" type="button" onclick="stopScan()">Stop Scan</button>
       </div>
 
-      <div class="btn-row">
-        <button class="btn btn-muted" type="button" onclick="clearCards()">Clear Cards</button>
-        <button class="btn btn-muted" type="button" onclick="clearNegativeCards()">Clear Negatives</button>
-        <button class="btn" type="button" onclick="restoreCards()">Restore Cards</button>
-        <button class="btn btn-muted" type="button" onclick="refreshAll()">Refresh</button>
-      </div>
+      <details class="control-drawer" id="exports-drawer">
+        <summary class="drawer-summary">Exports &amp; Reports</summary>
+        <div class="drawer-btn-grid">
+          <a class="btn btn-tool" href="/api/export_ecsv">Download ECSV</a>
+          <a class="btn btn-tool" href="/api/export_zip">Download ZIP</a>
+          <a class="btn btn-tool" href="/api/export_html">Offline HTML</a>
+          <a class="btn btn-tool" href="/api/export_log">Download Log</a>
+        </div>
+      </details>
 
-      <div class="btn-row">
-        <a class="btn btn-ecsv" href="/api/export_ecsv">Download ECSV</a>
-        <a class="btn btn-zip" href="/api/export_zip">Download ZIP</a>
-        <a class="btn" href="/api/export_html">Offline HTML</a>
-        <a class="btn btn-muted" href="/api/export_log">Download Log</a>
-        <button class="btn btn-stop" type="button" onclick="stopServer()">Stop Server</button>
-      </div>
+      <details class="control-drawer" id="tools-drawer">
+        <summary class="drawer-summary">Card &amp; Server Tools</summary>
+        <div class="drawer-btn-grid">
+          <button class="btn btn-tool" type="button" onclick="refreshAll()">Refresh</button>
+          <button class="btn btn-tool" type="button" onclick="clearNegativeCards()">Clear Negatives</button>
+          <button class="btn btn-tool" type="button" onclick="clearCards()">Clear Cards</button>
+          <button class="btn btn-tool" type="button" onclick="restoreCards()">Restore Cards</button>
+          <button class="btn btn-tool btn-stop" type="button" onclick="stopServer()">Stop Server</button>
+        </div>
+      </details>
 
       <div class="log-header-row">
         <span class="log-title">Worker Telemetry Log</span>
@@ -838,12 +899,34 @@
       return null;
     }
 
+    function updateRomanMastSummary() {
+      var sumEl = document.getElementById("roman-mast-summary");
+      if (!sumEl) { return; }
+      var raEl = document.getElementById("roman-ra");
+      var decEl = document.getElementById("roman-dec");
+      var filtEl = document.getElementById("roman-filters");
+      var maxEl = document.getElementById("roman-max-mb");
+      var raNum = raEl ? parseFloat(raEl.value) : NaN;
+      var decNum = decEl ? parseFloat(decEl.value) : NaN;
+      var maxNum = maxEl ? parseFloat(maxEl.value) : NaN;
+      var raStr = isNaN(raNum) ? ROMAN_MAST_DEFAULTS.ra.toFixed(2) : raNum.toFixed(2);
+      var decStr = isNaN(decNum) ? ROMAN_MAST_DEFAULTS.dec.toFixed(2) : decNum.toFixed(2);
+      var filtStr = filtEl ? (String(filtEl.value || "").trim() || ROMAN_MAST_DEFAULTS.filters) : ROMAN_MAST_DEFAULTS.filters;
+      var maxStr = isNaN(maxNum) ? String(Math.round(ROMAN_MAST_DEFAULTS.roman_max_mb)) : String(Math.round(maxNum));
+      sumEl.textContent = "Roman WFI Parameters (RA " + raStr + ", Dec " + decStr + ", " + filtStr + ", " + maxStr + " MB)";
+    }
+    window.updateRomanMastSummary = updateRomanMastSummary;
+
     function updateAttachedUrlBox() {
       var urlEl = document.getElementById("attached-url");
       if (!urlEl) { return; }
       var entry = getSelectedDatasetEntry();
+      var modeEl = document.getElementById("scan-mode");
+      var curMode = modeEl ? modeEl.value : "sibling";
       if (entry && entry.url) {
         urlEl.value = entry.url;
+      } else if (curMode === "microlensing") {
+        urlEl.value = "local://MulensModel/VBBL_Roman";
       } else {
         urlEl.value = "";
       }
@@ -875,6 +958,15 @@
       if (filterField && filterField.style) {
         filterField.style.display = (curMode === "candidates") ? "" : "none";
       }
+      var customUrlField = document.getElementById("custom-url-field");
+      if (customUrlField && customUrlField.style) {
+        customUrlField.style.display = (curMode === "roman_mast") ? "none" : "";
+      }
+      var offlineRow = document.getElementById("scan-offline-row");
+      if (offlineRow && offlineRow.style) {
+        offlineRow.style.display = (curMode === "microlensing" || curMode === "candidates") ? "none" : "";
+      }
+      updateRomanMastSummary();
     }
     window.syncModeDependentFields = syncModeDependentFields;
 
@@ -892,6 +984,15 @@
           sector: 0,
           count_label: "Local saved FITS archive",
           safe_targets_hint: getFallbackTargetsHint("candidates")
+        }];
+      } else if (modeEl.value === "microlensing" && opts.length === 0) {
+        opts = [{
+          id: "roman_vbbl_bench",
+          label: "Roman Synthetic Benchmark (local://MulensModel/VBBL_Roman)",
+          url: "local://MulensModel/VBBL_Roman",
+          sector: 0,
+          count_label: "Synthetic (generated on demand)",
+          safe_targets_hint: getFallbackTargetsHint("microlensing")
         }];
       } else if (modeEl.value === "roman_mast" && opts.length === 0) {
         opts = [{
@@ -1278,6 +1379,14 @@
           renderSyncStatusBanner(catalogOptions);
         });
       }
+      var romanSummaryIds = ["roman-ra", "roman-dec", "roman-filters", "roman-max-mb"];
+      for (var rIdx = 0; rIdx < romanSummaryIds.length; rIdx++) {
+        var rSumInput = document.getElementById(romanSummaryIds[rIdx]);
+        if (rSumInput && typeof rSumInput.addEventListener === "function") {
+          rSumInput.addEventListener("input", updateRomanMastSummary);
+          rSumInput.addEventListener("change", updateRomanMastSummary);
+        }
+      }
       syncModeDependentFields();
       renderDatasetCountAndHint();
     })();
@@ -1492,8 +1601,8 @@
           detail.textContent = detailParts.length > 0 ? detailParts.join(" | ") : "Ready";
 
           var urlBar = document.getElementById("active-mast-url");
-          var activeStr = st.active_url ? st.active_url : "Ready";
-          urlBar.textContent = "Active Source URL: " + activeStr;
+          var activeStr = st.active_source_url ? st.active_source_url : (st.active_url ? st.active_url : "Ready");
+          urlBar.textContent = "Last Active Run URL: " + activeStr;
 
           if (!formSyncedOnce && !userChangedMode && !userChangedDataset) {
             initialServerState = st;
@@ -1669,7 +1778,7 @@
           tagClass += " tag-rejected";
         }
 
-        var isMicro = (dec.indexOf("microlensing") >= 0 || scanMode === "microlensing" || scanMode === "ogle" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanMode !== "sibling" && scanMode !== "sector" && scanMode !== "faint"));
+        var isMicro = (dec.indexOf("microlensing") >= 0 || scanMode === "microlensing" || scanMode === "ogle" || scanMode === "roman_mast" || dec.indexOf("ffp") >= 0 || dec.indexOf("pspl") >= 0 || (dec.indexOf("anomaly") >= 0 && scanMode !== "sibling" && scanMode !== "sector" && scanMode !== "faint"));
         var ampFloat = parseFloat(item.depth);
         var durFloat = parseFloat(item.duration_days);
         var depthDisplay = "";
@@ -1703,11 +1812,13 @@
         }
 
         var benchTag = isBenchmarkTarget(item.target) ? "<span class='tag tag-benchmark'>Benchmark</span>" : "";
+        var scanModeLow = String(scanMode || "").trim().toLowerCase();
+        var romanLiveTag = (scanModeLow === "roman_mast" && !isBenchmarkTarget(item.target) && item.is_simulated !== true) ? "<span class='tag tag-roman'>ROMAN MAST</span>" : "";
 
         htmlOut += "<div class='" + cardClass + "' data-bucket='" + bucket + "'>";
         htmlOut += "  <div class='card-header'>";
         htmlOut += "    <div class='card-title'>" + escapeHtml(item.target) + "</div>";
-        htmlOut += "    <div class='tag-group'>" + benchTag + "<span class='" + tagClass + "'>" + escapeHtml(dec) + "</span></div>";
+        htmlOut += "    <div class='tag-group'>" + benchTag + romanLiveTag + "<span class='" + tagClass + "'>" + escapeHtml(dec) + "</span></div>";
         htmlOut += "  </div>";
         htmlOut += "  <div class='metrics-grid'>";
         htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblPeriod + "</span><span class='metric-val'>" + escapeHtml(item.period_days) + "</span></div>";

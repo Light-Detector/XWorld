@@ -314,8 +314,8 @@
     }
     var urlBar = document.getElementById("active-mast-url");
     if (urlBar) {
-      var srcText = st.active_url ? st.active_url : "Ready";
-      urlBar.textContent = "Active Source URL: " + srcText;
+      var srcText = st.active_source_url ? st.active_source_url : (st.active_url ? st.active_url : "Ready");
+      urlBar.textContent = "Last Active Run URL: " + srcText;
     }
     if (st.status) {
       syncWakeLockForStatus(st.status);
@@ -578,7 +578,7 @@
     var scanMode = String(rec.scan_mode || "").trim().toLowerCase();
     var hlsp = String(rec.hlsp_source || "").trim().toUpperCase();
     var dec = String(rec.decision || "").trim().toLowerCase();
-    if (scanMode === "ogle" || scanMode === "microlensing") {
+    if (scanMode === "ogle" || scanMode === "microlensing" || scanMode === "roman_mast") {
       return "microlensing";
     }
     if (hlsp === "OGLE" || hlsp === "ROMAN") {
@@ -612,7 +612,33 @@
     }
     var hlsp = String(rec.hlsp_source || "").trim().toUpperCase();
     var scanMode = String(rec.scan_mode || "").trim().toLowerCase();
-    if (hlsp === "ROMAN" || scanMode === "offline") {
+    if (scanMode === "offline") {
+      return true;
+    }
+    if (rec.is_simulated === false) {
+      return false;
+    }
+    if (scanMode === "roman_mast") {
+      return false;
+    }
+    if (hlsp === "ROMAN") {
+      return true;
+    }
+    return false;
+  }
+
+  function isRomanMastCandidateRecord(item) {
+    var rec = item || {};
+    if (isSimulatedCandidateRecord(rec)) {
+      return false;
+    }
+    var scanMode = String(rec.scan_mode || "").trim().toLowerCase();
+    if (scanMode === "roman_mast") {
+      return true;
+    }
+    var imgPath = String(rec.image_path || "").trim().toLowerCase().replace(/\\/g, "/");
+    var fitsPath = String(rec.fits_path || "").trim().toLowerCase().replace(/\\/g, "/");
+    if (imgPath.indexOf("permanent/roman/") >= 0 || fitsPath.indexOf("permanent/roman/") >= 0) {
       return true;
     }
     return false;
@@ -675,14 +701,16 @@
 
     var isBench = String(item.target || "").trim().toUpperCase().indexOf("ROMAN_SIM_") === 0;
     var isSim = isSimulatedCandidateRecord(item);
+    var isRomanLive = isRomanMastCandidateRecord(item);
     var benchTag = isBench ? "<span class='tag tag-benchmark'>Benchmark</span>" : "";
     var simTag = isSim ? "<span class='tag tag-simulated'>SIMULATED</span>" : "";
+    var romanTag = isRomanLive ? "<span class='tag tag-roman'>ROMAN MAST</span>" : "";
 
     var htmlOut = "";
     htmlOut += "<div class='" + cardClass + "' data-bucket='" + escapeCardHtml(bucket) + "' data-card-kind='" + (isMicro ? "microlensing" : "transit") + "'>";
     htmlOut += "  <div class='card-header'>";
     htmlOut += "    <div class='card-title'>" + escapeCardHtml(item.target) + "</div>";
-    htmlOut += "    <div class='tag-group'>" + benchTag + simTag + "<span class='" + tagClass + "'>" + escapeCardHtml(dec) + "</span></div>";
+    htmlOut += "    <div class='tag-group'>" + benchTag + romanTag + simTag + "<span class='" + tagClass + "'>" + escapeCardHtml(dec) + "</span></div>";
     htmlOut += "  </div>";
     htmlOut += "  <div class='metrics-grid'>";
     htmlOut += "    <div class='metric-item'><span class='metric-label'>" + lblPeriod + "</span><span class='metric-val'>" + escapeCardHtml(item.period_days) + "</span></div>";
@@ -1332,6 +1360,7 @@
   window.toggleCardPlotView = toggleCardPlotView;
   window.classifyCandidateCardKind = classifyCandidateCardKind;
   window.isSimulatedCandidateRecord = isSimulatedCandidateRecord;
+  window.isRomanMastCandidateRecord = isRomanMastCandidateRecord;
   window.buildCandidateCardHtml = buildCandidateCardHtml;
   window.loadFitsList = loadFitsList;
   window.inspectFitsFile = inspectFitsFile;

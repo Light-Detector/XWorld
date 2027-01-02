@@ -3634,7 +3634,7 @@ class TestXWorldsPipeline(unittest.TestCase):
         finally:
             data_fetch._ACTIVE_DOH_URL = orig_active
 
-        # 4. Verify web UI removes "Roman-Prep Engine", updates title, and uses "Active Source URL:"
+        # 4. Verify web UI removes "Roman-Prep Engine", updates title, and uses "Last Active Run URL:"
         web_files = [
             os.path.join(BASE_DIR, "web", "index.html"),
             os.path.join(BASE_DIR, "web", "app.js")
@@ -3647,7 +3647,8 @@ class TestXWorldsPipeline(unittest.TestCase):
                     wtxt = fw.read()
                 self.assertNotIn("Roman-Prep Engine", wtxt, wf)
                 self.assertNotIn("Active Dynamic MAST URL:", wtxt, wf)
-                self.assertIn("Active Source URL:", wtxt, wf)
+                self.assertNotIn("Active Source URL:", wtxt, wf)
+                self.assertIn("Last Active Run URL:", wtxt, wf)
                 if os.path.basename(wf) == "index.html":
                     self.assertIn("<title>XWorlds Discovery Center</title>", wtxt)
                     self.assertNotIn("Roman-Prep Transit", wtxt)
@@ -4683,6 +4684,8 @@ class TestXWorldsPipeline(unittest.TestCase):
         orig_local_pid = exo_daemon.LOCAL_PID_DAEMON
         orig_tmp_pid = exo_daemon.PID_DAEMON
         orig_env_timeout = os.environ.get("EXO_IDLE_TIMEOUT_SEC")
+        orig_env_xw_timeout = os.environ.get("XWORLDS_IDLE_TIMEOUT")
+        orig_override = exo_daemon._IDLE_TIMEOUT_OVERRIDE
 
         with tempfile.TemporaryDirectory() as tmp_d:
             state_p = os.path.join(tmp_d, "state.json")
@@ -4710,6 +4713,28 @@ class TestXWorldsPipeline(unittest.TestCase):
             base_url = "http://127.0.0.1:" + str(port)
             stop_evt = None
             try:
+                exo_daemon._IDLE_TIMEOUT_OVERRIDE = None
+                os.environ.pop("XWORLDS_IDLE_TIMEOUT", None)
+                os.environ.pop("EXO_IDLE_TIMEOUT_SEC", None)
+                self.assertEqual(exo_daemon.get_idle_timeout_seconds(), 0.0)
+                self.assertIsNone(exo_daemon.start_idle_watchdog(httpd))
+
+                os.environ["EXO_IDLE_TIMEOUT_SEC"] = "60"
+                os.environ["XWORLDS_IDLE_TIMEOUT"] = "0"
+                self.assertEqual(exo_daemon.get_idle_timeout_seconds(), 0.0)
+                os.environ["XWORLDS_IDLE_TIMEOUT"] = "-5"
+                self.assertEqual(exo_daemon.get_idle_timeout_seconds(), 0.0)
+                os.environ["XWORLDS_IDLE_TIMEOUT"] = "3.5"
+                self.assertEqual(exo_daemon.get_idle_timeout_seconds(), 3.5)
+                self.assertEqual(exo_daemon.parse_cli_idle_timeout(["--idle-timeout", "2.5"]), 2.5)
+                self.assertEqual(exo_daemon.parse_cli_idle_timeout(["--idle-timeout=0"]), 0.0)
+                self.assertEqual(exo_daemon.parse_cli_idle_timeout(["--idle-timeout=-10"]), 0.0)
+                self.assertIsNone(exo_daemon.parse_cli_idle_timeout(["--foreground"]))
+                exo_daemon._IDLE_TIMEOUT_OVERRIDE = 0.0
+                self.assertEqual(exo_daemon.get_idle_timeout_seconds(), 0.0)
+                exo_daemon._IDLE_TIMEOUT_OVERRIDE = None
+                os.environ.pop("XWORLDS_IDLE_TIMEOUT", None)
+
                 os.environ["EXO_IDLE_TIMEOUT_SEC"] = "0"
                 disabled_res = exo_daemon.start_idle_watchdog(httpd)
                 self.assertIsNone(disabled_res)
@@ -4721,10 +4746,16 @@ class TestXWorldsPipeline(unittest.TestCase):
                 self.assertGreater(exo_daemon.LAST_ACTIVITY_TIME, prev_activity)
 
                 os.environ["EXO_IDLE_TIMEOUT_SEC"] = "1"
-                exo_daemon.LAST_ACTIVITY_TIME = time.monotonic() - 5.0
+                stale_ts = time.monotonic() - 5.0
+                exo_daemon.LAST_ACTIVITY_TIME = stale_ts
                 stop_evt = exo_daemon.start_idle_watchdog(httpd)
                 time.sleep(1.2)
                 self.assertTrue(t_srv.is_alive(), "Daemon shut down while worker process was active.")
+                self.assertGreater(
+                    exo_daemon.LAST_ACTIVITY_TIME,
+                    stale_ts + 4.0,
+                    "Watchdog must reset idle timer while worker process is active.",
+                )
 
                 worker_proc.terminate()
                 worker_proc.wait(timeout=3)
@@ -4735,6 +4766,37 @@ class TestXWorldsPipeline(unittest.TestCase):
                 t_srv.join(timeout=5.0)
                 self.assertFalse(t_srv.is_alive(), "Daemon stayed alive after worker ended and idle timeout elapsed.")
                 self.assertFalse(os.path.exists(local_pid_p))
+
+                # Also verify --idle-timeout CLI override beats env var in a fresh subprocess
+                import socket
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", 0))
+                cli_port = sock.getsockname()[1]
+                sock.close()
+                cli_env = dict(os.environ)
+                cli_env["XWORLDS_IDLE_TIMEOUT"] = "0"
+                cli_env["EXO_IDLE_TIMEOUT_SEC"] = "0"
+                cli_env["EXO_PORT"] = str(cli_port)
+                cli_env["EXO_FOREGROUND"] = "1"
+                cli_env["EXO_DATA_DIR"] = tmp_d
+                daemon_script = os.path.join(config.SERVER_DIR, "exo_daemon.py")
+                cli_proc = subprocess.Popen(
+                    [sys.executable, daemon_script, "--idle-timeout", "1"],
+                    cwd=BASE_DIR,
+                    env=cli_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                try:
+                    cli_exit = cli_proc.wait(timeout=10)
+                    self.assertEqual(cli_exit, 0)
+                finally:
+                    if cli_proc.poll() is None:
+                        cli_proc.terminate()
+                        cli_proc.wait(timeout=3)
+                    if cli_proc.stdout is not None:
+                        cli_proc.stdout.close()
             finally:
                 if stop_evt is not None:
                     stop_evt.set()
@@ -4750,10 +4812,15 @@ class TestXWorldsPipeline(unittest.TestCase):
                 exo_daemon.WORKER_TELEMETRY_LOG = orig_telem
                 exo_daemon.LOCAL_PID_DAEMON = orig_local_pid
                 exo_daemon.PID_DAEMON = orig_tmp_pid
+                exo_daemon._IDLE_TIMEOUT_OVERRIDE = orig_override
                 if orig_env_timeout is None:
                     os.environ.pop("EXO_IDLE_TIMEOUT_SEC", None)
                 else:
                     os.environ["EXO_IDLE_TIMEOUT_SEC"] = orig_env_timeout
+                if orig_env_xw_timeout is None:
+                    os.environ.pop("XWORLDS_IDLE_TIMEOUT", None)
+                else:
+                    os.environ["XWORLDS_IDLE_TIMEOUT"] = orig_env_xw_timeout
 
     def test_post_api_shutdown_terminates_worker_and_stops_server(self):
         """Verify POST /api/shutdown stops active workers, returns 200 JSON, and shuts down server."""
@@ -8385,12 +8452,35 @@ class TestXWorldsPipeline(unittest.TestCase):
             html_src = fh.read()
         with open(os.path.join(config.WEB_DIR, "app.js"), "r", encoding="utf-8") as fa:
             app_src = fa.read()
+        with open(os.path.join(config.WEB_DIR, "sw.js"), "r", encoding="utf-8") as fsw:
+            sw_src = fsw.read()
+        self.assertIn('CACHE_NAME = "xworlds-shell-v9"', sw_src)
+        self.assertIn('<optgroup label="Live Telescope Surveys (Online)">', html_src)
+        self.assertIn('<optgroup label="Offline / Local &amp; Saved">', html_src)
         self.assertIn('value="roman_mast">Live Roman WFI Microlensing (MAST)</option>', html_src)
+        self.assertIn('value="ogle">Live OGLE Bulge Microlensing (EWS)</option>', html_src)
+        self.assertIn('value="sibling">TESS TOIs — Sibling Hunter (MAST)</option>', html_src)
+        self.assertIn('value="sector">TESS Sectors — Manifest Slicer (MAST)</option>', html_src)
+        self.assertIn('value="faint">TESS Faint Stars — 1D HLSP (QLP / TGLC)</option>', html_src)
+        self.assertIn('value="microlensing">Roman Synthetic Benchmark (VBBL — Offline)</option>', html_src)
+        self.assertIn('value="candidates">Saved Candidates (Local Re-Vet / Demo)</option>', html_src)
         self.assertIn("local://MulensModel/VBBL_Roman", html_src)
-        self.assertIn('id="roman-mast-fields"', html_src)
+        self.assertIn('<details class="roman-box control-drawer" id="roman-mast-fields" style="display:none">', html_src)
+        self.assertIn('id="roman-mast-summary"', html_src)
+        self.assertIn('id="attached-url-drawer"', html_src)
+        self.assertIn('Advanced / Raw Source URL', html_src)
+        self.assertIn('class="sync-actions-row"', html_src)
+        self.assertIn('id="exports-drawer"', html_src)
+        self.assertIn('Exports &amp; Reports', html_src)
+        self.assertIn('id="tools-drawer"', html_src)
+        self.assertIn('Card &amp; Server Tools', html_src)
+        self.assertIn('id="custom-url-field"', html_src)
+        self.assertIn('id="scan-offline-row"', html_src)
+        self.assertIn('Last Active Run URL: Ready', html_src)
         self.assertIn('id="dataset-count"', html_src)
         self.assertIn('id="targets-hint"', html_src)
         self.assertIn('id="sync-all-btn"', html_src)
+        self.assertIn('tag-roman', html_src)
 
         node_bin = shutil.which("node")
         if node_bin:
@@ -8419,6 +8509,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "    'ml-sampler': makeEl({ value: 'emcee', disabled: true, options: [{ value: 'emcee' }, { value: 'nested' }] }),\n"
                 "    'ml-sampler-field': makeEl({ style: { display: 'none' } }),\n"
                 "    'roman-mast-fields': makeEl({ style: { display: 'none' } }),\n"
+                "    'roman-mast-summary': makeEl({ textContent: '' }),\n"
                 "    'roman-ra': makeEl({ value: '266.4168' }),\n"
                 "    'roman-dec': makeEl({ value: '-29.0078' }),\n"
                 "    'roman-radius-arcmin': makeEl({ value: '30.0' }),\n"
@@ -8427,6 +8518,9 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "    'roman-cache-dir': makeEl({ value: '/tmp/roman_live_15/roman_cache' }),\n"
                 "    'roman-download': makeEl({ checked: true }),\n"
                 "    'target-filter': makeEl({ value: '' }), 'target-filter-field': makeEl({ style: { display: 'none' } }),\n"
+                "    'custom-url-field': makeEl({ style: { display: '' } }),\n"
+                "    'scan-offline-row': makeEl({ style: { display: '' } }),\n"
+                "    'active-mast-url': makeEl({ textContent: 'Last Active Run URL: Ready' }),\n"
                 "    'datasetSelect': makeEl({ value: '', options: [] }),\n"
                 "    'dataset-count': makeEl({ textContent: '' }),\n"
                 "    'targets-hint': makeEl({ textContent: '' }),\n"
@@ -8453,7 +8547,7 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  const flush = () => new Promise(r => setTimeout(r, 20));\n"
                 "  const ctx = {\n"
                 "    window: null, addEventListener: () => {}, encodeURIComponent,\n"
-                "    document: { body: makeEl({}), documentElement: makeEl({}), getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible', createElement: () => makeEl({}), createTextNode: (t) => ({ text: String(t || '') }), querySelector: () => null, querySelectorAll: () => [] },\n"
+                "    document: { body: makeEl({}), documentElement: makeEl({}), getElementById: (id) => elems[id] || null, addEventListener: () => {}, visibilityState: 'visible', createElement: () => makeEl({ appendChild: function(c) { this.innerHTML += String((c && c.text) || ''); } }), createTextNode: (t) => ({ text: String(t || '') }), querySelector: () => null, querySelectorAll: () => [] },\n"
                 "    localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },\n"
                 "    navigator: {}, alert: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout, clearTimeout,\n"
                 "    fetch: (url, opts) => {\n"
@@ -8470,17 +8564,23 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  await flush();\n"
                 "  elems['scan-mode'].value = 'roman_mast'; elems['scan-mode'].trigger('change');\n"
                 "  if (elems['roman-mast-fields'].style.display !== '') throw new Error('roman-mast-fields must show');\n"
+                "  if (elems['custom-url-field'].style.display !== 'none') throw new Error('custom-url-field must hide in roman_mast');\n"
+                "  if (elems['scan-offline-row'].style.display !== '') throw new Error('scan-offline-row must show in roman_mast');\n"
+                "  if (!elems['roman-mast-summary'].textContent.includes('RA 266.42, Dec -29.01, F146, 130 MB')) throw new Error('bad summary: ' + elems['roman-mast-summary'].textContent);\n"
                 "  if (elems['ml-sampler'].disabled !== false) throw new Error('ml-sampler must enable for roman_mast');\n"
                 "  if (elems['scan-targets'].value !== '50') throw new Error('roman_mast must default targets to 50');\n"
                 "  if (!elems['dataset-count'].textContent.includes('15 cached visits / 48 safe MAST products')) throw new Error('missing roman count label');\n"
                 "  if (!elems['targets-hint'].textContent.includes('RAM < 3.50 GiB')) throw new Error('missing RAM hint');\n"
-                "  elems['roman-ra'].value = '0';\n"
+                "  elems['roman-ra'].value = '0'; elems['roman-ra'].trigger('input');\n"
+                "  if (!elems['roman-mast-summary'].textContent.includes('RA 0.00')) throw new Error('summary must update live');\n"
                 "  ctx.launchScan(); await flush();\n"
                 "  if (!scanBody || scanBody.mode !== 'roman_mast' || scanBody.ra !== 0 || scanBody.dec !== -29.0078 || scanBody.radius_arcmin !== 30 || scanBody.filters !== 'F146' || scanBody.download_roman !== true || scanBody.roman_max_mb !== 130 || scanBody.targets !== 50 || scanBody.offline !== false) throw new Error('bad roman launch payload: ' + JSON.stringify(scanBody));\n"
                 "  ctx.syncReleases(); await flush();\n"
                 "  if (syncBodies[syncBodies.length - 1].mode !== 'roman_mast' || syncBodies[syncBodies.length - 1].all !== false) throw new Error('syncReleases must send selected mode');\n"
                 "  elems['scan-mode'].value = 'ogle'; elems['scan-mode'].trigger('change');\n"
                 "  if (elems['roman-mast-fields'].style.display !== 'none') throw new Error('roman-mast-fields must hide');\n"
+                "  if (elems['custom-url-field'].style.display !== '') throw new Error('custom-url-field must show in ogle');\n"
+                "  if (elems['scan-offline-row'].style.display !== '') throw new Error('scan-offline-row must show in ogle');\n"
                 "  if (elems['scan-targets'].value !== '15') throw new Error('targets must restore when leaving roman_mast');\n"
                 "  if (!elems['dataset-count'].textContent.includes('1,420 EWS events')) throw new Error('missing ogle count label');\n"
                 "  ctx.syncReleases(); await flush();\n"
@@ -8489,13 +8589,89 @@ class TestXWorldsPipeline(unittest.TestCase):
                 "  if (syncBodies[syncBodies.length - 1].mode !== 'all' || syncBodies[syncBodies.length - 1].all !== true) throw new Error('syncAllReleases must send all');\n"
                 "  if (elems['sync-releases-btn'].disabled !== false || elems['sync-all-btn'].disabled !== false) throw new Error('sync buttons must re-enable');\n"
                 "  elems['scan-mode'].value = 'microlensing'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['scan-offline-row'].style.display !== 'none') throw new Error('scan-offline-row must hide in microlensing');\n"
                 "  if (!elems['dataset-count'].textContent.includes('Synthetic (generated on demand)')) throw new Error('missing synthetic label');\n"
+                "  elems['scan-mode'].value = 'candidates'; elems['scan-mode'].trigger('change');\n"
+                "  if (elems['scan-offline-row'].style.display !== 'none') throw new Error('scan-offline-row must hide in candidates');\n"
                 "  elems['roman-filters'].value = 'F146'; elems['roman-filters'].trigger('input');\n"
                 "  if (store['xworlds_form_roman-filters'] !== 'F146') throw new Error('roman-filters must persist');\n"
+                "  ctx.onWorkerStatusUpdated({ status: 'running', active_url: 'https://stale.ogle', active_source_url: 'mast://roman_wfi?ra=266.4168&skycell=skycell::sc1' });\n"
+                "  if (elems['active-mast-url'].textContent !== 'Last Active Run URL: mast://roman_wfi?ra=266.4168&skycell=skycell::sc1') throw new Error('bad status url: ' + elems['active-mast-url'].textContent);\n"
+                "  const liveRomanHtml = ctx.buildCandidateCardHtml({ target: 'ROMAN_13105', ra: '266.4269', dec: '-29.0075', t0_days: '61306', period_days: '13.8', depth: '0.43', duration_days: '0.0', sde: '1.69', scan_mode: 'roman_mast', decision: 'pspl_normal', image_path: 'temp/ROMAN_13105.png', fits_path: 'none.fits', hlsp_source: 'ROMAN' }, 'negative');\n"
+                "  if (!liveRomanHtml.includes('ROMAN MAST') || liveRomanHtml.includes('SIMULATED') || !liveRomanHtml.includes('Timescale tE')) throw new Error('live roman_mast card must show ROMAN MAST and not SIMULATED: ' + liveRomanHtml);\n"
+                "  const simRomanHtml = ctx.buildCandidateCardHtml({ target: 'ROMAN_SIM_001', ra: '266.4', dec: '-29.0', t0_days: '10', period_days: '5', depth: '0.5', duration_days: '0.1', sde: '8.0', scan_mode: 'microlensing', decision: 'microlensing_anomaly', image_path: 'permanent/simulated/ROMAN_SIM_001.png', fits_path: 'none.fits', hlsp_source: 'ROMAN' }, 'positive');\n"
+                "  if (!simRomanHtml.includes('SIMULATED') || !simRomanHtml.includes('Benchmark') || simRomanHtml.includes('ROMAN MAST')) throw new Error('ROMAN_SIM card must show SIMULATED + Benchmark and not ROMAN MAST');\n"
+                "  const offRomanHtml = ctx.buildCandidateCardHtml({ target: 'ROMAN_002', ra: '266.4', dec: '-29.0', t0_days: '10', period_days: '5', depth: '0.5', duration_days: '0.1', sde: '4.0', scan_mode: 'offline', decision: 'pspl_normal', image_path: 'temp/ROMAN_002.png', fits_path: 'none.fits', hlsp_source: 'ROMAN' }, 'negative');\n"
+                "  if (!offRomanHtml.includes('SIMULATED') || offRomanHtml.includes('ROMAN MAST')) throw new Error('offline Roman card must show SIMULATED');\n"
+                "  const forcedSimRomanHtml = ctx.buildCandidateCardHtml({ target: 'ROMAN_999', ra: '266.4', dec: '-29.0', t0_days: '10', period_days: '5', depth: '0.5', duration_days: '0.1', sde: '4.0', scan_mode: 'roman_mast', is_simulated: true, decision: 'pspl_normal', image_path: 'temp/ROMAN_999.png', fits_path: 'none.fits', hlsp_source: 'ROMAN' }, 'negative');\n"
+                "  if (!forcedSimRomanHtml.includes('SIMULATED') || forcedSimRomanHtml.includes('ROMAN MAST')) throw new Error('explicit is_simulated=true roman_mast card must show SIMULATED');\n"
                 "})().catch(e => { console.error(e); process.exit(1); });\n"
             )
             res_js = subprocess.run([node_bin, "-e", node_chk], capture_output=True, text=True)
             self.assertEqual(res_js.returncode, 0, res_js.stderr + "\n" + res_js.stdout)
+
+        # 7. Verify scan_roman_mast_targets updates current_target and active_url/active_source_url (no stale OGLE URL)
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_rm:
+            out_rm = exo_worker.build_output_paths(tmp_rm)
+            with open(out_rm["state_json"], "w", encoding="utf-8") as fst0:
+                json.dump(
+                    {
+                        "current_target": "initializing",
+                        "active_url": "https://ogle.astrouw.edu.pl/ogle4/ews/data/2026/blg-0870/phot.dat",
+                    },
+                    fst0,
+                )
+            seen_states = []
+            orig_upd = exo_worker.update_pipeline_state
+
+            def _capture_upd(status, current_target, csv_path, state_path, mode, extra_fields=None):
+                seen_states.append(
+                    {
+                        "current_target": current_target,
+                        "active_url": (extra_fields or {}).get("active_url", ""),
+                        "active_source_url": (extra_fields or {}).get("active_source_url", ""),
+                    }
+                )
+                return orig_upd(status, current_target, csv_path, state_path, mode, extra_fields=extra_fields)
+
+            pq_dummy = os.path.join(tmp_rm, "roman_sc1_cat.parquet")
+            with open(pq_dummy, "wb") as fpq:
+                fpq.write(b"PAR1")
+            mv_t = np.linspace(61300.0, 61320.0, 16)
+            mv_f = np.ones(16)
+            mv_e = np.full(16, 0.01)
+            fake_ds = [{"fileSetName": "roman_sc1", "time_mjd": 61300.0, "skycell_name": "266p29x1y2", "dataset_category": "skycell"}]
+            fake_prods = [
+                {"fileSetName": "roman_sc1", "productFilename": "roman_sc1_cat.parquet", "local_path": pq_dummy, "time_mjd": 61300.0, "skycell_name": "266p29x1y2", "dataset_category": "skycell"},
+                {"fileSetName": "roman_sc1", "productFilename": "roman_sc2_cat.parquet", "local_path": pq_dummy, "time_mjd": 61305.0, "skycell_name": "266p29x1y2", "dataset_category": "skycell"},
+            ]
+            with patch.object(exo_worker, "update_pipeline_state", side_effect=_capture_upd), \
+                 patch.object(data_fetch, "query_roman_mast", return_value=fake_ds), \
+                 patch.object(data_fetch, "list_roman_products", return_value=fake_prods), \
+                 patch.object(data_fetch, "build_roman_multivisit_lightcurves", return_value=[(mv_t, mv_f, mv_e, {"label": "13105", "ra_psf": 266.42, "dec_psf": -29.01})]), \
+                 patch.object(exo_worker, "_evaluate_and_export_microlensing", return_value="pspl_normal"):
+                exo_worker.scan_roman_mast_targets(
+                    5, "", False, out_rm, ra_val=266.4168, dec_val=-29.0078, radius_arcmin=30.0, filters="F146", download_roman=False
+                )
+            with open(out_rm["state_json"], "r", encoding="utf-8") as fstr:
+                final_st = json.load(fstr)
+            targets_seen = [s["current_target"] for s in seen_states]
+            self.assertIn("ROMAN_13105", targets_seen)
+            star_state = [s for s in seen_states if s["current_target"] == "ROMAN_13105"][0]
+            self.assertIn("mast://roman_wfi", star_state["active_source_url"])
+            self.assertIn("266p29x1y2", star_state["active_source_url"])
+            self.assertEqual(star_state["active_url"], star_state["active_source_url"])
+            self.assertNotIn("ogle.astrouw.edu.pl", final_st.get("active_url", ""))
+            self.assertIn("mast://roman_wfi", final_st.get("active_source_url", ""))
+
+            # Offline fallback also replaces stale OGLE URL with local://ROMAN_SIM
+            with patch.object(exo_worker, "scan_microlensing_targets", return_value=0):
+                exo_worker.scan_roman_mast_targets(1, "", True, out_rm)
+            with open(out_rm["state_json"], "r", encoding="utf-8") as fsto:
+                off_st = json.load(fsto)
+            self.assertEqual(off_st.get("active_source_url"), "local://ROMAN_SIM")
+            self.assertEqual(off_st.get("active_url"), "local://ROMAN_SIM")
 
 
 if __name__ == "__main__":
